@@ -1,0 +1,44 @@
+schema: 1
+name: fpga1768
+status: target
+board:
+  marketing_name: Microsoft FPGA 1768 / 50G Accelerator Card
+  codename: Catapult v3 Longs Peak
+  fpga: Altera Arria 10 10AXF40GAA (10AX115 class)
+  idcode: "0x02E060DD"
+  toolchain: Quartus Prime Pro 25.1
+
+fpga_resources:
+  alms: 427200
+  m20k_blocks: 2713
+  m20k_mib: 6.8
+  mlab_mib: 1.6
+  on_chip_mib_total: 8.4
+  dsp_blocks: 1518
+  note: verify against fit.summary; older project notes of 13.3 MiB are inconsistent.
+
+memory:
+  ddr_gib_usable: 4.5
+  channels: 2
+  per_channel_gib: 2.25
+  sustained_gbs: 36.4
+  per_channel_gbs: 18.2
+
+host_interface:
+  pcie: 2 x x8 Gen3
+  practical_gbs: 7.0-7.5
+  use: hidden/partial tensors only
+
+planned_use:
+  weights_gib: 3.8
+  ternary_lanes: 4000
+  clock_mhz: 150
+  tile_mib: 1-2
+  kv: none
+  gdn_state: none
+  mtp: none
+
+constraints:
+  - 27B total weights do not fit; host+FPGA split is mandatory.
+  - KV and GDN state stay on host.
+  - No per-token weight streaming over PCIe.

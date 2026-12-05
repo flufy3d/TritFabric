@@ -1,0 +1,70 @@
+# Local model cache (do not commit)
+/models/*
+!/models/README.md
+
+# Experiment outputs (do not commit)
+/runs/*
+!/runs/.gitkeep
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+
+# C/C++
+build/
+cmake-build-*/
+*.o
+*.obj
+*.a
+*.lib
+*.dll
+*.exe
+*.pdb
+*.ilk
+
+# Quartus / FPGA build products
+db/
+incremental_db/
+output_files/
+greybox_tmp/
+*.qws
+*.qws.bak
+*.bak
+*.rpt
+*.summary
+*.smsg
+*.sof
+*.pof
+*.jic
+*.sld
+*.jdi
+*.pin
+*.qmsg
+*.done
+*.eqr
+*.hif
+*.vqm
+*.atom_netlist*
+*.cmp
+*.dpi
+*.fdo
+*.fsy
+*.lpc
+*.map.amm
+*.ppf
+*.rtlv*
+*.sgdiff
+*.sta.summary
+*.tsu
+*.vpr
+
+# Local logs / caches
+*.log
+.cache/
+.tmp/
+tmp/

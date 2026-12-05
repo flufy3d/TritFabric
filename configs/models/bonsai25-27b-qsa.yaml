@@ -1,0 +1,72 @@
+schema: 1
+name: bonsai25-27b-qsa
+status: target
+source:
+  base: prism-ml/Ternary-Bonsai-2.5-27B-GGUF
+  qsa_graft: sahenjp/Ternary-Bonsai-2.5-27B-QSA-GGUF
+  qsa_engine_patch: patches/bonsai-qsa-engine.patch
+  license: Apache-2.0
+
+files:
+  primary:
+    name: Ternary-Bonsai-2.5-27B-PTQ1_0-QSA-bonsai-v1-mtp.gguf
+    size_gib: 6.00
+    sha256: TO_VERIFY
+  fallback_dense:
+    name: Ternary-Bonsai-2.5-27B-PTQ1_0.gguf
+    size_gib: 5.99
+    sha256: TO_VERIFY
+  qsa_indexers:
+    name: bonsai25-qsa-indexers.safetensors
+    size_mib: 200
+    sha256: TO_VERIFY
+
+architecture:
+  parameters_b: 27
+  layers: 64
+  gdn_layers: 48
+  full_attention_layers: 16
+  hidden_size: 5120
+  ffn_size: 17408
+  attention_heads: 24
+  kv_heads: 4
+  head_dim: 256
+  gdn_v_heads: 48
+  gdn_k_heads: 16
+  gdn_head_dim: 128
+  gdn_conv_kernel: 4
+  vocab: 248320
+  native_context: 262144
+
+formats:
+  weights: PTQ1_0
+  weight_bpw: 1.75
+  kv: Q8_0
+  gdn_state: f32
+  mtp: official_blk64
+
+sizes:
+  ffn_shard_gib: 3.8
+  gdn_state_mib: 151
+  kv_q8:
+    64k_gib: 2.1
+    128k_gib: 4.3
+    256k_gib: 8.5
+  qsa:
+    top_k: 2048
+    block_size: 4
+    selected_tokens: 2048
+
+quality_reference:
+  source: author-reported QSA model card; reproduce before use
+  pg19_64k_ppl_delta_pct: 1.155
+  recall_grid_128k_dense: 0.9375
+  recall_grid_128k_qsa: 0.8375
+  decoy_needle_64k: 8/8
+  nolima_64k: 8/8
+
+notes:
+  - Verify upstream ternary tensors are bit-identical to the official release.
+  - Verify the QSA indexer SHA256 and layer count (16 indexers, 80 tensors).
+  - 8-bit KV is the default; do not use Q4 for the primary 64k path.
+  - GDN state stays f32.

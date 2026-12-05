@@ -1,0 +1,33 @@
+schema: 1
+name: host-i7-5820k
+status: target
+cpu:
+  model: Intel Core i7-5820K
+  family: Haswell-E
+  year: 2014
+  cores: 6
+  threads: 12
+  base_ghz: 3.3
+  l3_mib: 15
+  simd: AVX2/FMA3
+  avx512: false
+  vnni: false
+  amx: false
+memory:
+  total_gib: 32
+  dimms: 4 x 8 GiB
+  type: DDR4-2133
+  configured_mts: 2176
+  channels: 4
+  theoretical_gbs: 68.3
+  measured_read_gbs_loaded: 42
+gpu:
+  model: NVIDIA RTX 3070
+  vram_gib: 8
+  role: prefill and development only; not a deployment dependency
+
+targets:
+  host_stream_read_gbs: ">=40"
+  reordered_gemv_4query_gmac_s: ">=250"
+  host_only_64k_tok_s: ">=6"
+  integrated_64k_tok_s: ">=10"
