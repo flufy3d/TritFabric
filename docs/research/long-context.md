@@ -43,7 +43,8 @@
    - Keep state f32; no int8.
 6. **Prefill is separate.**
    - 64k cold prefill on CPU+FPGA ~25–35 min.
-   - 3070 chunked/offload ~1–3 min; otherwise offline prefix cache.
+   - Offline prefix cache is the supported path. A 3070 is an optional
+     development comparison (~1–3 min), not a runtime dependency.
    - 256k cold prefill ~1.5–2 h; snapshot only.
 
 ## Quality gates

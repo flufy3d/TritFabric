@@ -50,15 +50,16 @@ FPGA 1768
 - Host 做 attention/KV/GDN/MTP；FPGA 做 FFN。
 - 64k QSA 把 attention 读取从 2.1 GiB/token 降到约 64 MiB/token。
 - MTP 同时摊薄权重和 KV；GDN 用“重放”而不是每步 151 MB 快照。
-- 64k 冷 prefill 在 CPU+FPGA 上约 25–35 分钟，必须用 3070 或 prefix cache。
+- 64k 冷 prefill 在 CPU+FPGA 上约 25–35 分钟。部署路径必须支持**离线
+  prefix cache**；3070 只作为可选的开发/预填对照，不是依赖。
 
 ## 3. 里程碑总表
 
 | 里程碑 | 周期 | 交付物 | 通过门 |
 |---|---|---|---|
 | **M0 Bootstrap** | 第 0 周 | repo、README、计划、manifest、实验骨架 | 所有哈希/规格落盘；无引擎声明 |
-| **M1 Baseline** | 第 1–2 周 | host STREAM/GEMV/attention 微基准；QSA 64k CPU/3070；dense A/B | G1 带宽/内核；G2 QSA 质量 |
-| **M2 Host runtime** | 第 3–5 周 | PTQ1_0 loader、2-bit/trit 重排、4-query GEMV、QSA attention、Q8 KV、GDN f32、MTP | G3 host-only 64k ≥6 tok/s |
+| **M1 Baseline** | 第 1–2 周 | host STREAM/GEMV/attention 微基准；QSA 64k CPU；dense A/B | G1 带宽/内核；G2 QSA 质量 |
+| **M2 Host runtime** | 第 3–5 周 | 维护 fork + PTQ1_0 loader、2-bit/trit 重排、4-query GEMV、QSA attention、Q8 KV、GDN f32、MTP | G3 host-only 64k ≥6 tok/s |
 | **M3 FPGA FFN** | 第 6–9 周 | 4,000-lane ternary GEMV、DDR tiling、PTQ decode、单层回放 | G4 ≥28 GB/s；bit-exact |
 | **M4 Integration** | 第 10–12 周 | host+FPGA FFN 分片、PCIe ring、重叠 | G5 64k Q8+MTP ≥10 tok/s |
 | **M5 Full TP** | 第 13–16 周 | QKV/GDN 也分片；全张量并行 | G6 ≥14 tok/s；重叠 ≥80% |
@@ -74,7 +75,7 @@ FPGA 1768
 - 建立目录、README、AGENTS、LICENSE、`.gitignore`。
 - 记录模型：`Ternary-Bonsai-2.5-27B-PTQ1_0-QSA-bonsai-v1-mtp.gguf`，
   6.00 GiB；QSA indexers 200 MiB；MTP head。
-- 记录硬件：1768 板卡、host CPU/内存/3070、PCIe 链路。
+- 记录硬件：1768 板卡、host CPU/内存、PCIe 链路；3070 只记录为可选开发设备。
 - 建立实验目录与配置模板。
 - 确定不训练/不剪枝/不量化 GDN state 的硬约束。
 
@@ -109,7 +110,7 @@ FPGA 1768
    - 下载 PTQ1_0 QSA MTP 6.00 GiB；
    - 校验 SHA256；
    - 在 CPU 上跑 64k Q8 + MTP；
-   - 在 3070 上跑 32k Q8 / 64k Q4（8 GB 限制）；
+   - 可选：在 3070 上跑 32k Q8 / 64k Q4（8 GB 限制），仅作对照；不作为验收；
    - `LLAMA_QSA_DENSE=1` 做 dense A/B；
    - 记录 tok/s、prefill、peak RAM/VRAM、MTP 接受率。
 3. **质量基线**：
@@ -141,10 +142,12 @@ FPGA 1768
 - host 内核不过 → 扩大 FPGA 分片/全张量并行；目标 10–12。
 - MTP 接受率低 → prompt n-gram + 更短 draft；目标 9–11。
 
-## 6. M2 Host runtime（第 3–5 周）
+## 6. M2 Host runtime（第 3–5 周；基于维护 fork）
 
 **任务**
 
+- 以 `flufy3d/llama.cpp` 为 host runtime 基座；QSA/MTP/FPGA FFN 以最小侵入方式加入，
+  保留 upstream patch/merge 能力；记录 pin 的 commit。
 - PTQ1_0 权重加载：5-trit/byte 解码；Hadamard/scale 融合。
 - 加载时无损重排为 2 bit/trit（host 侧多占约 28% 内存，约 3.2 GB）。
 - 4-query 批量 GEMV；12 线程；非临时写。
@@ -155,7 +158,7 @@ FPGA 1768
 
 **门 G3（host-only）**
 
-- 64k Q8 + MTP **≥6 tok/s**（CPU-only；3070 不计入部署）。
+- 64k Q8 + MTP **≥6 tok/s**（CPU-only；3070 不计入部署，也不是前置条件）。
 - 质量与 M1 的 QSA 基线一致；MTP 不改变分布。
 - Peak host RAM ≤24 GB；无 OOM。
 - 64k cold prefill 记录实际时间；warm cache ≤15 s。
@@ -214,7 +217,8 @@ FPGA 1768
 
 - 128k QSA：KV Q8 4.3 GiB；QSA top_k 不变；质量门。
 - 256k QSA：KV Q8 8.5 GiB；全量驻留 host DRAM；snapshot 落盘。
-- Prefill：3070 分块/offload，或离线 prefix cache；CPU+FPGA 只做 warm cache。
+- Prefill：离线 prefix cache 是部署路径；3070 分块/offload 只作可选的开发对照。
+  CPU+FPGA 只做 warm cache。
 - GDN state + KV + QSA 元数据必须按同一前缀对齐。
 - 256k 只作为 archival/sparse 模式；不作为交互承诺。
 
@@ -266,7 +270,7 @@ FPGA 1768
 | MTP 接受率低 | <1.7 | prompt n-gram、减少 draft、目标 9–11 |
 | FPGA DDR 不够 | G4 <28 | 调 tile；再不行降 lane/目标 |
 | PCIe 同步慢 | >3 ms/step | ring buffer、批量 all-reduce、减少往返 |
-| 64k prefill 太慢 | >35 min | 3070/离线 cache；32k 交互 |
+| 64k prefill 太慢 | >35 min | 离线 cache 为主；32k 交互；3070 仅可选对照 |
 | 128k 质量差 | G7 | 128k 仅实验；64k 主目标 |
 | 板卡/工具链问题 | Quartus/时序 | 用硬件 lab shell；保留 host-only 路径 |
 | 社区 QSA 许可/哈希问题 | 校验失败 | 用官方 dense + 自研稀疏；不提交模型 |
@@ -288,10 +292,10 @@ FPGA 1768
 2. i7-5820K 空闲时 STREAM 能否稳定 ≥45 GB/s？
 3. 2-bit/trit 重排 + 4-query GEMV 能否到 250 GMAC/s？
 4. MTP 在 64k 的真实接受率/回滚成本？
-5. 64k 冷 prefill 是否接受 25–35 分钟，还是必须 3070/离线缓存？
+5. 64k 冷 prefill 的离线缓存/后台预填流程能否做到用户可接受？3070 只作可选对照。
 6. FPGA 8.4 MiB 片上 RAM 下，1–2 MiB tile 是否足够？
 7. 128k 是否值得作为产品模式，还是只做研究？
-8. 是否把 QSA patch 作为 third_party 子模块，还是脚本下载？
+8. `flufy3d/llama.cpp` 的 pin commit 和 QSA/MTP/FPGA 改动的合并策略如何固定？
 
 ---
 

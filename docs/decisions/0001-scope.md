@@ -40,20 +40,21 @@ verbatim, and provides a patched llama.cpp engine for CPU/CUDA.
 8. **No 7,000-lane array.** 4,000 ternary lanes are enough for 64k decode; DDR is
    the limit. Revisit only if measurements prove otherwise.
 9. **No RTL before host/QSA/MTP gates.** G1/G2/G3 must pass first.
-10. **Public MIT repository; model and QSA patch keep their upstream licenses.**
-    No model weights are committed.
+10. **Private repository; MIT-licensed original code.** Model and QSA patch keep
+    their upstream licenses. No model weights are committed.
 
 ## Consequences
 
-- The first deliverable is a measured 64k Q8 + MTP baseline on CPU/3070, not an
-  FPGA bitstream.
+- The first deliverable is a measured 64k Q8 + MTP baseline on the CPU, not an
+  FPGA bitstream. The 3070 is optional for development measurements.
 - If QSA quality fails, fall back to dense 64k plus an optimized AVX2 attention
   kernel; target drops to 9–12 tok/s.
 - If the host GEMV kernel cannot reach ~250 GMAC/s after reorder/batching, shift
   more weights to the FPGA and consider full tensor parallel earlier.
 - 256k is not an interactive promise; it requires snapshot/cache and possibly a
   discrete GPU for prefill.
-- The 3070 is a development/prefill tool, not a deployment dependency.
+- The 3070 is an optional development/prefill measurement tool, not a deployment
+  dependency. The supported prefill path is offline prefix cache.
 
 ## Rejected alternatives
 

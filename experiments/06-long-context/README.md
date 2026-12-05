@@ -7,7 +7,8 @@ Q8 KV + snapshot/cache, without retraining?
 
 1. 128k QSA Q8; measure decode, KV read, host RAM, quality.
 2. 256k QSA Q8; full KV resident; snapshot KV + GDN state + QSA metadata.
-3. Prefill: 3070 chunked/offload vs CPU+FPGA; record time.
+3. Prefill: offline prefix cache is the supported path; 3070 chunked/offload is
+   an optional development comparison. Record both if available.
 4. Warm cache restore: target ≤15 s.
 5. RULER/NoLiMa at depth; multi-update and multi-turn.
 6. Compare against 64k; do not let 64k regress.

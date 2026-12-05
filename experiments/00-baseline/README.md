@@ -9,7 +9,8 @@ any custom runtime or RTL?
 2. Run 3× idle host STREAM read/copy/triad, 6 and 12 threads.
 3. Run 3× ternary GEMV: PTQ1_0 byte decode, 2-bit/trit reorder, 1/2/4 queries.
 4. Run the patched QSA engine at 64k Q8 + MTP on CPU.
-5. Run the same on the 3070 at 32k Q8 and 64k Q4 (8 GB limit).
+5. Optional: run the same on the 3070 at 32k Q8 and 64k Q4 (8 GB limit), only as
+   a development comparison. It is not a gate and not a deployment dependency.
 6. Run `LLAMA_QSA_DENSE=1` A/B.
 7. Run RULER/NoLiMa/LongBench subset and 64k PPL.
 8. Record MTP acceptance by position.
@@ -31,6 +32,6 @@ any custom runtime or RTL?
 - [ ] Model downloaded and hashed
 - [ ] QSA patch applied
 - [ ] CPU 64k Q8 + MTP measured
-- [ ] 3070 32k Q8 / 64k Q4 measured
+- [ ] Optional 3070 comparison measured
 - [ ] Quality A/B complete
 - [ ] Gate decision recorded

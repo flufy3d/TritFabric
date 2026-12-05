@@ -8,7 +8,8 @@
 - Intel i7-5820K, Haswell-E, 2014, 6C/12T, 3.3 GHz, 15 MB L3.
 - AVX2/FMA3, **no AVX-512, no VNNI, no AMX**.
 - 4 × 8 GB DDR4-2133 (configured 2176), four channels, 32 GB.
-- RTX 3070 8 GB: prefill/development only for this project.
+- RTX 3070 8 GB: optional development/measurement only; not a deployment
+  dependency and not required for prefill.
 
 ## Measured (with background load)
 

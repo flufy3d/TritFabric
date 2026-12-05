@@ -2,7 +2,10 @@
 
 > Status: planned. No runtime code yet.
 
-Planned C++20/AVX2 runtime for the host side:
+The host runtime starts from the maintained `flufy3d/llama.cpp` fork, not a
+from-scratch engine. QSA, MTP, and the FPGA FFN hook are added as narrowly scoped
+changes so the fork can still merge upstream. Custom AVX2 kernels are added only
+where the fork's kernels are insufficient.
 
 - GGUF loader for PTQ1_0/QSA/MTP text tensors.
 - Load-time lossless reorder from 5-trit/byte to 2-bit/trit.
@@ -18,19 +21,12 @@ Planned layout:
 
 ```text
 host/
-  CMakeLists.txt        (later)
-  src/
-    main.cpp
-    model/gguf.cpp
-    model/ptq.cpp
-    kernel/gemv_avx2.cpp
-    kernel/attention_qsa.cpp
-    kernel/gdn.cpp
-    runtime/mtp.cpp
-    runtime/cache.cpp
-    runtime/pcie.cpp
+  fork/                 (sibling checkout of flufy3d/llama.cpp; not vendored)
+  patches/              (TritFabric-specific QSA/MTP/FPGA patches)
+  src/                  (custom kernels/hooks only)
   tests/
 ```
 
-Near-term: use the patched PrismML `llama.cpp` engine for the M1 baseline; do not
-write the custom runtime until G1/G2 pass.
+Near-term: use the maintained fork plus the QSA reference patch for the M1
+baseline; do not write the custom runtime until G1/G2 pass. Pin the exact fork
+commit in every experiment report.

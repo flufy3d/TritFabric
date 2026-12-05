@@ -65,7 +65,10 @@ That is the core reason this project can target 10–14 tok/s on old hardware.
 
 ## 4. Host runtime
 
-Planned components (C++/AVX2, with Python only for analysis):
+The host runtime starts from the maintained `flufy3d/llama.cpp` fork. QSA, MTP,
+and the FPGA FFN hook are added as narrowly scoped changes; custom AVX2 kernels
+are written only where the fork's kernels are insufficient. Python is analysis
+only.
 
 1. **Model loader**
    - GGUF reader for PTQ1_0/QSA/MTP tensors.
@@ -159,4 +162,6 @@ be silent in PPL; retrieval benchmarks are primary.
 - No layer pipeline for a single user (it serializes host and FPGA).
 - No 7,000-lane array; 4,000 is enough for the 64k target.
 - No per-token weight streaming over PCIe.
-- No 64k prefill on CPU+FPGA as an interactive path; use 3070 or cache.
+- No 64k prefill on CPU+FPGA as an interactive path; the deployment path is
+  offline prefix cache. A 3070 may be used for development measurements only.
+- No GPU dependency in the deployment runtime.

@@ -10,6 +10,8 @@
   must retain the full KV store.
 - **GDN state stays f32.** Do not quantize the recurrent state to int8/int4.
 - **Host owns attention/KV/GDN/MTP.** FPGA owns FFN shards and ternary GEMV.
+- **No GPU dependency.** The deployment path is host CPU + 1768. The 3070 is
+  optional development/measurement only, never required for prefill or decode.
 - **PCIe carries hidden/partial tensors only.** Never stream weights per token.
 - **No RTL before host/QSA/MTP gates.** The first phase is measurement, not logic.
 
@@ -20,7 +22,8 @@
 - `docs/decisions/` — immutable decision records.
 - `docs/research/` — measurement notes and literature conclusions.
 - `configs/` — model/hardware/experiment manifests.
-- `host/` — host runtime (C++/AVX2 planned; Python only for analysis).
+- `host/` — host runtime, based on the maintained `flufy3d/llama.cpp` fork plus
+  custom QSA/MTP/FPGA hooks; Python only for analysis.
 - `fpga/` — RTL, constraints, Quartus build.
 - `experiments/NN-name/` — pre-registered question, protocol, results.
 - `benchmarks/` — reusable benchmark definitions.
@@ -33,7 +36,10 @@
 - FPGA: Microsoft 1768 / Arria 10 10AX115 class; Quartus Prime Pro 25.1.
 - Use the hardware lab shell and board scripts from
   `E:\Projects\MS-FPGA1768-Hardware-Lab`.
-- Upstream QSA/llama.cpp reference: `E:\Projects\llama.cpp` (PrismML fork).
+- Host runtime base: `E:\Projects\llama.cpp` (`flufy3d/llama.cpp`). This is a
+  maintained fork and may be customized for QSA/MTP/FPGA FFN; pin the exact
+  commit in experiment reports. Do not vendor a second copy without a reason.
+- QSA reference patch: `PrismML-Eng/llama.cpp` (`prism` branch).
 - Python analysis uses a project-local venv once created; do not use system Python.
 
 ## Measurement discipline

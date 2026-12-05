@@ -24,7 +24,8 @@ memory:
 gpu:
   model: NVIDIA RTX 3070
   vram_gib: 8
-  role: prefill and development only; not a deployment dependency
+  role: optional development/measurement only; not a deployment dependency
+  deployment_requires_gpu: false
 
 targets:
   host_stream_read_gbs: ">=40"

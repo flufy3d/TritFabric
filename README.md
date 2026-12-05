@@ -10,7 +10,8 @@
 TritFabric targets a specific, deliberately cheap machine:
 
 - **Host:** Intel i7-5820K (Haswell-E, 2014, 6C/12T, AVX2), 32 GB DDR4-2133
-  (4-channel), optional RTX 3070 8 GB for prefill/development only.
+  (4-channel). **No GPU dependency.** An RTX 3070 8 GB may be used for
+  development/measurement only; it is not part of the deployment path.
 - **Accelerator:** Microsoft FPGA 1768 / Catapult v3 "Longs Peak" (Arria 10
   10AX115 class), 4.5 GiB DDR4, 36.4 GB/s sustained, PCIe x8 Gen3.
 - **Model:** Bonsai 2.5 27B, a 64-layer hybrid (48 Gated DeltaNet + 16 full
@@ -46,6 +47,9 @@ card's 4.5 GiB DDR. The design is:
   QSA indexers is allowed; training new ones is not.
 - **No 4B/2B/1B deployment target.** Smaller models may only be draft/ablation
   references.
+- **No GPU dependency.** The deployment path is host CPU + 1768. The 3070, if
+  present, is a development/prefill measurement tool, never a runtime
+  requirement.
 - **No pure sliding-window or irreversible KV eviction.** Keep full Q8 KV; use
   query-aware sparse reads instead.
 - **No int8 GDN state.** GDN state stays f32; recurrence error is not worth the
@@ -92,8 +96,8 @@ The full plan, gates, and fallbacks are in [`docs/plan.md`](docs/plan.md). Summa
 | Milestone | Deliverable | Gate |
 |---|---|---|
 | **M0 Bootstrap** | repo, manifests, docs, experiment skeleton | hashes/specs recorded; no engine claims |
-| **M1 Baseline** | host STREAM/GEMV/attention microbenchmarks; QSA model on CPU/3070; dense A/B | host ≥40 GB/s; reordered GEMV ≥250 GMAC/s; QSA 64k within 1–2 pp |
-| **M2 Host runtime** | PTQ1_0 loader, 2-bit/trit reorder, 4-query GEMV, QSA attention, Q8 KV, GDN f32, MTP/replay | 64k host-only ≥6 tok/s; MTP ≥1.7 token/step |
+| **M1 Baseline** | host STREAM/GEMV/attention microbenchmarks; QSA model on CPU; dense A/B | host ≥40 GB/s; reordered GEMV ≥250 GMAC/s; QSA 64k within 1–2 pp |
+| **M2 Host runtime** | maintained llama.cpp fork + PTQ1_0 loader, 2-bit/trit reorder, 4-query GEMV, QSA attention, Q8 KV, GDN f32, MTP/replay | 64k host-only ≥6 tok/s; MTP ≥1.7 token/step |
 | **M3 FPGA FFN** | 4,000-lane ternary GEMV, DDR tiling, PTQ decode, single-layer replay | ≥28 GB/s sustained; bit-exact vs host |
 | **M4 Integration** | host+FPGA FFN split, PCIe ring, overlap | 64k Q8 + MTP ≥10 tok/s; 12 stretch |
 | **M5 Full TP** | split QKV/GDN as well as FFN | ≥14 tok/s; overlap ≥80% |
@@ -126,7 +130,7 @@ its own hardware before using them as gates.
 | [`docs/decisions/`](docs/decisions/) | scope decisions and rationale |
 | [`docs/research/`](docs/research/) | QSA, host-kernel, long-context notes |
 | [`configs/`](configs/) | model/hardware/experiment manifests |
-| [`host/`](host/) | host runtime (C++/AVX2, planned) |
+| [`host/`](host/) | host runtime: maintained llama.cpp fork + custom kernels (planned) |
 | [`fpga/`](fpga/) | RTL, constraints, Quartus build (planned) |
 | [`experiments/`](experiments/) | pre-registered experiments, one directory per question |
 | [`benchmarks/`](benchmarks/) | benchmark definitions and replay instructions |
@@ -143,7 +147,7 @@ cd TritFabric
 
 # 1. Put the QSA model in the local cache (not committed):
 #    models/bonsai25-27b/Ternary-Bonsai-2.5-27B-PTQ1_0-QSA-bonsai-v1-mtp.gguf
-# 2. Apply the QSA engine patch to the PrismML llama.cpp fork.
+# 2. Port/apply the QSA reference patch into the maintained flufy3d/llama.cpp fork.
 # 3. Run the 64k Q8 + MTP baseline on CPU.
 # 4. Only then start the host runtime and FPGA work.
 
@@ -157,6 +161,8 @@ cd TritFabric
 - QSA engine patch: `patches/bonsai-qsa-engine.patch` in the QSA model repo
 - Board shell: [`flufy3d/MS-FPGA1768-Hardware-Lab`](https://github.com/flufy3d/MS-FPGA1768-Hardware-Lab)
 - llama.cpp fork: [`flufy3d/llama.cpp`](https://github.com/flufy3d/llama.cpp)
+  — maintained by this project; the host runtime may be customized here rather
+  than duplicated from scratch.
 
 ## License
 
