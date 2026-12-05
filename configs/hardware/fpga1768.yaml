@@ -21,12 +21,12 @@ memory:
   ddr_gib_usable: 4.5
   channels: 2
   per_channel_gib: 2.25
-  sustained_gbs: 36.4
-  per_channel_gbs: 18.2
+  sustained_gbs: 36.4       # lab 05_ddr4 (2026-11-19), 576-bit user data; G4 must re-measure >=28 GB/s
+  per_channel_gbs: 18.2     # lab 05_ddr4; theoretical 17.1 GB/s on 64 data bits
 
 host_interface:
   pcie: 2 x x8 Gen3
-  practical_gbs: 7.0-7.5
+  practical_gbs: 7.0-7.5    # lab 07_dma (2026-11-20): 7.105 host->FPGA, 7.065 FPGA->host, 13.031 both
   use: hidden/partial tensors only
 
 planned_use:
@@ -42,3 +42,263 @@ constraints:
   - 27B total weights do not fit; host+FPGA split is mandatory.
   - KV and GDN state stay on host.
   - No per-token weight streaming over PCIe.
+
+# G0 hardware facts, recorded 2026-12-05. Each entry has value, method, command,
+# date and status. status=verified means the value was measured on this board on
+# `date`, or comes from a lab document whose own status is verified on `date`.
+# status=deferred means the value needs a loaded design and is assigned to the
+# milestone that measures it. `basis` separates documented/datasheet values from
+# values measured on this board.
+facts:
+  board_presence:
+    value: 'present: FTDI FT232H 0403:6014 and PCIe 1172:E003 at 02:00.0'
+    method: 'Windows PnP enumeration; JTAG scan through the on-board FT232H'
+    command: 'powershell scripts\board-status.ps1; Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -like "PCI\VEN_1172*" }'
+    date: '2026-12-05'
+    status: verified
+    basis: measured
+    evidence: 'FTDI USB\VID_0403&PID_6014\5&1CC0E58A&0&6 OK; PCI 1172:E003 bus 2 dev 0 fn 0, Gen3 x8, problem 0'
+
+  jtag_idcode:
+    value: '0x02E060DD'
+    method: 'JTAG IDCODE read through the on-board FT232H; cross-checked with a direct MPSSE scan that bypasses Quartus'
+    command: 'jtagconfig --output json --enum; python E:\Projects\MS-FPGA1768-Hardware-Lab\scripts\jtag_mpsse_idcode.py --speed 500000 --raw'
+    date: '2026-12-05'
+    status: verified
+    basis: measured
+    evidence: 'jtagconfig idcode 48259293 (0x02E060DD), ir_len 10; MPSSE raw=bb060740, IDCODE=0x02E060DD'
+
+  jtag_chain:
+    value: '1 device: 10AT115S(1|2), IR length 10; cable Microsoft Catapult (64) [USB-0]'
+    method: 'jtagconfig JSON enumeration'
+    command: 'jtagconfig --output json --enum'
+    date: '2026-12-05'
+    status: verified
+    basis: measured
+
+  ftdi:
+    value: 'FT232H 0403:6014; no serial string programmed (D2XX returns empty); USB instance USB\VID_0403&PID_6014\5&1CC0E58A&0&6, Port_#0006.Hub_#0003'
+    method: 'Windows PnP + FTDI D2XX FT_ListDevices'
+    command: 'Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -like "USB\VID_0403*" }; FT_ListDevices(index, buffer, FT_LIST_BY_INDEX | FT_OPEN_BY_SERIAL_NUMBER)'
+    date: '2026-12-05'
+    status: verified
+    basis: measured
+    note: 'D2XX description is Single RS232-HS; the USB location is the usable identifier because no serial string is programmed.'
+
+  fpga_part:
+    value: 'Altera Arria 10 10AXF40GAA (10AX115 class; equivalence to 10AX115N4F40E3SG is reported)'
+    method: 'lab documentation: FPGA lid marking, Quartus device acceptance, JTAG IDCODE class'
+    command: 'read docs/hardware/fpga.md sections "The part number puzzle" and "Device resources (10AX115 class)"'
+    date: '2026-11-17'
+    status: verified
+    basis: documented
+    note: 'AGENTS.md hardware registry spells 10AXF40AA without the G; the lid and Quartus project use 10AXF40GAA.'
+
+  fpga_resources:
+    value: '1,150,000 LEs; 427,200 ALMs; 2,713 M20K; 1,518 DSP; 48 transceivers (24 per side); FBGA-1517, 40 mm'
+    method: 'Arria 10 product table for the 10AX115 die, via lab documentation'
+    command: 'read docs/hardware/fpga.md section "Device resources (10AX115 class)"'
+    date: '2026-11-17'
+    status: verified
+    basis: documented
+    note: 'Exact binning of 10AXF40GAA is unknown; the OpenCL BSP fits a full 32770-ALM accelerator region.'
+
+  on_chip_ram_total:
+    value: '8.4 MiB (2,713 M20K = 6.8 MiB + 1.6 MiB MLAB)'
+    method: 'Datasheet block count, via lab documentation'
+    command: 'read docs/hardware/fpga.md section "Device resources"; configs/hardware/fpga1768.yaml fpga_resources'
+    date: '2026-11-17'
+    status: verified
+    basis: documented
+
+  on_chip_ram_fit:
+    value: 'not measured; the 1-2 MiB FFN tile is a design target'
+    method: 'requires the M3 FFN build and a Quartus fit report'
+    command: 'quartus_fit + fit.summary for the M3 FFN project'
+    date: 'not measured'
+    status: deferred
+    milestone: M3
+
+  ddr4_devices:
+    value: '10 devices: U2-U6 (bottom channel) and U7-U11 (top channel), 5 per channel'
+    method: 'lab documentation: BOM and pinout CSVs'
+    command: 'read docs/hardware/ddr4.md section "Topology"'
+    date: '2026-11-19'
+    status: verified
+    basis: documented
+    note: 'README.md and docs/hardware/overview.md still say 9 devices; ddr4.md records that the earlier nine-device note was wrong.'
+
+  ddr4_part:
+    value: 'SK hynix H5AN4G6NAFR-UHC, 4 Gb, x16, DDR4-2400 17-17-17 parts'
+    method: 'lab documentation: BOM + datasheet'
+    command: 'read docs/hardware/ddr4.md section "Topology"'
+    date: '2026-11-19'
+    status: verified
+    basis: documented
+
+  ddr4_per_channel:
+    value: '72-bit channel (64 data + 8 ECC); 2.5 GiB physical, 2.25 GiB reachable, 2 GiB data'
+    method: 'lab documentation: device count and wiring'
+    command: 'read docs/hardware/ddr4.md sections "Topology" and "Capacity"'
+    date: '2026-11-19'
+    status: verified
+    basis: documented
+
+  ddr4_total:
+    value: '2 channels: 5 GiB physical, 4.5 GiB reachable, 4 GiB data with ECC'
+    method: 'lab documentation: per-channel capacity x 2'
+    command: 'read docs/hardware/ddr4.md section "Capacity"'
+    date: '2026-11-19'
+    status: verified
+    basis: documented
+
+  ddr4_speed:
+    value: 'DDR4-2133, 1066.667 MHz memory clock, 72-bit; theoretical 17.1 GB/s per channel and 34.1 GB/s both on 64 data bits'
+    method: 'lab documentation: oscillator frequency + EMIF IP valid-frequency report'
+    command: 'read docs/hardware/ddr4.md section "Speed"'
+    date: '2026-11-19'
+    status: verified
+    basis: documented
+
+  ddr4_capacity_test:
+    value: 'both channels 2304 MiB each passed walking-one + PRBS-31, 0 errors'
+    method: 'lab 05_ddr4 measurement'
+    command: 'read lab-log/2026-11-19-05-shell-ddr4.md'
+    date: '2026-11-19'
+    status: verified
+    basis: lab-measured
+    note: 'This is a lab result with projects/05_ddr4, not a TritFabric gate.'
+
+  ddr4_bandwidth:
+    value: 'not measured for the TritFabric FFN design; G4 target >=28 GB/s sustained'
+    method: 'requires the M3 FFN bitstream and a DDR traffic generator; report GB/s and DDR utilization'
+    command: 'M3 DDR benchmark (same method as lab 05_ddr4, at least 3 repetitions)'
+    date: 'not measured'
+    status: deferred
+    milestone: M3
+    note: 'Existing lab 05_ddr4 measured 18.2 GB/s per channel with 576-bit user data on 2026-11-19; 36.4 GB/s both channels is that lab number, not a TritFabric result. Theoretical 64-bit data bandwidth is 34.1 GB/s.'
+
+  pcie_edge:
+    value: 'x16 physical edge; 2 independent x8 Gen3 endpoints (lanes 0-7 and 8-15); 1 x8 to the Mellanox NIC via OCuLink'
+    method: 'lab documentation'
+    command: 'read docs/hardware/pcie.md section "Overview"; docs/hardware/overview.md section "Interfaces"'
+    date: '2026-11-20'
+    status: verified
+    basis: documented
+
+  pcie_enumeration_now:
+    value: 'PCIe #1: 1172:E003 at 02:00.0, Gen3 x8, BAR0 64-bit, driver 1.1.0.0, problem 0'
+    method: 'Windows PnP enumeration'
+    command: 'Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -like "PCI\VEN_1172*" }; Get-PnpDeviceProperty -InstanceId ...'
+    date: '2026-12-05'
+    status: verified
+    basis: measured
+    note: 'No Microsoft 1414:* device is present. The config flash was rewritten with projects/05_ddr4 on 2026-11-19, so the card boots as 1172:E003; the factory 1414:B204 image is gone (lab-log/2026-11-19-flash-program.md).'
+
+  pcie_runtime_link:
+    value: 'not measured for the TritFabric design; the current lab shell link is Gen3 x8'
+    method: 'requires the M4 integration bitstream and a cold boot so the BIOS assigns the 64-bit BAR; record CurrentLinkSpeed/Width, MPS and MRRS'
+    command: 'Get-PnpDeviceProperty DEVPKEY_PciDevice_CurrentLinkSpeed/CurrentLinkWidth; fpga1768 dma info'
+    date: 'not measured'
+    status: deferred
+    milestone: M4
+
+  pcie_dma_lab:
+    value: '7.105 GB/s host->FPGA; 7.065 GB/s FPGA->host; 13.031 GB/s both (MPS 256, MRRS 512)'
+    method: 'lab 07_dma measurement'
+    command: 'read lab-log/2026-11-20-dma.md'
+    date: '2026-11-20'
+    status: verified
+    basis: lab-measured
+    note: 'Lab reference with projects/07_dma; TritFabric per-token latency is deferred to M4/G5.'
+
+  pcie_sync_latency:
+    value: 'not measured for the TritFabric ring; G5 target <3 ms/step'
+    method: 'requires the M4 PCIe ring, pinned buffers and doorbell'
+    command: 'M4 integration benchmark'
+    date: 'not measured'
+    status: deferred
+    milestone: M4
+
+  qsfp_retimer:
+    value: '1 x QSFP+ (4 lanes, 40/50G) through TI DS250DF810 8-channel retimer U17 at I2C 0x22; 644.53125 MHz reference Y5'
+    method: 'lab documentation + I2C register access'
+    command: 'read docs/hardware/ethernet-qsfp.md; lab-log/2026-11-19-retimer-bypass.md'
+    date: '2026-11-19'
+    status: verified
+    basis: documented
+
+  qsfp_link:
+    value: 'not tested; no QSFP module was inserted'
+    method: 'requires a module or loopback and a design that drives the QSFP transceivers'
+    command: 'not scheduled'
+    date: 'not measured'
+    status: deferred
+    milestone: 'not scheduled; QSFP is outside the TritFabric FFN path'
+
+  power_inputs:
+    value: 'PCIe edge 12 V + 3.3 V; auxiliary 6-pin 12 V; ~75 W class device'
+    method: 'lab documentation'
+    command: 'read docs/hardware/power.md sections "Inputs" and "Safety"'
+    date: '2026-11-19'
+    status: verified
+    basis: documented
+    note: 'The input topology is reported by the lab docs; 12 V input telemetry was verified on 2026-11-19.'
+
+  thermal_lab:
+    value: 'no fan: 130.2 degC die, power loss 78 s later; small fan: 47.7-49.0 degC steady'
+    method: 'lab measurements'
+    command: 'read lab-log/2026-11-19-05-shell-ddr4.md; docs/hardware/power.md section "Safety"'
+    date: '2026-11-19'
+    status: verified
+    basis: lab-measured
+
+  thermal_limit:
+    value: 'no published board Tj limit found in the lab docs; airflow is mandatory'
+    method: 'documentation search'
+    command: 'read docs/hardware/power.md; docs/hardware/fpga.md section "Timing / speed grade"'
+    date: '2026-12-05'
+    status: deferred
+    milestone: M3
+    note: 'Record die temperature and Quartus power during the M3 FFN replay; do not assume a limit from another Arria 10 board.'
+
+  board_pcb:
+    value: 'M1003380-005'
+    method: 'lab documentation: PCB silkscreen'
+    command: 'read docs/00-what-is-this-board.md section "Names and numbers found on the hardware"'
+    date: '2026-11-17'
+    status: verified
+    basis: documented
+
+  board_serial:
+    value: 'no unique board serial found in the lab docs; U16 M24128 EEPROM at I2C 0x51 has not been read'
+    method: 'documentation search; requires an FPGA I2C master'
+    command: 'read docs/hardware/i2c.md bus #2; read EEPROM 0x51 with projects/06_i2c_telemetry or later'
+    date: 'not measured'
+    status: deferred
+    milestone: 'M3 (one-off I2C read; not a G0 gate)'
+
+  mac_address:
+    value: 'not found in the lab docs; the Mellanox NIC is a separate endpoint and its management bus was not read'
+    method: 'documentation search; requires NIC management access or the board EEPROM'
+    command: 'read docs/hardware/mellanox-nic.md; docs/hardware/i2c.md bus #3'
+    date: 'not measured'
+    status: deferred
+    milestone: 'not scheduled (not needed for the FPGA FFN path)'
+
+  config_flash:
+    value: 'Micron N25Q00AA, 1 Gb (128 MB), ASx4, EPCQL1024-compatible'
+    method: 'lab documentation'
+    command: 'read docs/hardware/fpga.md section "Configuration scheme"'
+    date: '2026-11-19'
+    status: verified
+    basis: documented
+
+  config_flash_state:
+    value: 'programmed with projects/05_ddr4 (1172:E003) on 2026-11-19; Microsoft 1414:B204 image gone; raw backup SHA-256 4C727C31...9326C kept outside the repo'
+    method: 'lab log'
+    command: 'read lab-log/2026-11-19-flash-program.md'
+    date: '2026-11-19'
+    status: verified
+    basis: lab-measured
+    note: 'No flash operation was performed for this G0 task.'

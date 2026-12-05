@@ -17,10 +17,10 @@ memory:
   total_gib: 32
   dimms: 4 x 8 GiB
   type: DDR4-2133
-  configured_mts: 2176
+  configured_mts: 2176      # SMBIOS ConfiguredClockSpeed; rated 2133
   channels: 4
-  theoretical_gbs: 68.3
-  measured_read_gbs_loaded: 42
+  theoretical_gbs: 68.3     # at rated 2133 MT/s; 69.6 at configured 2176
+  measured_read_gbs_loaded: 42  # earlier loaded run; G1 needs idle median >=40, 3 reps (deferred M1)
 gpu:
   model: NVIDIA RTX 3070
   vram_gib: 8
@@ -32,3 +32,164 @@ targets:
   reordered_gemv_4query_gmac_s: ">=250"
   host_only_64k_tok_s: ">=6"
   integrated_64k_tok_s: ">=10"
+
+# G0 host facts, recorded 2026-12-05 with CIM/PnP and the installed toolchain.
+# Same value/method/command/date/status convention as
+# configs/hardware/fpga1768.yaml. status=verified is measured on this host;
+# status=deferred needs the named M1 milestone benchmark.
+facts:
+  cpu_model:
+    value: 'Intel Core i7-5820K, Haswell-E, socket LGA2011-3 (SMBIOS SOCKET 2011), 3.301 GHz max'
+    method: 'Win32_Processor'
+    command: 'Get-CimInstance Win32_Processor | Select-Object Name,NumberOfCores,NumberOfLogicalProcessors,MaxClockSpeed,L3CacheSize'
+    date: '2026-12-05'
+    status: verified
+    basis: measured
+
+  cpu_cores_threads:
+    value: '6 cores / 12 threads; L3 15 MiB (15,360 KiB)'
+    method: 'Win32_Processor'
+    command: 'Get-CimInstance Win32_Processor | Select-Object NumberOfCores,NumberOfLogicalProcessors,L3CacheSize'
+    date: '2026-12-05'
+    status: verified
+    basis: measured
+
+  cpu_simd:
+    value: 'AVX2=1, FMA=1, BMI2=1; AVX-512F/BW/VL=0; XCR0=0x7'
+    method: 'CPUID leaf 1 and leaf 7 executed locally'
+    command: 'cl /O2 cpuid.c && cpuid.exe (MSVC 14.33)'
+    date: '2026-12-05'
+    status: verified
+    basis: measured
+    note: 'Matches the Haswell-E expectation in host.yaml: AVX2/FMA3 and no AVX-512. VNNI and AMX were not separately tested.'
+
+  motherboard:
+    value: 'ASUS X99-E Rev 1.xx; BIOS 1801 (2017-08-11); 8 DIMM slots (Win32_PhysicalMemoryArray.MemoryDevices=8)'
+    method: 'Win32_BaseBoard, Win32_BIOS, Win32_PhysicalMemoryArray'
+    command: 'Get-CimInstance Win32_BaseBoard; Get-CimInstance Win32_BIOS; Get-CimInstance Win32_PhysicalMemoryArray'
+    date: '2026-12-05'
+    status: verified
+    basis: measured
+
+  dimm_population:
+    value: '4 DIMMs in DIMM_A1, B1, C1, D1 (one per channel); 4 of 8 slots populated'
+    method: 'Win32_PhysicalMemory DeviceLocator/BankLabel'
+    command: 'Get-CimInstance Win32_PhysicalMemory | Select-Object BankLabel,DeviceLocator,Capacity,Speed,ConfiguredClockSpeed,PartNumber'
+    date: '2026-12-05'
+    status: verified
+    basis: measured
+
+  dimm_part:
+    value: 'Kingston KHX2133C14/8G, 8 GiB each'
+    method: 'Win32_PhysicalMemory PartNumber'
+    command: 'Get-CimInstance Win32_PhysicalMemory | Select-Object DeviceLocator,Capacity,PartNumber'
+    date: '2026-12-05'
+    status: verified
+    basis: measured
+
+  dimm_speed:
+    value: 'rated 2133 MT/s; SMBIOS ConfiguredClockSpeed 2176 MT/s on all four DIMMs'
+    method: 'Win32_PhysicalMemory Speed/ConfiguredClockSpeed'
+    command: 'Get-CimInstance Win32_PhysicalMemory | Select-Object DeviceLocator,Speed,ConfiguredClockSpeed'
+    date: '2026-12-05'
+    status: verified
+    basis: measured
+    note: '2176/2133 = 1.020, consistent with the ~102 MHz BCLK measured in the lab DMA log; the BIOS base clock was not checked in this task.'
+
+  memory_channels:
+    value: '4 channels populated (A/B/C/D), one DIMM per channel'
+    method: 'Win32_PhysicalMemory DeviceLocator set'
+    command: 'Get-CimInstance Win32_PhysicalMemory | Select-Object DeviceLocator'
+    date: '2026-12-05'
+    status: verified
+    basis: measured
+
+  total_ram:
+    value: '32 GiB installed (4 x 8 GiB); Win32_ComputerSystem TotalPhysicalMemory 34,266,341,376 bytes (31.91 GiB) after firmware reservation'
+    method: 'Win32_PhysicalMemory sum + Win32_ComputerSystem'
+    command: 'Get-CimInstance Win32_PhysicalMemory | Measure-Object Capacity -Sum; Get-CimInstance Win32_ComputerSystem | Select-Object TotalPhysicalMemory'
+    date: '2026-12-05'
+    status: verified
+    basis: measured
+
+  memory_bandwidth_theoretical:
+    value: '68.3 GB/s at rated 2133 MT/s (4 x 2133 x 8 B); 69.6 GB/s at configured 2176 MT/s'
+    method: 'computed from measured DIMM speed and populated channels'
+    command: 'arithmetic from Win32_PhysicalMemory'
+    date: '2026-12-05'
+    status: verified
+    basis: computed
+
+  memory_measured_read:
+    value: 'not re-measured in G0; an earlier loaded run recorded 42 GB/s'
+    method: 'requires the M1 STREAM benchmark, idle host, at least 3 repetitions, median'
+    command: 'M1 STREAM read/copy/triad, 6 and 12 threads'
+    date: 'not measured'
+    status: deferred
+    milestone: M1
+    note: 'G1 requires idle read >=40 GB/s; the existing 42 GB/s number was taken with background load.'
+
+  gpu:
+    value: 'NVIDIA GeForce RTX 3070, 8192 MiB, driver 621.14, PCI 01:00.0'
+    method: 'nvidia-smi + Win32_VideoController'
+    command: 'nvidia-smi --query-gpu=name,memory.total,driver_version,pci.bus_id --format=csv'
+    date: '2026-12-05'
+    status: verified
+    basis: measured
+
+  gpu_role:
+    value: 'optional development/measurement only; not a deployment dependency; the 3070 may be idle or absent for G1/G3/G5'
+    method: 'project policy'
+    command: 'read docs/plan.md sections 2 and 14; configs/hardware/host.yaml gpu.role'
+    date: '2026-12-05'
+    status: verified
+    basis: policy
+    note: 'No TritFabric deployment path may require the 3070; host CPU + 1768 is the deployment target.'
+
+  fpga_card_slot:
+    value: 'FPGA card at PCI bus 2, device 0, function 0; parent root port 8086:2F04; UINumber 6; link Gen3 x8; lab slot PCIEX16_2 (x8)'
+    method: 'Windows PnP'
+    command: 'Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -like "PCI\VEN_1172*" }; Get-PnpDeviceProperty -InstanceId ...'
+    date: '2026-12-05'
+    status: verified
+    basis: measured
+
+  os:
+    value: 'Microsoft Windows 10 Pro, 10.0.19045, build 19045, 64-bit'
+    method: 'Win32_OperatingSystem'
+    command: 'Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,BuildNumber,OSArchitecture'
+    date: '2026-12-05'
+    status: verified
+    basis: measured
+
+  powershell:
+    value: '5.1.19041.6456 (Desktop edition)'
+    method: '$PSVersionTable'
+    command: '$PSVersionTable.PSVersion.ToString()'
+    date: '2026-12-05'
+    status: verified
+    basis: measured
+
+  cmake:
+    value: '4.1.2 at E:\msys64\ucrt64\bin\cmake.exe'
+    method: 'Get-Command cmake + cmake --version'
+    command: 'Get-Command cmake; cmake --version'
+    date: '2026-12-05'
+    status: verified
+    basis: measured
+
+  msvc:
+    value: 'Visual Studio 2022 Community 17.6.3; MSVC 14.33.31629 default (cl 19.33.31631 x64), 14.36.32532 also installed (cl 19.36.32534); cl is not on PATH, use vcvars64.bat'
+    method: 'vswhere + cl/link version'
+    command: 'vswhere -latest -products * -property installationPath; cmd /c "call vcvars64.bat && cl"'
+    date: '2026-12-05'
+    status: verified
+    basis: measured
+
+  disk_e:
+    value: 'E: NTFS volume SPK, 3,726.01 GiB total, 1,981.37 GiB free at final check (1,987.91 GiB at first check; dynamic)'
+    method: 'Win32_LogicalDisk'
+    command: 'Get-CimInstance Win32_LogicalDisk -Filter "DeviceID=''E:''" | Select-Object DeviceID,FileSystem,Size,FreeSpace,VolumeName'
+    date: '2026-12-05'
+    status: verified
+    basis: measured
