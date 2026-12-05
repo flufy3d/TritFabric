@@ -103,6 +103,18 @@ while (p < b.length) {
 '@ | node
 ```
 
+## Runtime gate (2026-12-05)
+
+The model is **not loadable by an engine without the QSA patch**, even in dense mode:
+the non-QSA build aborts with `expected 946, got 866` because it never creates the
+80 indexer tensors. The patched build (`ba8becb` + patch) loads all 946 tensors.
+
+A 4k-context smoke (6 threads, `-ngl 0 -fa on`, Q8 K/V, MTP draft 3, 24 generated
+tokens) reported **2.0 t/s prompt, 1.6 t/s generation**. This is a smoke, not a
+gate: it shows the loader and the MTP path work, and that short-context decode is
+weight-bound. The PTQ1_0 path in that build is the generic C `vec_dot`; the G1
+4-query kernel work is the next lever. No 64k run has been made.
+
 ## Maintained engine and patch
 
 The fork dispatches `LLM_ARCH_QWEN35` and `LLM_ARCH_QWEN3NEXT` separately. Both have NextN code. In the hybrid memory branch, `needs_mem_idx` selects QWEN4EXP or KIMI_K31. The QWEN4EXP graph loads its own indexer settings. QWEN35 sets up ordinary hybrid attention/recurrent memory and its trunk builds ordinary attention. There is no Bonsai `blk.*.indexer.*` loader or sparse selection in its graph. Recurrent state is allocated as F32. [Memory dispatch](https://github.com/flufy3d/llama.cpp/blob/04134d65f70c5edc655e96a2548c6ceaa2f39ebb/src/llama-model.cpp) · [indexer cache](https://github.com/flufy3d/llama.cpp/blob/04134d65f70c5edc655e96a2548c6ceaa2f39ebb/src/llama-memory-hybrid-idx.h) · [Qwen3.5](https://github.com/flufy3d/llama.cpp/blob/04134d65f70c5edc655e96a2548c6ceaa2f39ebb/src/models/qwen35.cpp) · [Qwen3-Next](https://github.com/flufy3d/llama.cpp/blob/04134d65f70c5edc655e96a2548c6ceaa2f39ebb/src/models/qwen3next.cpp) · [Qwen4exp](https://github.com/flufy3d/llama.cpp/blob/04134d65f70c5edc655e96a2548c6ceaa2f39ebb/src/models/qwen4exp.cpp)
