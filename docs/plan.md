@@ -147,6 +147,10 @@ FPGA 1768
 - 128k 只做记录，不作为主门；若 128k 掉点 >5 pp，128k 降级为实验模式。
 - MTP 每步 ≥1.7 token；若 <1.5，10–12 目标下调。
 
+**状态（2026-12-05）：** 模型已锁定，PTQ1_0 + QSA 已合并进
+`flufy3d/llama.cpp` master（`18e1fa823`），CPU 4k dense 1.8 tok/s、QSA mask
+路径可运行；见 `reports/m1-engine-port.md`。G1 基准与 64k 运行尚未开始。
+
 **失败分支**
 
 - QSA 质量不过 → 回退 dense 64k + 优化 AVX2 attention；目标 9–12。
@@ -311,6 +315,7 @@ FPGA 1768
 
 ---
 
-**当前下一步：** M0/M1。先拉 QSA PTQ1_0 MTP 6.00 GiB，按 patch 在 CPU 上跑
-64k Q8 + MTP；同时复测 host STREAM 和 4-query GEMV。两个数字决定后面是否值得
-写 RTL。
+**当前下一步：** M1。引擎已合并（`llama.cpp` master `18e1fa823`），模型与 QSA
+patch 已锁定；接下来先做 G1 host 基准（STREAM、PTQ1_0 1/2/4-query、2-bit/trit
+重排），再跑 64k dense 与 QSA mask 基线，记录 `bytes/token`、tok/s、peak RAM、
+MTP 接受率。两个数字决定后面是否值得写 RTL。

@@ -29,9 +29,11 @@ any custom runtime or RTL?
 
 ## Status
 
-- [ ] Model downloaded and hashed
-- [ ] QSA patch applied
+- [x] Model downloaded and hashed
+- [x] QSA patch applied
 - [ ] CPU 64k Q8 + MTP measured
 - [ ] Optional 3070 comparison measured
 - [ ] Quality A/B complete
 - [ ] Gate decision recorded
+
+Port details and smoke numbers: `reports/m1-engine-port.md`.
