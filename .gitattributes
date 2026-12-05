@@ -1,0 +1,21 @@
+* text=auto
+*.md text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf
+*.py text eol=lf
+*.c text eol=lf
+*.h text eol=lf
+*.cpp text eol=lf
+*.hpp text eol=lf
+*.sv text eol=lf
+*.v text eol=lf
+*.tcl text eol=lf
+*.sdc text eol=lf
+*.qsf text eol=lf
+*.gguf binary
+*.safetensors binary
+*.npz binary
+*.pt binary
+*.sof binary
+*.jic binary
+*.pof binary
