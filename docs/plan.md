@@ -57,7 +57,7 @@ FPGA 1768
 
 | 里程碑 | 周期 | 交付物 | 通过门 |
 |---|---|---|---|
-| **M0 Bootstrap** | 第 0 周 | repo、README、计划、manifest、实验骨架 | 所有哈希/规格落盘；无引擎声明 |
+| **M0 Bootstrap** | 完成 | repo、README、计划、manifest、实验骨架 | ✅ G0 2026-12-05 |
 | **M1 Baseline** | 第 1–2 周 | host STREAM/GEMV/attention 微基准；QSA 64k CPU；dense A/B | G1 带宽/内核；G2 QSA 质量 |
 | **M2 Host runtime** | 第 3–5 周 | 维护 fork + PTQ1_0 loader、2-bit/trit 重排、4-query GEMV、QSA attention、Q8 KV、GDN f32、MTP | G3 host-only 64k ≥6 tok/s |
 | **M3 FPGA FFN** | 第 6–9 周 | 4,000-lane ternary GEMV、DDR tiling、PTQ decode、单层回放 | G4 ≥28 GB/s；bit-exact |
@@ -91,6 +91,17 @@ FPGA 1768
 - 模型 SHA256、文件大小、tensor 数、QSA indexer 数、MTP 头存在性记录在 manifest。
 - 板卡 IDCODE、DDR 容量/带宽、PCIe 链路宽度、host 内存通道记录。
 - 仓库无未说明的大文件；`models/`、`runs/` 被忽略。
+
+**状态（2026-12-05）：通过。**
+
+- 模型 `Ternary-Bonsai-2.5-27B-PTQ1_0-QSA-bonsai-v1-mtp.gguf` 已下载；
+  6,442,564,320 B；SHA256 `c800d52b…7b68`；946 tensors；16 个 indexer（80 tensors）；
+  `blk.64` MTP。见 `configs/models/bonsai25-27b-qsa.yaml` 与
+  `docs/research/model-acquisition.md`。
+- 板卡 IDCODE `0x02E060DD`；DDR 4.5 GiB 可达（物理 5 GiB，ECC）；当前 PCIe
+  Gen3 x8；host 4 通道 DDR4-2133 全插满。见 `configs/hardware/` 与
+  `reports/g0-hardware.md`。
+- `models/`、`runs/` 已在 `.gitignore`；仓库无未说明的大文件。
 
 ## 5. M1 Baseline（第 1–2 周）
 
@@ -147,7 +158,8 @@ FPGA 1768
 **任务**
 
 - 以 `flufy3d/llama.cpp` 为 host runtime 基座；QSA/MTP/FPGA FFN 以最小侵入方式加入，
-  保留 upstream patch/merge 能力；记录 pin 的 commit。
+  保留 upstream patch/merge 能力；记录 pin 的 commit。PTQ1_0（Prism 类型 143）与
+  Qwen3.5 QSA 以独立提交移植进该 fork，不保留第二套引擎目录（ADR 0003）。
 - PTQ1_0 权重加载：5-trit/byte 解码；Hadamard/scale 融合。
 - 加载时无损重排为 2 bit/trit（host 侧多占约 28% 内存，约 3.2 GB）。
 - 4-query 批量 GEMV；12 线程；非临时写。

@@ -37,8 +37,9 @@
 - Use the hardware lab shell and board scripts from
   `E:\Projects\MS-FPGA1768-Hardware-Lab`.
 - Host runtime base: `E:\Projects\llama.cpp` (`flufy3d/llama.cpp`). This is a
-  maintained fork and may be customized for QSA/MTP/FPGA FFN; pin the exact
-  commit in experiment reports. Do not vendor a second copy without a reason.
+  maintained fork shared with other projects: land extensions there as narrow
+  commits on a feature branch, verify a CPU build, and push to `origin`; do not
+  keep a second engine checkout. Pin the exact commit in experiment reports.
 - QSA reference patch: `PrismML-Eng/llama.cpp` (`prism` branch).
 - Python analysis uses a project-local venv once created; do not use system Python.
 
