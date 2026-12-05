@@ -159,7 +159,18 @@ FPGA 1768
 
 **状态（2026-12-05）：** 模型已锁定，PTQ1_0 + QSA 已合并进
 `flufy3d/llama.cpp` master（`18e1fa823`），CPU 4k dense 1.8 tok/s、QSA mask
-路径可运行；见 `reports/m1-engine-port.md`。G1 基准与 64k 运行尚未开始。
+路径可运行；见 `reports/m1-engine-port.md`。G1 host 两项在 12 线程达标
+（read 42.8 GB/s、4-query 262.9 GMAC/s），PCIe 未测，G1 未闭合。
+
+新增两个关键实测（`reports/m1-prefill-mtp.md`）：
+
+- **prefill 只有 2.4 tok/s**：PTQ1_0 的 `vec_dot` 只支持 `nrc==1`，prefill 没有
+  权重复用；64k 冷 prefill 约 7.6 小时，不是 25–35 分钟。
+- **MTP draft 3 反而更慢**（1.3 vs 1.8 tok/s）：验证 4 行时权重被读 4 次。
+  推断接受率约 2.9 token/step，但成本模型失败。4-query 内核是 1.3→~5 tok/s
+  的关键，不是可选优化。
+
+64k QSA-mask 单臂基线已在夜间运行；dense A/B 质量测量等 prefill 内核提速后再做。
 
 **失败分支**
 
