@@ -141,6 +141,16 @@ FPGA 1768
 - 重排后 4-query GEMV ≥ **250 GMAC/s**；若 <200，先优化或把更多权重划给 FPGA。
 - PCIe 10 KiB 往返 <10 µs；128 次/步 <3 ms。
 
+**状态（2026-12-05）：host 两项部分通过，G1 未闭合。**
+
+- STREAM read 42.80 GB/s（12 线程）；6 线程 39.3–43.1 GB/s，受后台负载影响。
+- 重排 + 4-query GEMV **262.9 GMAC/s**（12 线程）；6 线程仅 166.9，
+  部署 FFN 必须用满 12 硬件线程。
+- 原生 1.75 bpw 格式 4-query 只有 145.2 GMAC/s，**load-time 重排是必需项**。
+- int8 峰值修正为 369.9 GMAC/s（旧 1,102 把 `vpmaddwd` 的 16 个乘积重复计入）。
+- PCIe 往返延迟尚未测量，因此 G1 不能关闭。数据见
+  `docs/research/host-kernel.md` 与 `runs/01-host-kernel/`。
+
 **门 G2（QSA 质量）**
 
 - 64k QSA vs dense：RULER/NoLiMa 掉点 ≤1–2 pp；PPL 恶化 ≤2%。
