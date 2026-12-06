@@ -68,3 +68,41 @@ next work is a multi-column PTQ1_0 kernel:
 3. With 2.9 accepted tokens/step and a 4-column kernel at ~263 GMAC/s, the
    arithmetic budget is ~0.41 s/step over 27 GMAC/token, i.e. ~7 tok/s before
    attention; 6 tok/s is plausible only if the sparse KV path is also active.
+
+## Correction and new measurements (2026-12-06)
+
+**The mask path does not read the full 2.1 GiB KV.** The CPU flash-attn kernel
+checks `mv == -INFINITY` and `continue`s *before* the K/V load
+(`ggml/src/ggml-cpu/ops.cpp:9116`), so the QSA mask path already reads only the
+selected cells: about **68.1 MiB/token**, not 2.1 GiB. The 2.1 GiB figure applies
+only to `LLAMA_QSA_DENSE=1` full attention, which measured **1,092.6 ms/token** of
+FA and **0.485 tok/s** decode. Corrected bytes/token: ~6.0 GB weights +
+68 MiB KV + 151 MB GDN ≈ **6.2 GB/token**.
+
+The `kv_rows` compact path (`feat/qsa-sparse-decode`, `6fa965230`) is bit-exact
+but saves only the 64k mask scan: **1.453 vs 1.410 tok/s** (+3% at 32 tokens,
++1.8% at 128). It is disabled for MTP because the verify batch has `n_tokens > 1`.
+
+State save/load works: a 2.69 GB state for 64,583 tokens loads and decodes with
+identical token IDs; the 64k prefill itself took **4.99 h (3.59 tok/s)** and was
+done once.
+
+### 64k MTP draft 3 (same state, 32 tokens, median of 3)
+
+| Arm | committed tok/s | median step | committed/step | peak RAM |
+|---|---:|---:|---:|---:|
+| MTP off, mask path | **1.557** | 0.6755 s | 1.000 | 8,464 MiB |
+| MTP d3, sparse flag | **1.210** | 1.3869 s | 1.600 | 9,378 MiB |
+| MTP d3, dense mask | **1.205** | 1.4130 s | 1.600 | 9,370 MiB |
+
+MTP is **22% slower** than no-MTP at 64k. Tokens are identical across all nine
+runs (sha256 `2c6fa69f…a5848bed`), so the loss is cost, not quality: the 4-row
+verify batch costs ~2.0× one token (native multicol kernel is only 1.86× at four
+columns), while only ~1.6 tokens are committed per step. The draft head itself
+accepts 100% of the drafts it emits, but it emits only ~1 token per step; the
+verify cost therefore cannot be amortised.
+
+Consequences: revised G3 (64k + MTP ≥2.0) **FAILS** at 1.21; the best host-only
+64k number is **1.56 tok/s without MTP**. Further kv_rows work is pointless; the
+levers are (a) cheaper 4-row verification, (b) drafting more than one token per
+step, or (c) a revised gate.
