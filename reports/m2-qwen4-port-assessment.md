@@ -1,13 +1,18 @@
 # Qwen4 ternary port assessment
 
-> Status: 2026-12-06. Part00 verified; full model download in progress. The
-> speed numbers are estimates from `docs/research/qwen4-ternary.md`, not measured.
+> Status: 2026-12-06. Full model verified; the CPU engine loads it and produces
+> coherent text at 2048 context. The 32k prefill/decode measurement is running.
+> All speed numbers are host-only; the FPGA path is still an estimate.
 
 ## What is verified
 
 - `AitherZeal-35B-v2-PTQ1_0-MoTE.gguf.part00` SHA-256
   `6d980ef8d077e4be2fc8955aaaa49a63b5070dc70567f443d1080479521d6e1a` matches the
   release `SHA256SUMS.txt` and `MANIFEST.json`.
+- The 13 parts verify individually and the reassembled file is
+  **23,550,832,512 B** with SHA-256
+  `100ba4d5f1bcc919d419416a03ae137d26d902785e11f52207d28cbfbf97c637`, matching
+  the release tag `aitherzeal-35b-v2-ptq1-mote`.
 - GGUF v3, **882 tensors**, 76 metadata, architecture **`qwen4exp`**.
 - Tensor table total **21.923 GiB** (23.54 GB):
 
@@ -22,61 +27,91 @@
 
 - **No MTP / nextn tensors** in this GGUF. The native Qwen4 MTP head is a
   separate file; AitherZeal v2 does not ship it.
+- Config cross-check against `Qwen/Qwen4-35B-A3B` `text_config`: 40 layers
+  (30 GDN + 10 full attention), hidden 2048, 16 Q / 2 KV heads, head_dim 256,
+  256 experts / 8 active, expert FF 512, shared expert 512, HC count 4 / low
+  rank 256, QSA indexer 4 heads × 128 with top-2048 and compress ratio 4,
+  PLE n-gram 3 with 8 heads per n-gram, `output_gate_type = sigmoid`.
 
-## The fork already has the graph
+## Engine fixes needed to run
 
-`flufy3d/llama.cpp` (current tree, `feat/qsa-sparse-decode`, based on master
-`999892713`) already contains:
+The fork (`feat/qsa-sparse-decode`, pin **`104431274`**) already had the whole
+`qwen4exp` graph. Three narrow fixes were needed:
 
-- `src/models/qwen4exp.cpp` — Qwen4 MoE, Gated DeltaNet, QSA indexer, hyper-
-  connections, PLE, shared experts.
-- `LLM_ARCH_QWEN4EXP` in `src/llama-arch.cpp` / `src/llama-model.cpp`.
-- `build_moe_ffn(... ffn_up_exps, ffn_gate_exps, ffn_down_exps ...)`.
-- `ggml_compute_forward_mul_mat_id` on the CPU; it calls the type's `vec_dot`.
-- PTQ1_0 type traits and the AVX2 `vec_dot` from the Bonsai port.
+1. **Duplicate GGUF keys.** The release writes `prism.hadamard.block_size`,
+   `awzeal.ptq1.group_size` and `awzeal.quant.policy` twice. `gguf.cpp` now warns
+   and keeps the first value instead of rejecting the file (`4b09149db`).
+2. **`tokenizer.ggml.pre = qwen4`.** The official Qwen4 `tokenizer.json` uses the
+   same regex as `qwen35`; map the name to `LLM_VOCAB_PRE_TYPE_QWEN35`
+   (`467a51cce`).
+3. **Implicit Hadamard folding.** The file only carries
+   `prism.hadamard.block_size = 512`; it has no `version`, `transform` or
+   `weight_names`. The routed experts are folded with an identity-sign
+   normalized Sylvester Hadamard: `awzeal_qwen4_gguf.cu` runs FWHT-512 on the
+   MoE input before gate/up and on the SwiGLU output before down, while the
+   shared expert and the trunk stay unrotated. `load_hparams_hadamard` now
+   registers exactly `ffn_{gate,up,down}_exps` for all 40 layers when the
+   version key is absent (`104431274`). Without this the model loads but emits
+   the prompt back as garbage.
 
-**Consequence:** the Qwen4 graph does not need to be ported. The missing piece is
-the PTQ1_0 expert path in `mul_mat_id`:
+## Format compatibility
 
-- `mul_mat_id` calls `vec_dot(..., nrc=1)` per expert row. For **decode** (one
-  token) this is exactly what the PTQ1_0 kernel supports, so the model may load
-  and run as-is.
-- For **prefill** (many tokens) `mul_mat_id` does not use the PTQ1_0 multi-column
-  kernel, so prefill re-reads weights per token. Slow, but not a correctness
-  blocker.
-- The expert tensor is 3D `(2048, 512, 256)`; `mul_mat_id` selects the expert
-  slice by id. The row size/stride comes from the type traits; PTQ1_0's block
-  size (128) and row size must match the tensor's `nb01`.
+- PTQ1_0 block is 28 B: 24 B `qs` (5 trits/byte), 2 B `qh` (4 trits/byte),
+  2 B fp16 scale, matching awzeal's 7 × `uint32` block (`w6` low half = `qh`,
+  high half = `d`).
+- The trit order matches awzeal's `trits4_dp4a`: `qs[0..15]` covers elements
+  `m + 16k` (k = 0..4), `qs[16..23]` covers `80 + m + 8k`, and `qh` covers
+  `120..127` as `[qh0 p1, qh1 p1, qh0 p3, qh1 p3, qh0 p9, qh1 p9, qh0 p27,
+  qh1 p27]`.
+- The PLE hash is the reference: awzeal's
+  `python/awzeal_qwen4_engine.py::_ple_hash_rows` says it is an "exact match to
+  `llm_graph_input_qwen4exp_ple::set_input` in `qwen4exp.cpp`".
+
+## Measured: 2048-context smoke
+
+Host only, `-c 2048 -n 24`, Q8_0 KV, `-fa on`, 6 threads:
+
+| Metric | Value |
+|---|---:|
+| Load | OK, 882 tensors |
+| Output | `The capital of France is Paris.` (coherent, then repeats it as the answer) |
+| Generation | **6.3 tok/s** (≈159 ms/token) |
+| Peak RSS | **5.10 GB** |
+| Prompt | 16.5 tok/s (6-token prompt, not a meaningful prefill number) |
+
+The 2048 context stays inside the QSA dense window (`pos < 2052`), so this
+number does **not** include the sparse indexer scan. It is a lower bound on the
+32k decode time.
 
 ## Work plan
 
-1. **Rebuild** the CPU-only `llama-cli` from the current fork; the existing
-   `build-tf-qsa` binary may predate `qwen4exp`.
-2. **Download** parts 01–12 (21.6 GB), concatenate, verify the reassembled
-   SHA-256 `100ba4d5…c637`. In progress.
-3. **32k smoke** (`-c 32768 -n 8`, Q8 KV, `-fa on`): load, token sanity, peak
-   RAM, tok/s. If it runs, the PTQ1_0 expert path is correct.
-4. **If it fails**, isolate:
-   - `ffn_gate_inp` router type (Q4_K/F32) and shape;
-   - `mul_mat_id` expert stride vs `nb01`;
-   - PTQ1_0 `vec_dot` `nrc==1` assert;
-   - compare with a standard Q4_K Qwen4 GGUF to separate graph bugs from PTQ1_0.
-5. **32k decode + 64k extrapolation** per `docs/research/32k-extrapolation.md`
-   (+10–20 ms/token correction; quality needs a 64k anchor).
-6. **FPGA expert cache**: 6.56 GiB of experts > 4.5 GiB board DDR. The board can
+1. ~~Rebuild the CPU-only `llama-cli`~~ — done, `build-tf-qsa`, pin
+   `104431274`.
+2. ~~Download and verify the full model~~ — done, SHA-256 matches.
+3. ~~Smoke the model~~ — done; coherent at 2048.
+4. **32k prefill + decode** (running): `-c 32768 -n 64` over a 32,550-token
+   prompt, Q8 KV, `-fa on`. Records prefill tok/s, decode tok/s, peak RSS.
+5. **64k extrapolation** per `docs/research/32k-extrapolation.md`
+   (+10–20 ms/token); a 64k anchor is needed before any gate.
+6. **Quality**: 2048 coherence is not a quality gate. Run RULER/NoLiMa at 32k
+   as a screen; promote to 64k only if the screen passes.
+7. **FPGA expert cache**: 6.56 GiB of experts > 4.5 GiB board DDR. The board can
    hold the 2.25 GiB trunk + ~2.25 GiB of hot experts (≈34 % of experts); misses
    stream over PCIe at 7.1 GB/s. The hot-expert cache and miss path are new RTL.
-7. **Draft**: the file has no MTP. Use suffix/ngram (0 MiB) first; the native 2B
+8. **Draft**: the file has no MTP. Use suffix/ngram (0 MiB) first; the native 2B
    MTP is a separate 0.44–1.12 GB file and may be a net loss at 1.75 bpw.
 
-## Estimated speed (unchanged)
+## Estimated speed (host-only numbers are now measured)
 
 | Architecture | tok/s |
 |---|---:|
-| Host-only | 5–7 |
-| Host trunk + FPGA experts | 6–8 |
-| FPGA trunk + hot experts, host scan/gap overlapped | 10–12 |
-| Pure FPGA DDR roofline | 12–14 |
-| + cheap 7-token drafter (not in this release) | 13–25 |
+| Host-only, 2048 ctx | **6.3 (measured)** |
+| Host-only, 32k ctx | pending |
+| Host trunk + FPGA experts | 6–8 (estimate) |
+| FPGA trunk + hot experts, host scan/gap overlapped | 10–12 (estimate) |
+| Pure FPGA DDR roofline | 12–14 (estimate) |
+| + cheap 7-token drafter (not in this release) | 13–25 (estimate) |
 
-All estimates; the 32k smoke is the next real number.
+The 6.3 tok/s host-only number already lands inside the old 5–7 estimate. The
+open question is how much the QSA indexer scan adds at 32k and whether the
+board-DDR roofline survives the expert-cache misses.
