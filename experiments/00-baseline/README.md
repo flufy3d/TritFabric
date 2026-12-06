@@ -31,7 +31,7 @@ any custom runtime or RTL?
 
 - [x] Model downloaded and hashed
 - [x] QSA patch applied
-- [ ] CPU 64k Q8 + MTP measured
+- [x] CPU 64k Q8 measured (no MTP; 1.4 tok/s)
 - [ ] Optional 3070 comparison measured
 - [ ] Quality A/B complete
 - [ ] Gate decision recorded

@@ -20,6 +20,24 @@
 - The linear/FFN part alone is ~48 minutes at 2.5 TMAC/s; QSA only fixes the
   attention part.
 
+## Measured baseline (2026-12-06)
+
+The first 64k host-only run (`reports/m1-64k-baseline.md`) does not match the
+estimates above; it is the number to plan against:
+
+| Metric | Measured |
+|---|---:|
+| Prompt eval (65k tokens) | **2.2 tok/s** (~8.2 h) |
+| Generation | **1.4 tok/s** |
+| Peak working set | **9.09 GB** |
+| Effective bytes/token (mask path) | ~8.25 GB |
+| Effective bandwidth | ~11.6 GB/s of a 42.8 GB/s ceiling |
+
+The 2.5 TMAC/s prefill assumption is not met by the CPU PTQ1_0 path: the
+`vec_dot` has no multi-column reuse (`nrc == 1`), so prefill behaves like decode.
+Before long-context work continues, the multi-column kernel has to land; otherwise
+128k/256k experiments cost days per arm.
+
 ## What works instead
 
 1. **Keep full Q8 KV. Do not evict.**

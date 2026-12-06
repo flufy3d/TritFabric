@@ -170,7 +170,11 @@ FPGA 1768
   推断接受率约 2.9 token/step，但成本模型失败。4-query 内核是 1.3→~5 tok/s
   的关键，不是可选优化。
 
-64k QSA-mask 单臂基线已在夜间运行；dense A/B 质量测量等 prefill 内核提速后再做。
+64k QSA-mask 单臂基线已完成：**prefill 2.2 tok/s（65k tokens 约 8.2 h）、
+decode 1.4 tok/s、峰值 RAM 9.09 GB**；G3 不通过（差 4.3×），但无 OOM、64k Q8
+KV 驻留正常。mask 路径按全量 KV 读取，实际 ~8.25 GB/token，QSA 的 64 MiB/token
+目标尚未实现。见 `reports/m1-64k-baseline.md`。dense A/B 质量测量等 prefill
+内核提速后再做。
 
 **失败分支**
 
