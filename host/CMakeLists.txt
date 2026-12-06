@@ -40,7 +40,10 @@ if (MSVC OR CMAKE_CXX_SIMULATE_ID STREQUAL "MSVC")
         $<$<CXX_COMPILER_ID:Clang>:-mbmi2>
         $<$<CXX_COMPILER_ID:Clang>:-Wno-unused-parameter>
         $<$<AND:$<CXX_COMPILER_ID:Clang>,$<CONFIG:Release>>:/clang:-O3>
-        $<$<AND:$<CXX_COMPILER_ID:Clang>,$<CONFIG:Release>>:/clang:-ffp-contract=fast>
+        # fast contraction everywhere, except where a file opts out with
+        # `#pragma clang fp contract(off)` (the WP-1.2 oracle-parity kernels mirror
+        # the MSVC /fp:precise llama.cpp build, which never fuses a*b+c implicitly)
+        $<$<AND:$<CXX_COMPILER_ID:Clang>,$<CONFIG:Release>>:/clang:-ffp-contract=fast-honor-pragmas>
     )
     if (TRITFABRIC_ENABLE_THINLTO AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
         target_compile_options(tritfabric_compile_opts INTERFACE -flto=thin)
@@ -78,6 +81,15 @@ set(TRITFABRIC_MODEL_GGUF "${CMAKE_CURRENT_SOURCE_DIR}/../models/qwen4-ternary/A
 add_library(tritfabric_core STATIC
     src/gguf_loader.cpp
     src/thread_pool.cpp
+    # WP-1.2 reference forward pass (pure C++20 + AVX2; no llama/ggml linkage)
+    src/state_cache.cpp
+    src/engine.cpp
+    src/ple_lookup.cpp
+    src/kernels/gemv_avx2.cpp
+    src/kernels/fwht512.cpp
+    src/kernels/norm_rope_hc.cpp
+    src/kernels/gdn_f32.cpp
+    src/kernels/qsa_sparse_fa.cpp
 )
 target_link_libraries(tritfabric_core PUBLIC tritfabric_compile_opts)
 if (WIN32)
@@ -93,6 +105,29 @@ if (WIN32)
 endif()
 target_compile_definitions(test_gguf_and_pool PRIVATE "TRITFABRIC_MODEL_GGUF=\"${TRITFABRIC_MODEL_GGUF}\"")
 add_test(NAME gguf_and_pool COMMAND test_gguf_and_pool "${TRITFABRIC_MODEL_GGUF}")
+
+# WP-1.2 layer-by-layer + greedy-token parity against the llama.cpp oracle dumps
+set(TRITFABRIC_ORACLE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../runs/oracle"
+    CACHE PATH "Oracle dump root (runs/oracle) produced by tools/oracle_dumper")
+add_executable(test_layer_oracle
+    tests/test_layer_oracle.cpp
+)
+target_link_libraries(test_layer_oracle PRIVATE tritfabric_core)
+if (WIN32)
+    target_link_libraries(test_layer_oracle PRIVATE psapi)
+endif()
+target_compile_definitions(test_layer_oracle PRIVATE
+    "TRITFABRIC_MODEL_GGUF=\"${TRITFABRIC_MODEL_GGUF}\""
+    "TRITFABRIC_ORACLE_ROOT=\"${TRITFABRIC_ORACLE_ROOT}\""
+)
+add_test(NAME layer_oracle_short
+    COMMAND test_layer_oracle --model "${TRITFABRIC_MODEL_GGUF}" --oracle-dir "${TRITFABRIC_ORACLE_ROOT}/short")
+add_test(NAME layer_oracle_ctx4k
+    COMMAND test_layer_oracle --model "${TRITFABRIC_MODEL_GGUF}" --oracle-dir "${TRITFABRIC_ORACLE_ROOT}/ctx4k")
+add_test(NAME layer_oracle_ctx8k
+    COMMAND test_layer_oracle --model "${TRITFABRIC_MODEL_GGUF}" --oracle-dir "${TRITFABRIC_ORACLE_ROOT}/ctx8k" --optional)
+set_tests_properties(layer_oracle_short PROPERTIES TIMEOUT 1800)
+set_tests_properties(layer_oracle_ctx4k layer_oracle_ctx8k PROPERTIES TIMEOUT 7200 LABELS long)
 
 # WP-0.2b / WP-0.3 oracle + expert-hotness extraction tool (links the external llama.cpp oracle build)
 if (TRITFABRIC_BUILD_ORACLE_TOOLS)

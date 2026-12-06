@@ -1,0 +1,181 @@
+// TritFabric — WP-1.2 reference kernels (AVX2/FMA/F16C), bit-faithful to the
+// llama.cpp oracle (flufy3d/llama.cpp @ 104431274, MSVC /O2 /arch:AVX2 build).
+//
+// Numerical contract (bit-exact vs. the oracle)
+// ---------------------------------------------
+// Every routine mirrors the exact arithmetic of the ggml-cpu op it replaces:
+//   * activations are quantized to the weight's vec_dot type exactly as ggml
+//     does (Q8_K for Q4_K/Q6_K, Q8_0 for PTQ1_0/Q8_0, BF16 for BF16 weights);
+//   * integer dot products are exact; float accumulation follows the ggml
+//     AVX2 lane/order pattern of the kernel the oracle actually dispatches,
+//     which depends on the matmul's row count n (the ubatch size):
+//       Q4_K  CPU_REPACK q4_K_8x8: gemm (per-64 FMA) for the first n - n%4
+//             rows when n > 3, gemv (per-256 FMA) for the rest
+//       Q6_K  "tiled" K-quant GEMM when n >= 8 (non-FMA epilogue: MSVC never
+//             defines __FMA__ in tiled-kernel.cpp), ggml_vec_dot_q6_K_q8_K else
+//       BF16  llamafile tinyBLAS when n >= 2 and rows % 4 == 0, else
+//       F32   ggml_vec_dot_bf16 / ggml_vec_dot_f32 (sgemm skips n < 2)
+//       PTQ1_0 mul_mat_id: ggml_vec_dot_ptq1_0_q8_0 per (row, token)
+//   * scalar code is compiled with FP contraction OFF, matching MSVC
+//     /fp:precise (explicit FMA intrinsics only where ggml uses them).
+// Each matmul flavour is verified bit-exact against the oracle's ggml CPU
+// backend for n = 1..64 (scratch op-parity harness, see the WP-1.2 report).
+//
+// API shape: every matmul takes a WeightRef + row-major activations
+// [n_tok][ld] and writes y[n_tok][ldy]. WP-1.3 Xbyak kernels plug in behind
+// the same signatures (see matmul()).
+#pragma once
+
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+
+#include "tritfabric/gguf_loader.hpp"
+#include "tritfabric/tensor_types.hpp"
+
+namespace tritfabric {
+class ThreadPool;
+}
+
+namespace tritfabric::kern {
+
+// ---- Activation block types -------------------------------------------------
+struct BlockQ8_K {
+    float   d;
+    int8_t  qs[QK_K];
+    int16_t bsums[QK_K / 16];
+};
+static_assert(sizeof(BlockQ8_K) == 292);
+
+// ---- Scalar conversions (ggml semantics) -------------------------------------
+float    fp16_to_fp32(uint16_t h);          // F16C
+uint16_t fp32_to_fp16(float f);             // F16C, round-to-nearest-even
+uint16_t fp32_to_bf16(float f);             // ggml_compute_fp32_to_bf16 (RNE, quiet NaN)
+inline float bf16_to_fp32(uint16_t b) { return tritfabric::bf16_to_f32(b); }
+
+// ---- Activation quantizers ----------------------------------------------------
+void quantize_row_q8_0(const float* x, BlockQ8_0* y, int64_t k);   // x86 AVX2 path of ggml-cpu
+void quantize_row_q8_K(const float* x, BlockQ8_K* y, int64_t k);   // quantize_row_q8_K_ref
+void convert_row_bf16(const float* x, uint16_t* y, int64_t k);     // ggml_cpu_fp32_to_bf16
+
+// ---- Row dequantizers (ggml reference to_float) ---------------------------------
+void dequant_row_q4_K(const BlockQ4_K* x, float* y, int64_t k);
+void dequant_row_q6_K(const BlockQ6_K* x, float* y, int64_t k);
+void dequant_row_q5_0(const BlockQ5_0* x, float* y, int64_t k);
+void dequant_row_q8_0(const BlockQ8_0* x, float* y, int64_t k);
+void dequant_row_ptq1_0(const BlockPTQ1_0* x, float* y, int64_t k);
+
+// ---- Dot products (single row x single activation, ggml AVX2 order) -------------
+float dot_q4_K_q8_K(int n, const BlockQ4_K* x, const BlockQ8_K* y);
+float dot_q6_K_q8_K(int n, const BlockQ6_K* x, const BlockQ8_K* y);
+float dot_q8_0_q8_0(int n, const BlockQ8_0* x, const BlockQ8_0* y);
+float dot_ptq1_0_q8_0(int n, const BlockPTQ1_0* x, const BlockQ8_0* y);
+float dot_bf16_tinyblas(int n, const uint16_t* w, const uint16_t* a);   // llamafile tinyBLAS AVX2 order
+float dot_f32_tinyblas(int n, const float* w, const float* a);
+float dot_f32_ggml(int n, const float* x, const float* y);              // ggml_vec_dot_f32 (AVX2)
+
+// ---- Matmul driver ------------------------------------------------------------
+// A (sub-)matrix with n_out rows of n_in elements, row r at data + r*row_bytes.
+struct WeightRef {
+    GgmlType    type = GgmlType::F32;
+    const void* data = nullptr;
+    int64_t     n_in = 0;
+    int64_t     n_out = 0;
+    size_t      row_bytes = 0;
+};
+WeightRef weight_ref(const TensorView& t);                       // 2-D (or 1-D -> one row)
+WeightRef expert_ref(const TensorView& t, int expert);           // slice e of a 3-D expert tensor
+
+// Scratch for activation quantization. Must hold act_scratch_bytes(type, n_in, n_tok).
+struct KernelCtx {
+    ThreadPool* pool = nullptr;
+    uint8_t*    scratch = nullptr;
+    size_t      scratch_bytes = 0;
+};
+size_t act_row_bytes(GgmlType weight_type, int64_t n_in);
+inline size_t act_scratch_bytes(GgmlType weight_type, int64_t n_in, int64_t n_tok) {
+    return act_row_bytes(weight_type, n_in) * static_cast<size_t>(n_tok) + 64;
+}
+
+// Quantize n_tok activation rows into the vec_dot type of `weight_type`
+// (returns a pointer into dst; F32 is passed through without copying).
+const void* quantize_acts(GgmlType weight_type, const float* x, int64_t ldx, int64_t n_in, int n_tok,
+                          uint8_t* dst, ThreadPool* pool);
+
+// y[t*ldy + r] = W[r,:] . x[t,:]  for r in [0, n_out), t in [0, n_tok).
+void matmul(const WeightRef& w, const float* x, int64_t ldx, int n_tok, float* y, int64_t ldy, KernelCtx& ctx);
+// Same with pre-quantized activations (act_row_bytes(w.type, w.n_in) apart).
+void matmul_preq(const WeightRef& w, const void* xq, int n_tok, float* y, int64_t ldy, ThreadPool* pool);
+// Row-range worker (single thread): rows [r0, r1) for all n_tok activations.
+// The oracle's arithmetic depends on the ubatch it ran in: n_total is the token count of
+// the whole matmul and t_off the global index of local row 0 (Q4_K repack: gemm for the
+// first n - n%4 rows when n > 3, gemv otherwise; BF16/F32: tinyBLAS only when n >= 2).
+void matmul_rows(const WeightRef& w, const void* xq, int n_tok, int64_t r0, int64_t r1, float* y, int64_t ldy,
+                 int n_total = 0, int t_off = 0);
+// Gathered row-range worker: activation t at xq[t], output t at y[t][r] (MoE token lists).
+void matmul_rows_gather(const WeightRef& w, const void* const* xq, float* const* y, int n_tok, int64_t r0, int64_t r1);
+
+// ---- Fast Walsh-Hadamard (normalized Sylvester, ggml_compute_forward_fwht order) --
+void fwht_inplace(float* x, int n);                        // n in {64, 128, 256, 512}
+void fwht_rows(float* x, int64_t n_elems, int block);      // FWHT every `block` elements
+
+// ---- Norms / activations ---------------------------------------------------------
+float rms_scale(const float* x, int n, float eps);                         // 1/sqrt(mean(x^2)+eps), double sum
+void  rms_norm(const float* x, float* y, int n, float eps);                // y = x*scale
+void  rms_norm_mul(const float* x, const float* w, float* y, int n, float eps);  // y = (x*scale)*w
+float silu_scalar(float x);                                                // x/(1+expf(-x))
+void  silu_vec(const float* x, float* y, int n);                           // ggml_vec_silu_f32
+void  swiglu_vec(const float* g, const float* u, float* y, int n);         // ggml_vec_swiglu_f32
+inline float sigmoid_scalar(float x) { return 1.0f / (1.0f + std::exp(-x)); }  // op_sigmoid
+float softplus_scalar(float x);                                            // op_softplus
+void  softmax_vec(const float* x, float* y, int n);                        // ggml soft_max (scale 1, no mask)
+
+// ---- IMRoPE (text positions: t = h = w = pos), NEOX pair layout -----------------
+struct RopeCache {
+    float cs[2 * 64];  // [cos, sin] for each rotated pair (n_rot/2 <= 64)
+};
+void rope_cache_init(RopeCache& c, int32_t pos, int n_rot, float freq_base);
+// Rotates the first n_rot dims of each of n_heads rows (head_dim apart).
+void rope_apply(float* x, int n_heads, int head_dim, int n_rot, const RopeCache& c);
+
+// ---- Hyper-Connections -------------------------------------------------------------
+// mixed[i] = scale * sum_s xn[s][i] * sigmoid(gate[s][i])   (ggml_dsv4_hc_pre_gated)
+void hc_pre_gated(const float* xn, const float* gate, float* mixed, int n_embd, int hc, float scale);
+// out[s][i] = x[i] * post[s] + res[s][i]                  (ggml_dsv4_hc_post, comb = NULL)
+void hc_post(const float* x, const float* res, const float* post, float* out, int n_embd, int hc);
+
+
+// ---- Gated DeltaNet (gdn_f32.cpp) ----------------------------------------------------
+// Causal depthwise conv (kernel 4) + SiLU over T tokens. state: [3][C] time-major history
+// (updated in place), x: [T][ldx] (first C channels), w: [C][4] (GGUF ssm_conv1d), y: [T][C].
+void gdn_conv4_silu(const float* x, int64_t ldx, int T, float* state, const float* w, float* y, int C, ThreadPool* pool);
+void gdn_l2norm(float* x, int n, float eps);  // build_gdn_l2_norm, in place
+// One value head over T tokens; s is the transposed 128x128 state (s[j*128+i] = S[i][j]).
+void gdn_recurrence_head(float* s, const float* q, const float* k, int64_t qk_ld, const float* v, int64_t v_ld,
+                         const float* g, const float* beta, int64_t gb_ld, float* out, int64_t out_ld, int T);
+// y = (rms_norm(x) * w) * sigmoid(z), per head of head_dim.
+void gdn_gated_norm(const float* x, const float* z, const float* w, float* y, int n_heads, int head_dim, float eps);
+
+// ---- PLE n-gram embedding (ple_lookup.cpp) ---------------------------------------------
+// 16 table rows for a token and its two predecessors (prev < 0 = missing -> EOS).
+void ple_hash_rows(int32_t tok, int32_t prev1, int32_t prev2, int32_t* rows16);
+// Gathers + dequantizes the 16 Q5_0 rows into emb[16*128] (head-major).
+void ple_gather_rows(const TensorView& table, const int32_t* rows16, float* emb);
+// Dilated (3) causal depthwise conv (kernel 4) with BF16 weights + SiLU.
+// x: [T][C] f32, hist: [9][C] oldest-first (updated), w: [C][4] bf16, y: [T][C].
+void ple_dilated_conv_silu(const float* x, int T, float* hist, const uint16_t* w, float* y, int C, ThreadPool* pool);
+
+// ---- QSA sparse attention (qsa_sparse_fa.cpp) -----------------------------------------
+// score[p] = sum_h max(q_h . k_p, 0) * w for p < nv (lightning indexer, ggml_vec_dot_f32 order).
+void qsa_score_pools(const float* q, int n_heads, int head_dim, const float* pooled, int nv, float w, float* score);
+// Top-n_top pools by score (std::partial_sort, oracle tie order) among n_pool_pad scores
+// (entries >= nv must be -inf), plus the incomplete tail ending at `pos`. Writes the kept
+// KV cells sorted ascending; returns their count (<= 4*n_top + 3).
+int qsa_select_rows(const float* score, int n_pool_pad, int n_top, int pos, int kpool, int32_t* idx_scratch,
+                    int32_t* rows_out);
+// Q8_0 flash attention for one query head over a compact row list (ggml one_chunk order).
+// k_head/v_head: block pointers of cell 0 for this KV head, cell stride in blocks.
+void fa_q8_sparse_head(const float* q, const BlockQ8_0* k_head, const BlockQ8_0* v_head, size_t cell_stride_blocks,
+                       const int32_t* rows, int n_rows, float scale, float* out, int head_dim);
+
+}  // namespace tritfabric::kern
