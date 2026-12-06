@@ -1,32 +1,36 @@
-# Host runtime
+# Host inference engine
 
-> Status: planned. No runtime code yet.
+> Status: architecture locked (ADR 0006, 2026-12-06); implementation pending
+> user approval of the M3 development plan.
 
-The host runtime starts from the maintained `flufy3d/llama.cpp` fork, not a
-from-scratch engine. QSA, MTP, and the FPGA FFN hook are added as narrowly scoped
-changes so the fork can still merge upstream. Custom AVX2 kernels are added only
-where the fork's kernels are insufficient.
+TritFabric builds its own **model-specialized C++20 inference engine** in
+`host/` targeting `AitherZeal-35B-v2-PTQ1_0-MoTE` (Qwen4-35B-A3B ternary).
+`flufy3d/llama.cpp` (`feat/qsa-sparse-decode` @ `104431274`) is retained
+strictly as the **correctness verification oracle and baseline**.
 
-- GGUF loader for PTQ1_0/QSA/MTP text tensors.
-- Load-time lossless reorder from 5-trit/byte to 2-bit/trit.
-- 4-query batched ternary GEMV with int8 activations.
-- QSA indexer + top-k block selection.
-- Q8 KV cache; paged by layer/KV head/block.
-- GDN f32 state + chunkwise/replay rollback.
-- MTP draft + prompt n-gram lookup.
-- Prefix snapshot: KV + GDN state + QSA metadata.
-- PCIe ring buffer for FFN partials.
+## Toolchain & kernel hierarchy
 
-Planned layout:
+- **Language:** C++20.
+- **Compiler:** Clang/LLVM (`clang++`, `lld-link`, `llvm-profdata`) with
+  **LTO** and **PGO**.
+- **Primary compute:** AVX2 / FMA / F16C / BMI2 **SIMD intrinsics** tuned for
+  Haswell-E (`i7-5820K`, 6C/12T).
+- **Dynamic specialized microkernels:** **Xbyak** JIT codegen for fixed Qwen4
+  matrix shapes and multi-token batching (`B = 1, 4, 8, 16, 32`).
+- **Hand-written assembly:** strictly profile-gated — only added when profiling
+  confirms a bottleneck left behind by Clang + LTO + PGO + Xbyak.
 
-```text
-host/
-  fork/                 (sibling checkout of flufy3d/llama.cpp; not vendored)
-  patches/              (TritFabric-specific QSA/MTP/FPGA patches)
-  src/                  (custom kernels/hooks only)
-  tests/
-```
+## Scope
 
-Near-term: use the maintained fork plus the QSA reference patch for the M1
-baseline; do not write the custom runtime until G1/G2 pass. Pin the exact fork
-commit in every experiment report.
+- Zero-copy GGUF loader (PLE Q5_0 mmap, TP-friendly weight layout).
+- Static zero-allocation forward loop (6-thread physical-core spin barrier for
+  decode; 8–12 threads for prefill GEMM).
+- Compact `kv_rows` **GQA-8 sparse FlashAttention** over full Q8_0 KV (target
+  ~3–5 ms at 64k).
+- Parallel **QSA indexer + Top-512** selection (target ~5–6 ms at 64k).
+- Exact **f32 GDN DeltaNet** recurrence (60 MiB state, ~4.0 ms) + Conv4.
+- Fused **Hyper-Connections**, **RMSNorm**, **RoPE**, **SwiGLU**, **FWHT-512**,
+  and **PLE** n-gram lookup.
+- Prompt/suffix n-gram zero-memory speculative verification + prefix snapshot.
+- User-space polling **PCIe ring** for 50/50 heterogeneous TP and Hit/Miss
+  parallel MoE with FPGA 1768 (zero weight streaming over PCIe).

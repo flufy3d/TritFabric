@@ -1,0 +1,90 @@
+# Evidence and verification: reports/m2-qwen4-port-assessment.md, docs/research/qwen4-ternary.md
+schema: 1
+name: qwen4-35b-a3b-mote
+status: target
+source:
+  base: Qwen/Qwen4-35B-A3B
+  release_repo: Aitherium/aitherkvcache
+  release_tag: aitherzeal-35b-v2-ptq1-mote
+  base_license: Apache-2.0
+  reference_engine: flufy3d/llama.cpp (branch feat/qsa-sparse-decode, pin 104431274)
+
+files:
+  primary:
+    name: AitherZeal-35B-v2-PTQ1_0-MoTE.gguf
+    size_bytes: 23550832512
+    size_gib: 21.93
+    sha256: 100ba4d5f1bcc919d419416a03ae137d26d902785e11f52207d28cbfbf97c637
+    tensor_count: 882
+    metadata_count: 76
+    qsa_indexers_embedded: true
+    mtp_embedded: false
+
+architecture:
+  gguf_architecture: qwen4exp
+  parameters_total_b: 35  # plus ~20B PLE n-gram lookup table
+  parameters_active_b: 3
+  layers: 40
+  gdn_layers: 30
+  full_attention_layers: 10
+  full_attention_interval: 4  # 3 GDN + 1 QSA, repeated 10x
+  hidden_size: 2048
+  expert_count: 256
+  expert_used_count: 8
+  expert_ffn_size: 512
+  shared_expert_ffn_size: 512
+  hyper_connection_count: 4
+  hyper_connection_low_rank: 256
+  attention_heads: 16
+  kv_heads: 2
+  head_dim: 256
+  gdn_v_heads: 32
+  gdn_k_heads: 16
+  gdn_inner_size: 4096
+  gdn_state_size: 128
+  gdn_conv_kernel: 4
+  hadamard_block_size: 512  # implicit Sylvester FWHT-512 on routed experts
+  ple_ngram_size: 3
+  ple_heads_per_ngram: 8
+  ple_layers: [1]
+  native_context: 1048576
+
+formats:
+  routed_experts: PTQ1_0  # 1.75 bpw, 28 B / 128 trits, type 143
+  trunk_hc_indexer: BF16
+  trunk_qkv_lmhead: Q6_K
+  trunk_proj_embd: Q4_K
+  trunk_router_norms: F32
+  ple_table: Q5_0
+  kv: Q8_0
+  gdn_state: f32
+
+sizes:
+  ple_table_gib: 13.113  # lookup-only, host mmap
+  routed_experts_total_gib: 6.562  # 256 experts x 40 layers, 688 KiB/expert
+  routed_experts_active_mib: 210.0  # 8/256 per token (220 MB)
+  token_embd_mib: 272.81  # lookup-only, host RAM
+  trunk_active_gib: 1.592  # 40 layers excl. token_embd & output.weight (1.710 GB)
+  trunk_hc_bf16_mib: 645.00  # 40x4 hyper-connection matrices
+  trunk_qkv_gate_q6k_mib: 491.62  # 30 GDN layers
+  trunk_router_f32_mib: 80.00  # 40 layers
+  lm_head_mib: 397.85  # output.weight Q6_K (0.417 GB)
+  active_weights_per_token_gb: 2.347  # 1.710 trunk + 0.417 lm_head + 0.220 experts
+  gdn_state_mib: 60.0  # 30 layers x 32 v-heads x 128 x 128 x f32 (2 MiB/layer)
+  kv_q8:
+    64k_gib: 0.70  # 10 layers x 2 KV heads x 256 x 2 x 65536 x 34/32 B
+    128k_gib: 1.40
+  qsa:
+    indexer_count: 10
+    indexer_q_heads: 4
+    indexer_k_heads: 1
+    indexer_head_dim: 128
+    compress_ratio: 4
+    top_k: 2048
+    indexer_k_64k_mib: 40.0  # 10 layers x 16384 pools x 128 x 2 B
+    selected_kv_q8_mib: 21.25  # 10 layers x 2048 tokens
+
+notes:
+  - Active deployment target per ADR 0006.
+  - No embedded MTP head; speculative decoding starts with zero-memory prompt/suffix n-gram.
+  - Verified SHA-256 and exact tensor table on 2026-12-06.

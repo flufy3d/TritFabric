@@ -1,36 +1,29 @@
 # FPGA design
 
-> Status: planned. No RTL yet.
+> Status: architecture locked (ADR 0006, 2026-12-06); no RTL until M2b quality
+> and M3 host gates pass.
 
-Target: 1768 / Arria 10 10AX115 class, Quartus Prime Pro 25.1.
+Target: Microsoft 1768 / Catapult v3 (Arria 10 `10AXF40GAA`, 10AX115 class —
+427K ALMs, 1,518 DSPs, 8.4 MiB on-chip SRAM, 4.50 GiB DDR4 72-bit raw @
+36.4 GB/s), Quartus Prime Pro 25.1.
 
-Planned blocks:
+## Specialized single-core scope (`AitherZeal-35B-v2-PTQ1_0-MoTE`)
 
-```text
-fpga/
-  rtl/
-    top.sv
-    pcie_ring.sv
-    weight_loader.sv
-    ternary_gemv.sv
-    tile_buffer.sv
-    ffn_controller.sv
-  constraints/
-    timing.sdc
-    pins.qsf
-  scripts/
-    quartus_build.ps1
-```
+The FPGA implements **one unified descriptor-driven dual-format streaming
+matrix core** — no GDN, QSA Indexer, KV cache, or FlashAttention RTL:
 
-Design targets:
+- **DDR4 map (4.50 GiB, 72-bit raw, ECC disabled for read-only weights):**
+  ~0.70 GiB 50% Trunk (lossless BF16 exponent packed) + ~0.20 GiB 50% `lm_head`
+  + **~3.60 GiB hot routed `PTQ1_0` experts (~55% of all 10,240 experts)**.
+- **ALM ternary core (~160–200K ALMs):** 4,096–6,144 add/sub lanes @ 200 MHz
+  with hardwired 9-stage `FWHT-512` and fused SwiGLU (`B = 1..64`).
+- **Fixed-point DSP core (~1,024–1,280 DSPs):** dual 18×18 / packed INT8 @
+  250 MHz with streaming `Q4_K`, `Q6_K`, and bit-exact lossless `BF16`
+  exponent unpackers (`B = 1..64`).
+- **Hard FP32 assist (~128–256 DSPs):** group scales, router F32, partial-sum
+  reduction, and `lm_head` Top-32 filter.
+- **PCIe Gen3 x8 polling ring:** 4–8 KiB activations/partials only, zero
+  per-token weight streaming; sustained DDR gate ≥ 30 GB/s (72-bit raw).
 
-- ~4,000 ternary lanes, 150 MHz.
-- PTQ1_0 5-trit/byte decode; 2-bit/trit internal layout.
-- 1–2 MiB tile double buffer; two DDR4 channels.
-- 36.4 GB/s sustained, gate ≥28 GB/s.
-- PCIe x8 Gen3; 10 KiB hidden + 10 KiB partial per layer.
-- Single-layer replay against host reference before integration.
-
-Do not start RTL until the host/QSA/MTP gates in `docs/plan.md` pass. The board
-shell, DDR4 and PCIe bring-up live in
+Board shell, DDR4 EMIF, and PCIe DMA bring-up live in
 [`MS-FPGA1768-Hardware-Lab`](https://github.com/flufy3d/MS-FPGA1768-Hardware-Lab).
