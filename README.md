@@ -18,9 +18,10 @@ TritFabric targets a specific, deliberately cheap machine:
   attention) ternary model, in PTQ1_0 packing with QSA indexers and an MTP draft
   head.
 
-The primary product target is **64k context, Q8 KV, MTP, 10–14 tok/s for one local
-user**. 128k is a gated extension; 256k is an archival/sparse mode, not an
-interactive promise.
+The measured replay estimate is **2.3–3.1 tok/s at 64k, Q8 KV, single user**; the
+original 10–14 target was a bandwidth roofline that omitted the host's non-FFN
+work and is superseded. 128k is a gated extension; 256k is an archival/sparse
+mode, not an interactive promise. See `reports/m2-estimate-postmortem.md`.
 
 ## Why this exists
 
@@ -175,5 +176,6 @@ Third-party licenses remain with their upstream projects. See
 
 **One sentence:** TritFabric is not trying to beat a 4090. It is trying to prove
 that a 2014 desktop plus a salvage FPGA can run a 27B ternary model at 64k
-context, 10–14 tok/s, without retraining — by keeping state on the host, putting
+context, **2.3–3.1 tok/s** (measured replay estimate; the original 10–14 was a
+bandwidth roofline), without retraining — by keeping state on the host, putting
 FFN weights on the card, and using QSA + MTP to make long context affordable.

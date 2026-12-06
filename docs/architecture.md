@@ -61,7 +61,10 @@ bandwidth for state.
 | 64k dense KV read | ≈2.1 GiB/token |
 
 At 64k, QSA changes the decode from KV-bandwidth-bound to weight-bandwidth-bound.
-That is the core reason this project can target 10–14 tok/s on old hardware.
+That is necessary but not sufficient: the measured host non-FFN work is ~303 ms
+at 64k, so the replay estimate is **2.3–3.1 tok/s**, not 10–14. The original
+10–14 was a bandwidth roofline that assumed host attention/GDN overlapped with
+the FPGA FFN; it does not. See `reports/m2-estimate-postmortem.md`.
 
 ## 4. Host runtime
 

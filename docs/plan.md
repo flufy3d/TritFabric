@@ -8,8 +8,10 @@
 在一台 **2014 年的 i7-5820K + 32 GB DDR4-2133 + Microsoft 1768 FPGA** 上，用
 **Bonsai 2.5 27B** 的 **PTQ1_0 + QSA + MTP** 权重，做到：
 
-- **64k 上下文，Q8 全量 KV，单用户，10–14 tok/s**（主目标）；
-- 15–20 tok/s 是 stretch，需要 host 内核、MTP 和 host/FPGA 重叠同时达标；
+- **64k 上下文，Q8 全量 KV，单用户；实测回放估算 2.3–3.1 tok/s**（原 10–14
+  是带宽 roofline，忽略了 host 非 FFN 的 ~303 ms；见
+  `reports/m2-estimate-postmortem.md`，目标待重议）；
+- 原 15–20 tok/s stretch 依赖 MTP 1.7+ 和 host/FPGA 重叠，二者实测都不成立；
 - 128k 是 gated extension；256k 只做 archival/sparse mode；
 - **不训练、不蒸馏、不剪枝、不做 QAT**。
 
@@ -62,7 +64,7 @@ FPGA 1768
 | **M2 Host runtime** | 第 3–5 周 | 维护 fork + PTQ1_0 loader、多列 GEMV、稀疏 QSA、Q8 KV、GDN f32、MTP | G3 64k 稀疏 + MTP ≥2.0 tok/s；回放 ≤100 ms/token |
 | **M3 FPGA FFN** | 第 6–9 周 | 4,000-lane ternary GEMV、DDR tiling、PTQ decode、单层回放 | G4 ≥28 GB/s；bit-exact |
 | **M4 Integration** | 第 10–12 周 | host+FPGA FFN 分片、PCIe ring、重叠 | G5 64k Q8+MTP ≥10 tok/s |
-| **M5 Full TP** | 第 13–16 周 | QKV/GDN 也分片；全张量并行 | G6 ≥14 tok/s；重叠 ≥80% |
+| **M5 Full TP** | 第 13–16 周 | QKV/GDN 也分片；全张量并行 | G6 ≥14 tok/s（回放 2.3–3.1，14 不可达；待重议） |
 | **M6 Long context** | 第 17–20 周 | 128k QSA；256k sparse + snapshot | G7 128k ≥8 tok/s |
 | **M7 Hardening** | 第 21–24 周 | 可复现 benchmark、CI、release | G8 一键复现 |
 
@@ -241,15 +243,18 @@ decode 78.6%；生产有效 matmul 只有 **106 GMAC/s**（int8 峰值 370）。
 
 - Host 与 FPGA 的 FFN 张量并行：按实测带宽/算力分配；每层一次 all-reduce。
 - PCIe ring：pinned buffer、doorbell、双缓冲；避免 per-token 中断。
-- Host 在 FPGA 算 FFN 时处理下一层 attention/GDN；重叠 ≥80%。
+- Host 在 FPGA 算 FFN 时只做同层 FFN 分片/权重预取；B=1 的层间依赖不允许
+  跨层 attention/GDN 重叠（原“重叠 ≥80%”假设已作废）。
 - 端到端 64k Q8 + MTP；质量回归。
 
 **门 G5**
 
 - 64k Q8 + MTP **≥10 tok/s**；12 是 stretch。
+  **状态：实测回放估算 2.3–3.1 tok/s，10 不可达；目标待重议
+  （`reports/m2-estimate-postmortem.md`）。**
 - 质量与 host-only 一致（同一 token 序列/同一 seed）。
 - PCIe 同步 <3 ms/step；host/FPGA 利用率记录。
-- 失败分支：<8 tok/s 先查内核/重叠；仍不过则上 M5 全张量并行或把目标降到 8–10。
+- 失败分支：<8 tok/s 先查内核/重叠；仍不过则重议目标或换模型；8–10 也不可达。
 
 ## 9. M5 Full TP（第 13–16 周，stretch）
 
@@ -263,6 +268,7 @@ decode 78.6%；生产有效 matmul 只有 **106 GMAC/s**（int8 峰值 370）。
 **门 G6**
 
 - 64k Q8 + MTP **≥14 tok/s**；15–20 需要 G1/G2 全部超额。
+  **状态：回放估算 2.3–3.1 tok/s，14 不可达；待重议。**
 - 重叠效率 ≥80%；无质量变化。
 - 失败分支：保留 M4 的 10–12，不强行全 TP。
 
@@ -299,8 +305,8 @@ decode 78.6%；生产有效 matmul 只有 **106 GMAC/s**（int8 峰值 370）。
 | G2 | QSA 64k 掉点 ≤1–2 pp；MTP ≥1.7 | dense fallback；目标 9–12 |
 | G3 | 64k 稀疏 + MTP ≥2.0 tok/s；回放 ≤100 ms/token | 继续修 host/稀疏路径；回放不过不写 RTL |
 | G4 | FPGA DDR ≥28 GB/s；单层一致 | 调 tile；<20 停止 RTL |
-| G5 | 集成 64k ≥10 tok/s | 上全 TP 或降到 8–10 |
-| G6 | 全 TP ≥14 tok/s | 保留 M4 |
+| G5 | 集成 64k ≥10 tok/s（回放 2.3–3.1，待重议） | 重议目标或换模型；8–10 也不可达 |
+| G6 | 全 TP ≥14 tok/s（回放 2.3–3.1，待重议） | 保留 M4；目标重议 |
 | G7 | 128k ≥8 tok/s；256k 仅 cache | 128k 降级/256k 归档 |
 | G8 | 一键复现 | 不发布 |
 
@@ -354,9 +360,10 @@ decode 78.6%；生产有效 matmul 只有 **106 GMAC/s**（int8 峰值 370）。
 
 ---
 
-**当前下一步：** M2 收尾。G1 host 两项已过（read 42.8 GB/s、4-query 262.9
-GMAC/s，12 线程），G3 已按 ADR 0004 改为「64k 真实稀疏 QSA + MTP draft 3
-≥2.0 tok/s」。接下来：(1) 实现 CPU 块稀疏 QSA，让 64k KV 读取从 2.1 GiB/token
-降到约 64 MiB/token；(2) 跑 64k 四臂（mask/sparse × MTP off/d3）各 3 次；
-(3) 查清 decode 的 87 ms/token 非 op 间隙；(4) 用实测 host 时间 + PCIe 往返
-回放 FFN 分片，过 ≤100 ms/已提交 token 后才进 M3。
+**当前下一步：** M2 收尾 + 目标重议。G1 host 两项已过（read 42.8 GB/s、
+4-query 262.9 GMAC/s），G3 已按 ADR 0004 改为「64k 真实稀疏 QSA + MTP draft 3
+≥2.0 tok/s」。64k 实测：no-MTP 1.56、draft 1 1.65、draft 3 1.21 tok/s；
+稀疏 mask 路径已把 KV 读取降到 ~68 MiB/token。板卡实测 DDR 36.4 GB/s、
+PCIe 7.1/13 GB/s，回放估算 **2.3–3.1 tok/s**，≤100 ms/已提交 token 的门
+不通过。下一步不是写 RTL，而是先拍板：接受 ~3 tok/s 的 27B dense，还是换
+3B 激活 MoE/更小模型；目标定了再决定 M3。
