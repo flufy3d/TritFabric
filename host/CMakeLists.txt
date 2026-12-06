@@ -1,0 +1,89 @@
+cmake_minimum_required(VERSION 3.28)
+project(tritfabric_host LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+option(TRITFABRIC_ENABLE_THINLTO "Enable ThinLTO with lld-link" OFF)
+option(TRITFABRIC_PGO_GEN "Build with LLVM PGO instrumentation" OFF)
+option(TRITFABRIC_PGO_USE "Build with LLVM PGO profile" OFF)
+set(TRITFABRIC_PGO_PROFILE "" CACHE FILEPATH "Path to merged .profdata file for PGO")
+option(TRITFABRIC_ENABLE_ASAN "Enable AddressSanitizer" OFF)
+set(TRITFABRIC_LLAMA_DIR "E:/Projects/llama.cpp" CACHE PATH "External llama.cpp oracle checkout")
+set(TRITFABRIC_LLAMA_BUILD_DIR "E:/Projects/llama.cpp/build-tf-qsa" CACHE PATH "External llama.cpp build dir")
+option(TRITFABRIC_BUILD_ORACLE_TOOLS "Build oracle/hotness extraction tools linked against llama.dll" ON)
+
+set(TRITFABRIC_XBYAK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/xbyak")
+
+add_library(tritfabric_compile_opts INTERFACE)
+target_include_directories(tritfabric_compile_opts INTERFACE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${TRITFABRIC_XBYAK_DIR}"
+)
+
+if (MSVC OR CMAKE_CXX_SIMULATE_ID STREQUAL "MSVC")
+    target_compile_definitions(tritfabric_compile_opts INTERFACE
+        NOMINMAX
+        WIN32_LEAN_AND_MEAN
+        _CRT_SECURE_NO_WARNINGS
+    )
+    target_compile_options(tritfabric_compile_opts INTERFACE
+        /W4
+        /EHsc
+        /Zc:__cplusplus
+        $<$<CXX_COMPILER_ID:Clang>:-march=haswell>
+        $<$<CXX_COMPILER_ID:Clang>:-mavx2>
+        $<$<CXX_COMPILER_ID:Clang>:-mfma>
+        $<$<CXX_COMPILER_ID:Clang>:-mf16c>
+        $<$<CXX_COMPILER_ID:Clang>:-mbmi2>
+        $<$<CXX_COMPILER_ID:Clang>:-Wno-unused-parameter>
+        $<$<AND:$<CXX_COMPILER_ID:Clang>,$<CONFIG:Release>>:/clang:-O3>
+        $<$<AND:$<CXX_COMPILER_ID:Clang>,$<CONFIG:Release>>:/clang:-ffp-contract=fast>
+    )
+    if (TRITFABRIC_ENABLE_THINLTO AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+        target_compile_options(tritfabric_compile_opts INTERFACE -flto=thin)
+        target_link_options(tritfabric_compile_opts INTERFACE /OPT:REF /OPT:ICF)
+    endif()
+    if (TRITFABRIC_PGO_GEN AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+        target_compile_options(tritfabric_compile_opts INTERFACE -fprofile-instr-generate)
+        target_link_options(tritfabric_compile_opts INTERFACE -fprofile-instr-generate)
+    endif()
+    if (TRITFABRIC_PGO_USE AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+        if (NOT TRITFABRIC_PGO_PROFILE)
+            message(FATAL_ERROR "TRITFABRIC_PGO_USE=ON requires TRITFABRIC_PGO_PROFILE=<path.profdata>")
+        endif()
+        target_compile_options(tritfabric_compile_opts INTERFACE "-fprofile-instr-use=${TRITFABRIC_PGO_PROFILE}")
+    endif()
+    if (TRITFABRIC_ENABLE_ASAN AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+        target_compile_options(tritfabric_compile_opts INTERFACE -fsanitize=address)
+        target_link_options(tritfabric_compile_opts INTERFACE -fsanitize=address)
+    endif()
+endif()
+
+enable_testing()
+
+# WP-0.1 toolchain + AVX2 + Xbyak smoke test
+add_executable(test_toolchain_smoke
+    tests/test_toolchain_smoke.cpp
+)
+target_link_libraries(test_toolchain_smoke PRIVATE tritfabric_compile_opts)
+add_test(NAME toolchain_smoke COMMAND test_toolchain_smoke)
+
+# WP-0.2b / WP-0.3 oracle + expert-hotness extraction tool (links the external llama.cpp oracle build)
+if (TRITFABRIC_BUILD_ORACLE_TOOLS)
+    add_executable(oracle_dumper
+        tools/oracle_dumper.cpp
+    )
+    target_include_directories(oracle_dumper SYSTEM PRIVATE
+        "${TRITFABRIC_LLAMA_DIR}/include"
+        "${TRITFABRIC_LLAMA_DIR}/ggml/include"
+    )
+    target_link_libraries(oracle_dumper PRIVATE
+        tritfabric_compile_opts
+        "${TRITFABRIC_LLAMA_BUILD_DIR}/src/llama.lib"
+        "${TRITFABRIC_LLAMA_BUILD_DIR}/ggml/src/ggml.lib"
+        "${TRITFABRIC_LLAMA_BUILD_DIR}/ggml/src/ggml-base.lib"
+    )
+endif()

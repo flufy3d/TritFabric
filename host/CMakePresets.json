@@ -1,0 +1,70 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 28,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "base-clang-cl",
+      "hidden": true,
+      "generator": "Ninja",
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "C:/Program Files/LLVM/bin/clang-cl.exe",
+        "CMAKE_LINKER": "C:/Program Files/LLVM/bin/lld-link.exe",
+        "CMAKE_AR": "C:/Program Files/LLVM/bin/llvm-lib.exe",
+        "CMAKE_RC_COMPILER": "C:/Program Files/LLVM/bin/llvm-rc.exe"
+      }
+    },
+    {
+      "name": "release",
+      "inherits": "base-clang-cl",
+      "displayName": "Clang-CL Release (Haswell AVX2 + ThinLTO)",
+      "binaryDir": "${sourceDir}/build/release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "TRITFABRIC_ENABLE_THINLTO": "ON"
+      }
+    },
+    {
+      "name": "pgo-gen",
+      "inherits": "base-clang-cl",
+      "displayName": "Clang-CL PGO Instrumentation",
+      "binaryDir": "${sourceDir}/build/pgo-gen",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "TRITFABRIC_ENABLE_THINLTO": "ON",
+        "TRITFABRIC_PGO_GEN": "ON"
+      }
+    },
+    {
+      "name": "pgo-use",
+      "inherits": "base-clang-cl",
+      "displayName": "Clang-CL PGO Optimized",
+      "binaryDir": "${sourceDir}/build/pgo-use",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "TRITFABRIC_ENABLE_THINLTO": "ON",
+        "TRITFABRIC_PGO_USE": "ON",
+        "TRITFABRIC_PGO_PROFILE": "${sourceDir}/../runs/pgo/tritfabric.profdata"
+      }
+    },
+    {
+      "name": "asan-debug",
+      "inherits": "base-clang-cl",
+      "displayName": "Clang-CL ASan Debug",
+      "binaryDir": "${sourceDir}/build/asan-debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "TRITFABRIC_ENABLE_ASAN": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "release", "configurePreset": "release" },
+    { "name": "pgo-gen", "configurePreset": "pgo-gen" },
+    { "name": "pgo-use", "configurePreset": "pgo-use" },
+    { "name": "asan-debug", "configurePreset": "asan-debug" }
+  ]
+}

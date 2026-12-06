@@ -1,20 +1,10 @@
-# Third-party assets
+# Third-Party Dependencies
 
-Nothing is vendored yet. This file records upstream sources and licenses.
+Vendored, header-only, license-verified dependencies for TritFabric's standalone C++20 host engine (`host/`).
 
-| Asset | Source | License | Use |
-|---|---|---|---|
-| Bonsai 2.5 27B | `prism-ml/Ternary-Bonsai-2.5-27B-GGUF` | Apache-2.0 | model weights |
-| QSA graft | `sahenjp/Ternary-Bonsai-2.5-27B-QSA-GGUF` | Apache-2.0 | indexers + GGUF |
-| QSA engine patch | same repo, `patches/bonsai-qsa-engine.patch` | MIT | reference kernel |
-| PrismML llama.cpp | `PrismML-Eng/llama.cpp` (`prism`) | MIT | QSA reference engine |
-| llama.cpp fork | `flufy3d/llama.cpp` | MIT | **maintained host runtime base; may be customized** |
-| 1768 board shell | `flufy3d/MS-FPGA1768-Hardware-Lab` | MIT | PCIe/DDR shell |
+| Library | Version / Commit | License | Path | Purpose |
+|---|---|---|---|---|
+| **Xbyak** (`herumi/xbyak`) | `v7.46` (`707a5374562cf6c68843846a996de35f8f5ebc6c`) | BSD-3-Clause | `third_party/xbyak/` | Runtime x86-64 AVX2/FMA/F16C/BMI2 JIT microkernel emitter for specialized Qwen4-35B-A3B kernels (`PTQ1_0`, `Q4_K`, `Q6_K`, `BF16`, GQA-8 FA) |
 
-The `flufy3d/llama.cpp` fork is maintained by this project and is the intended
-host runtime base. Changes for QSA/MTP/FPGA FFN should live as small patches or
-clearly marked commits so upstream merges remain possible. Record the exact fork
-commit and patch SHA in every experiment report.
-
-Do not commit model weights. If a patch or submodule is added, record the exact
-commit SHA and license in this file and in `docs/plan.md`.
+Notes:
+- `E:\Projects\llama.cpp` (`flufy3d/llama.cpp`, `master @ 104431274`) is an external local checkout used strictly as the numerical oracle and baseline benchmark, not vendored here.
