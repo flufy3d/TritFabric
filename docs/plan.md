@@ -10,7 +10,7 @@
 
 - **64k 上下文，Q8 全量 KV，单用户；实测回放估算 2.3–3.1 tok/s**（原 10–14
   是带宽 roofline，忽略了 host 非 FFN 的 ~303 ms；见
-  `reports/m2-estimate-postmortem.md`，目标待重议）；
+  `reports/m2-estimate-postmortem.md` 与 ADR 0005，目标待重议）；
 - 原 15–20 tok/s stretch 依赖 MTP 1.7+ 和 host/FPGA 重叠，二者实测都不成立；
 - 128k 是 gated extension；256k 只做 archival/sparse mode；
 - **不训练、不蒸馏、不剪枝、不做 QAT**。
@@ -251,7 +251,7 @@ decode 78.6%；生产有效 matmul 只有 **106 GMAC/s**（int8 峰值 370）。
 
 - 64k Q8 + MTP **≥10 tok/s**；12 是 stretch。
   **状态：实测回放估算 2.3–3.1 tok/s，10 不可达；目标待重议
-  （`reports/m2-estimate-postmortem.md`）。**
+  （`reports/m2-estimate-postmortem.md`、ADR 0005）。**
 - 质量与 host-only 一致（同一 token 序列/同一 seed）。
 - PCIe 同步 <3 ms/step；host/FPGA 利用率记录。
 - 失败分支：<8 tok/s 先查内核/重叠；仍不过则重议目标或换模型；8–10 也不可达。
@@ -268,7 +268,7 @@ decode 78.6%；生产有效 matmul 只有 **106 GMAC/s**（int8 峰值 370）。
 **门 G6**
 
 - 64k Q8 + MTP **≥14 tok/s**；15–20 需要 G1/G2 全部超额。
-  **状态：回放估算 2.3–3.1 tok/s，14 不可达；待重议。**
+  **状态：回放估算 2.3–3.1 tok/s，14 不可达；待重议（ADR 0005）。**
 - 重叠效率 ≥80%；无质量变化。
 - 失败分支：保留 M4 的 10–12，不强行全 TP。
 
@@ -366,4 +366,5 @@ decode 78.6%；生产有效 matmul 只有 **106 GMAC/s**（int8 峰值 370）。
 稀疏 mask 路径已把 KV 读取降到 ~68 MiB/token。板卡实测 DDR 36.4 GB/s、
 PCIe 7.1/13 GB/s，回放估算 **2.3–3.1 tok/s**，≤100 ms/已提交 token 的门
 不通过。下一步不是写 RTL，而是先拍板：接受 ~3 tok/s 的 27B dense，还是换
-3B 激活 MoE/更小模型；目标定了再决定 M3。
+3B 激活 MoE/更小模型；目标定了再决定 M3。判词见 ADR 0005，路线快照在
+`backup/route-27b-dense-fpga`。
