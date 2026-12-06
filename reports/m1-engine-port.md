@@ -67,3 +67,17 @@ The pre-kernel port ran at 0.1 tok/s because the cherry-pick lost the x86 SIMD
    acceptance.
 3. Implement the CPU block-sparse QSA attention (selected 2048 tokens, full Q8 KV
    retained) to convert the mask path into a real bandwidth win.
+
+## Update 2026-12-06 — multi-column PTQ1_0
+
+- master moved to `78a862107` (`ggml-cpu : reuse PTQ1_0 blocks across activation
+  rows in mul_mat`, branch `feat/ptq1-multicol`, fast-forwarded).
+- Kernel decodes one 128-weight block and dots up to 8 activation rows; 16-column
+  tiles run as 8+8. New path is bit-identical to the single-column kernel.
+- Parity: `test-ptq1-multicol` max abs 0.0 vs the old kernel; double-reference
+  rel 4.3e-5. `test-backend-ops -o MUL_MAT -b CPU`: 3092/3092 pass.
+- End-to-end: 1k prefill **2.4 → 4.1 tok/s**; MTP draft-3 decode **1.3 → 2.1–2.4
+  tok/s**, now faster than no-MTP.
+- Remaining limit: native PTQ1_0 decode needs ~46 vector ops per 128 weights, so
+  column reuse caps at ~1.9–2.0×. The 2-bit/trit reorder (~7 ops per 128) is the
+  next step; it is expected to move prefill toward 6–7 tok/s and MTP toward 3.5–4.
