@@ -71,6 +71,29 @@ add_executable(test_toolchain_smoke
 target_link_libraries(test_toolchain_smoke PRIVATE tritfabric_compile_opts)
 add_test(NAME toolchain_smoke COMMAND test_toolchain_smoke)
 
+# WP-1.1 core: zero-copy GGUF loader + Qwen4 weight binding, spin-barrier thread pool
+set(TRITFABRIC_MODEL_GGUF "${CMAKE_CURRENT_SOURCE_DIR}/../models/qwen4-ternary/AitherZeal-35B-v2-PTQ1_0-MoTE.gguf"
+    CACHE FILEPATH "Target model GGUF used by real-model tests")
+
+add_library(tritfabric_core STATIC
+    src/gguf_loader.cpp
+    src/thread_pool.cpp
+)
+target_link_libraries(tritfabric_core PUBLIC tritfabric_compile_opts)
+if (WIN32)
+    target_link_libraries(tritfabric_core PUBLIC Synchronization)  # WaitOnAddress / WakeByAddressAll
+endif()
+
+add_executable(test_gguf_and_pool
+    tests/test_gguf_and_pool.cpp
+)
+target_link_libraries(test_gguf_and_pool PRIVATE tritfabric_core)
+if (WIN32)
+    target_link_libraries(test_gguf_and_pool PRIVATE psapi)
+endif()
+target_compile_definitions(test_gguf_and_pool PRIVATE "TRITFABRIC_MODEL_GGUF=\"${TRITFABRIC_MODEL_GGUF}\"")
+add_test(NAME gguf_and_pool COMMAND test_gguf_and_pool "${TRITFABRIC_MODEL_GGUF}")
+
 # WP-0.2b / WP-0.3 oracle + expert-hotness extraction tool (links the external llama.cpp oracle build)
 if (TRITFABRIC_BUILD_ORACLE_TOOLS)
     add_executable(oracle_dumper
