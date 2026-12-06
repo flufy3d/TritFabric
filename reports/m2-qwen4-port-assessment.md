@@ -1,7 +1,8 @@
 # Qwen4 ternary port assessment
 
-> Status: 2026-12-06. Full model verified; the CPU engine loads it and produces
-> coherent text at 2048 context. The 32k prefill/decode measurement is running.
+> Status: 2026-12-06. Full model verified. The CPU engine loads it and produces
+> coherent text at 2048 and at 32k. 32k measured: 15.3 tok/s prefill, 5.0 tok/s
+> decode, 8.99 GB peak RSS. The 64k numbers are extrapolations.
 > All speed numbers are host-only; the FPGA path is still an estimate.
 
 ## What is verified
@@ -67,51 +68,85 @@ The fork (`feat/qsa-sparse-decode`, pin **`104431274`**) already had the whole
   `python/awzeal_qwen4_engine.py::_ple_hash_rows` says it is an "exact match to
   `llm_graph_input_qwen4exp_ple::set_input` in `qwen4exp.cpp`".
 
-## Measured: 2048-context smoke
+## Measured: 2048 and 32k
 
-Host only, `-c 2048 -n 24`, Q8_0 KV, `-fa on`, 6 threads:
+Host only, Q8_0 KV, `-fa on`, 6 threads, `--temp 0`.
 
-| Metric | Value |
-|---|---:|
-| Load | OK, 882 tensors |
-| Output | `The capital of France is Paris.` (coherent, then repeats it as the answer) |
-| Generation | **6.3 tok/s** (≈159 ms/token) |
-| Peak RSS | **5.10 GB** |
-| Prompt | 16.5 tok/s (6-token prompt, not a meaningful prefill number) |
+| Metric | 2048 ctx | 32k ctx |
+|---|---:|---:|
+| Context | 2048 | 32,550-token prompt, `-c 32768` |
+| Prefill | 16.5 tok/s (6-token prompt, not meaningful) | **15.3 tok/s** (≈ 35.5 min) |
+| Decode | **6.3 tok/s** (159 ms/token) | **5.0 tok/s** (200 ms/token) |
+| Peak RSS | 5.10 GB | **8.99 GB** |
+| Output | `The capital of France is Paris.` | correct summary of the repeated filler |
 
-The 2048 context stays inside the QSA dense window (`pos < 2052`), so this
-number does **not** include the sparse indexer scan. It is a lower bound on the
-32k decode time.
+These are single runs (n = 1). The 32k decode is over 64 generated tokens; the
+AGENTS rule asks for 3 reps and medians before a number is promoted to a gate.
+
+The 32k output is coherent and task-aware:
+
+```
+[Start thinking]
+The user has repeated the same paragraph many times. I should summarize the key points concisely.
+[End thinking]
+Long-context inference is primarily a memory-bandwidth problem: the model must read active
+weights for every token, and the KV cache must be scanned or indexed. Sparse attention turns
+the scan into a selection, ...
+```
+
+The 2048 context stays inside the QSA dense window (`pos < 2052`), so the 32k number is the
+first one that includes the sparse indexer scan. The delta is **41 ms/token** at 32k.
+
+## What this does to the FPGA case
+
+The measured 200 ms/token at 32k moves 2.636 GB of active weights, so the **effective**
+weight bandwidth is only **13.2 GB/s**, against a host DDR practical 42.8 GB/s. The host is
+not bandwidth-bound; it is compute/gap-bound.
+
+| Component | Measured / derived | Note |
+|---|---:|---|
+| Active weights at 42.8 GB/s | 61.6 ms | trunk 2.416 GB + experts 0.220 GB |
+| Host compute + gap | ≈ 138 ms | 200 − 61.6; GDN, QSA scan, scheduler gap |
+| QSA sparse scan at 32k | 41 ms | 32k decode − 2048 decode |
+| 64k decode (estimate) | 4.1–4.5 tok/s | 159 + ~82 ms scan, +10–20 ms other |
+
+If the FPGA absorbs the trunk + experts at 32.4 GB/s it needs 81.4 ms, which is **less** than
+the 138 ms host compute/gap. The step then becomes `max(81.4 + misses, 138)` ≈ 138 ms →
+**7.2 tok/s**, or 219 ms → 4.6 tok/s if the host work and the FPGA work are serial. The
+10–12 tok/s row in the earlier model assumed a 55–87 ms host floor, which the measurement
+does not support for Qwen4.
+
+Consequence: the FPGA is worth **≈ 1.4×** (5.0 → 7.2 tok/s) unless the host kernels and the
+scheduler gap are reduced first. The gap is ~54 ms scaled from Bonsai and is the cheapest
+target: removing it would give ~7 tok/s with no RTL.
 
 ## Work plan
 
-1. ~~Rebuild the CPU-only `llama-cli`~~ — done, `build-tf-qsa`, pin
-   `104431274`.
+1. ~~Rebuild the CPU-only `llama-cli`~~ — done, `build-tf-qsa`, pin `104431274`.
 2. ~~Download and verify the full model~~ — done, SHA-256 matches.
 3. ~~Smoke the model~~ — done; coherent at 2048.
-4. **32k prefill + decode** (running): `-c 32768 -n 64` over a 32,550-token
-   prompt, Q8 KV, `-fa on`. Records prefill tok/s, decode tok/s, peak RSS.
-5. **64k extrapolation** per `docs/research/32k-extrapolation.md`
-   (+10–20 ms/token); a 64k anchor is needed before any gate.
-6. **Quality**: 2048 coherence is not a quality gate. Run RULER/NoLiMa at 32k
+4. ~~32k prefill + decode~~ — done; 15.3 / 5.0 tok/s, 8.99 GB.
+5. **Quality**: 2048 and 32k coherence are not a quality gate. Run RULER/NoLiMa at 32k
    as a screen; promote to 64k only if the screen passes.
-7. **FPGA expert cache**: 6.56 GiB of experts > 4.5 GiB board DDR. The board can
-   hold the 2.25 GiB trunk + ~2.25 GiB of hot experts (≈34 % of experts); misses
-   stream over PCIe at 7.1 GB/s. The hot-expert cache and miss path are new RTL.
-8. **Draft**: the file has no MTP. Use suffix/ngram (0 MiB) first; the native 2B
-   MTP is a separate 0.44–1.12 GB file and may be a net loss at 1.75 bpw.
+6. **Host profile at 32k**: separate the 138 ms compute/gap into GDN, QSA, PLE, matmul and
+   scheduler, to see whether 7 tok/s is reachable without RTL.
+7. **FPGA expert cache**: 6.56 GiB of experts > 4.5 GiB board DDR. The board can hold the
+   2.25 GiB trunk + ~2.25 GiB of hot experts (≈34 % of experts); misses stream over PCIe at
+   7.1 GB/s. The hot-expert cache and miss path are new RTL.
+8. **Draft**: the file has no MTP. Use suffix/ngram (0 MiB) first; the native 2B MTP is a
+   separate 0.44–1.12 GB file and may be a net loss at 1.75 bpw.
 
-## Estimated speed (host-only numbers are now measured)
+## Measured vs estimated
 
 | Architecture | tok/s |
 |---|---:|
 | Host-only, 2048 ctx | **6.3 (measured)** |
-| Host-only, 32k ctx | pending |
-| Host trunk + FPGA experts | 6–8 (estimate) |
-| FPGA trunk + hot experts, host scan/gap overlapped | 10–12 (estimate) |
-| Pure FPGA DDR roofline | 12–14 (estimate) |
-| + cheap 7-token drafter (not in this release) | 13–25 (estimate) |
+| Host-only, 32k ctx | **5.0 (measured)** |
+| Host-only, 64k ctx | 4.1–4.5 (estimate) |
+| Host trunk + FPGA experts, overlapped | 7.2 (estimate) |
+| FPGA trunk + experts, serial with host | 4.6 (estimate) |
+| Pure FPGA DDR roofline | 12–14 (not reachable: host floor) |
+| + cheap 7-token drafter (not in this release) | 13–25 (estimate, unverified) |
 
-The 6.3 tok/s host-only number already lands inside the old 5–7 estimate. The
-open question is how much the QSA indexer scan adds at 32k and whether the
-board-DDR roofline survives the expert-cache misses.
+The old 5–7 host-only estimate held at 32k. The old 10–12 FPGA estimate does **not**: it
+assumed the host floor was 55–87 ms, and the measurement puts it near 138 ms.

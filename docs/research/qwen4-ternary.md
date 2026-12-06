@@ -114,6 +114,14 @@ nothing; the only ternary Qwen4 is AitherZeal on GitHub releases.
 
 ## Speed model (estimates, not measured)
 
+> **Measured update (2026-12-06):** the CPU engine now runs the model. 32k
+> host-only is **15.3 tok/s prefill** and **5.0 tok/s decode** (200 ms/token),
+> 8.99 GB peak RSS; 2048 decode is 6.3 tok/s. Effective weight bandwidth is
+> 13.2 GB/s against 42.8 GB/s host DDR, so the host is compute/gap-bound. The
+> 8–11 and 10–12 rows below are superseded: the FPGA ceiling is ~7.2 tok/s when
+> the host work and the FPGA work overlap, 4.6 tok/s if they are serial. See
+> `reports/m2-qwen4-port-assessment.md`.
+
 Assumptions:
 
 - Active weights: trunk **2.25 GiB = 2.416 GB** + routed experts

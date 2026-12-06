@@ -360,11 +360,21 @@ decode 78.6%；生产有效 matmul 只有 **106 GMAC/s**（int8 峰值 370）。
 
 ---
 
-**当前下一步：** M2 收尾 + 目标重议。G1 host 两项已过（read 42.8 GB/s、
-4-query 262.9 GMAC/s），G3 已按 ADR 0004 改为「64k 真实稀疏 QSA + MTP draft 3
-≥2.0 tok/s」。64k 实测：no-MTP 1.56、draft 1 1.65、draft 3 1.21 tok/s；
-稀疏 mask 路径已把 KV 读取降到 ~68 MiB/token。板卡实测 DDR 36.4 GB/s、
-PCIe 7.1/13 GB/s，回放估算 **2.3–3.1 tok/s**，≤100 ms/已提交 token 的门
-不通过。下一步不是写 RTL，而是先拍板：接受 ~3 tok/s 的 27B dense，还是换
-3B 激活 MoE/更小模型；目标定了再决定 M3。判词见 ADR 0005，路线快照在
-`backup/route-27b-dense-fpga`。
+**当前下一步：** 路线已从 27B dense 转向 **Qwen4-35B-A3B ternary**
+（AitherZeal v2）。27B dense 的 64k 实测 no-MTP 1.56、draft 1 1.65、draft 3
+1.21 tok/s，回放 2.3–3.1，≤100 ms 门不通过（ADR 0005）。
+
+Qwen4 ternary 已跑通：引擎 pin `104431274`（重复 GGUF key、qwen4
+tokenizer、隐式 Hadamard 折叠三处修复），2048 和 32k 输出均连贯。32k 实测
+**prefill 15.3 tok/s、decode 5.0 tok/s（200 ms/token）、峰值 RSS 8.99 GB**；
+2048 decode 6.3 tok/s。32k 的 QSA 稀疏扫描只增加 41 ms/token。有效权重
+带宽约 13.2 GB/s，而 host DDR 为 42.8 GB/s——host 是计算/gap 受限，不是
+带宽受限。
+
+因此 FPGA 的 10–12 tok/s 估算不成立：FPGA 即使接走 trunk+experts
+（81.4 ms），也要与 host 的 ~138 ms 计算/gap 重叠，现实上限约 **7.2
+tok/s**；串行则 4.6 tok/s。下一步顺序：先做 32k host profile
+（GDN/QSA/PLE/matmul/gap），确认 7 tok/s 能否不改 RTL 达到；再做 32k
+质量筛查（RULER/NoLiMa）；FPGA hot-expert cache 等 host 地板降下来再决定。
+详见 `reports/m2-qwen4-port-assessment.md` 和
+`docs/research/qwen4-ternary.md`。
