@@ -112,7 +112,52 @@ nothing; the only ternary Qwen4 is AitherZeal on GitHub releases.
   model release does not state a separate license in the manifest; the base
   Qwen4 is Apache-2.0. Check before product integration.
 
+## Speed model (estimates, not measured)
+
+Assumptions:
+
+- Active weights: trunk **2.25 GiB = 2.416 GB** + routed experts
+  **6.56 GiB × 8/256 = 0.205 GiB = 0.220 GB** = **2.636 GB/token**. PLE lookup
+  and KV are <1 % of traffic (the PLE is a few rows per token; Qwen4 KV is small).
+- Host DDR **42.8 GB/s**, board DDR **32.4 GB/s payload**, PCIe **7.1 GB/s**.
+- Host trunk compute **30–50 ms** (scaled from Bonsai's 303 ms host non-FFN;
+  Qwen4 is 40 layers / hidden 2048 vs 64 / 5120 — not measured for Qwen4).
+- Host non-op gap **55–87 ms** (87 ms × 40/64 = 54 ms lower bound; upper bound
+  keeps the measured 87).
+- Expert cache hit 70–90 %; misses 22–66 MB/token at 7.1 GB/s = **3–9 ms**.
+- FPGA 0.6 TMAC/s (4,000 lanes × 150 MHz); active MACs ≈2.45 GMAC → ~4 ms, so
+  the FPGA is **DDR-bound, not lane-bound**.
+
+| Architecture | Time | tok/s |
+|---|---:|---:|
+| Host-only, all weights on host DDR | 61.6 + 30–50 + 55–87 = 147–199 ms | 5.0–6.8 |
+| Host trunk + FPGA experts | 56.5 + 6.8 + 3–9 + 55–87 = 121–159 ms | 6.3–8.3 |
+| FPGA trunk + experts, host scan/gap sequential | 81.4 + 3–9 + 55–87 = 139–177 ms | 5.6–7.2 |
+| FPGA trunk + experts, host scan/gap overlapped | max(81.4 + 3–9, 55–87) = 84–90 ms | **11.1–11.9** |
+| Pure FPGA roofline, all weights resident, host free | 81.4 ms | **12.3** |
+| Same at 36.4 GB/s user-side | 72.4 ms | 13.8 |
+
+**Theoretical ceiling ~12–14 tok/s; realistic 8–11 tok/s; host-only 5–7 tok/s.**
+The original 10–14 target is plausible for Qwen4 ternary — unlike Bonsai dense,
+where the 303 ms host non-FFN floor capped it at ~3. The board DDR is the limit;
+adding lanes does not help. PCIe is enough for expert misses but cannot stream
+the 2.416 GB trunk (that would be ~340 ms/token).
+
+Caveat: the 4.5 GiB board cannot hold the 8.81 GiB of trunk + all experts. The
+11–12 tok/s row assumes the trunk plus a hot expert set fit and the host
+scan/gap overlaps; with a 50 % expert hit rate, subtract ~1–2 tok/s. The 12–14
+row is a pure roofline, not an implementable layout.
+
+Comparison:
+
+| System | tok/s | Notes |
+|---|---:|---|
+| Bonsai 27B dense, host+FPGA | 2.3–3.1 | measured replay |
+| Qwen4 ternary, host+FPGA | **8–11** | estimate; 12–14 theoretical |
+| Phone Tarkh Qwen4 96E | 21.3 plain / 28.8 DF2 | pruned, short context |
+
 ## Recommendation
+
 
 This is the strongest pivot candidate found so far, but do not commit to it on
 author-reported numbers. A 1–2 day verification:
