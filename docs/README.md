@@ -3,6 +3,7 @@
 | Document | Purpose |
 |---|---|
 | [`plan.md`](plan.md) | Scope, milestones, gates, risks, fallbacks. Source of truth. |
+| [`dev-plan.md`](dev-plan.md) | Detailed work-package development plan (M2b–M6) and acceptance gates. |
 | [`architecture.md`](architecture.md) | Specialized Qwen4-35B-A3B dataflow, DDR map, C++20 host & FPGA matrix core. |
 | [`decisions/0001-scope.md`](decisions/0001-scope.md) | Original project charter (64k, Q8 KV, f32 GDN, no training, no GPU). |
 | [`decisions/0002-llama-fork.md`](decisions/0002-llama-fork.md) | Original llama.cpp fork choice (now oracle/baseline per ADR 0006). |
