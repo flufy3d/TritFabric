@@ -59,7 +59,7 @@ FPGA 1768
 |---|---|---|---|
 | **M0 Bootstrap** | 完成 | repo、README、计划、manifest、实验骨架 | ✅ G0 2026-12-05 |
 | **M1 Baseline** | 第 1–2 周 | host STREAM/GEMV/attention 微基准；QSA 64k CPU；dense A/B | G1 带宽/内核；G2 QSA 质量 |
-| **M2 Host runtime** | 第 3–5 周 | 维护 fork + PTQ1_0 loader、2-bit/trit 重排、4-query GEMV、QSA attention、Q8 KV、GDN f32、MTP | G3 host-only 64k ≥6 tok/s |
+| **M2 Host runtime** | 第 3–5 周 | 维护 fork + PTQ1_0 loader、多列 GEMV、稀疏 QSA、Q8 KV、GDN f32、MTP | G3 64k 稀疏 + MTP ≥2.0 tok/s；回放 ≤100 ms/token |
 | **M3 FPGA FFN** | 第 6–9 周 | 4,000-lane ternary GEMV、DDR tiling、PTQ decode、单层回放 | G4 ≥28 GB/s；bit-exact |
 | **M4 Integration** | 第 10–12 周 | host+FPGA FFN 分片、PCIe ring、重叠 | G5 64k Q8+MTP ≥10 tok/s |
 | **M5 Full TP** | 第 13–16 周 | QKV/GDN 也分片；全张量并行 | G6 ≥14 tok/s；重叠 ≥80% |
@@ -210,10 +210,13 @@ decode 78.6%；生产有效 matmul 只有 **106 GMAC/s**（int8 峰值 370）。
 
 **门 G3（host-only）**
 
-- 64k Q8 + MTP **≥6 tok/s**（CPU-only；3070 不计入部署，也不是前置条件）。
+- 64k Q8 + **真实稀疏 QSA**（dense-mask 路径不作数）+ MTP draft 3
+  **≥2.0 已提交 tok/s**（CPU-only；3070 不计入部署，也不是前置条件）。
 - 质量与 M1 的 QSA 基线一致；MTP 不改变分布。
 - Peak host RAM ≤24 GB；无 OOM。
 - 64k cold prefill 记录实际时间；warm cache ≤15 s。
+- **集成前回放门：** 用实测 host 时间 + PCIe 往返（<10 µs）+ 步同步（<3 ms）
+  回放 FFN 分片，预测 **≤100 ms/已提交 token** 才进入 M3（ADR 0004）。
 
 ## 7. M3 FPGA FFN（第 6–9 周）
 
@@ -294,7 +297,7 @@ decode 78.6%；生产有效 matmul 只有 **106 GMAC/s**（int8 峰值 370）。
 | G0 | 哈希/规格/manifest 完整 | 不开始 baseline |
 | G1 | host ≥40 GB/s；4-query ≥250 GMAC/s；PCIe <10 µs | 优化内核或扩大 FPGA 分片 |
 | G2 | QSA 64k 掉点 ≤1–2 pp；MTP ≥1.7 | dense fallback；目标 9–12 |
-| G3 | host-only 64k ≥6 tok/s | 不上 FPGA；先修 host |
+| G3 | 64k 稀疏 + MTP ≥2.0 tok/s；回放 ≤100 ms/token | 继续修 host/稀疏路径；回放不过不写 RTL |
 | G4 | FPGA DDR ≥28 GB/s；单层一致 | 调 tile；<20 停止 RTL |
 | G5 | 集成 64k ≥10 tok/s | 上全 TP 或降到 8–10 |
 | G6 | 全 TP ≥14 tok/s | 保留 M4 |
@@ -351,7 +354,9 @@ decode 78.6%；生产有效 matmul 只有 **106 GMAC/s**（int8 峰值 370）。
 
 ---
 
-**当前下一步：** M1。引擎已合并（`llama.cpp` master `18e1fa823`），模型与 QSA
-patch 已锁定；接下来先做 G1 host 基准（STREAM、PTQ1_0 1/2/4-query、2-bit/trit
-重排），再跑 64k dense 与 QSA mask 基线，记录 `bytes/token`、tok/s、peak RAM、
-MTP 接受率。两个数字决定后面是否值得写 RTL。
+**当前下一步：** M2 收尾。G1 host 两项已过（read 42.8 GB/s、4-query 262.9
+GMAC/s，12 线程），G3 已按 ADR 0004 改为「64k 真实稀疏 QSA + MTP draft 3
+≥2.0 tok/s」。接下来：(1) 实现 CPU 块稀疏 QSA，让 64k KV 读取从 2.1 GiB/token
+降到约 64 MiB/token；(2) 跑 64k 四臂（mask/sparse × MTP off/d3）各 3 次；
+(3) 查清 decode 的 87 ms/token 非 op 间隙；(4) 用实测 host 时间 + PCIe 往返
+回放 FFN 分片，过 ≤100 ms/已提交 token 后才进 M3。
