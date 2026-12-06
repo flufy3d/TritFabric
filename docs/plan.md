@@ -176,6 +176,12 @@ KV 驻留正常。mask 路径按全量 KV 读取，实际 ~8.25 GB/token，QSA �
 目标尚未实现。见 `reports/m1-64k-baseline.md`。dense A/B 质量测量等 prefill
 内核提速后再做。
 
+多列 PTQ1_0 内核已合并（master `78a862107`）：prefill 2.4→4.1、MTP 1.3→2.1–2.4。
+2-bit 重排分支实测 bit-exact 但端到端无收益（4.1→4.3，+21% 内存），不合并；
+原因是 prefill 已按 16 token 复用权重，且 263 GMAC/s 依赖 g128 激活折叠、会改变
+token。见 `reports/m1-reorder-result.md`。下一步：per-op profiling，定位剩余
+~56% 的非矩阵乘开销。
+
 **失败分支**
 
 - QSA 质量不过 → 回退 dense 64k + 优化 AVX2 attention；目标 9–12。
