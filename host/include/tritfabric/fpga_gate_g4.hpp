@@ -1,0 +1,84 @@
+// TritFabric — WP-3.1a Gate G4 single-layer on-board verification steps (shared by
+// tools/fpga_gate_g4_verify.cpp and tests/test_fpga1768_backend.cpp).
+//
+//   1. BAR0 contract (check_bar0_contract in fpga_transport.hpp)
+//   2. OP_NOP single-doorbell round trip (doorbell WRITE32 -> pinned seq_id observed), median / p99
+//   3. OP_DMA_H2D_DDR + OP_DMA_D2H_DDR loopback per channel: bit-exact + GB/s (wall and device cycles)
+//   4. every WP-2.1 golden vector (runs/fpga-golden/vectors/manifest.json): weights -> DDR4 via
+//      H2D (read back with D2H), activations -> pinned arena, the vector's own descriptor (host
+//      addresses patched), rel L2 vs out_ref (M3) and out_exact (DSP model), exact Top-K index sets,
+//      FPGA cycles -> effective DDR4 GB/s, die temperature per case.
+#pragma once
+
+#include <cstdint>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+#include "tritfabric/fpga_transport.hpp"
+
+namespace tritfabric::fpga {
+
+struct G4NopResult {
+    int iters = 0;
+    double med_us = 0, p99_us = 0, min_us = 0, max_us = 0, mean_wait_us = 0;
+    uint32_t errors = 0;
+    bool pass = false;  // med < gate_us and no errors
+};
+G4NopResult g4_nop_latency(FpgaRing& ring, int iters, double gate_us = 10.0);
+
+struct G4LoopResult {
+    int ch = 0;
+    uint32_t word_addr = 0;
+    uint64_t words = 0, bytes = 0;
+    uint64_t mismatched_words = 0;
+    bool bit_exact = false;
+    double h2d_wall_gbps = 0, d2h_wall_gbps = 0;  // host wall clock (doorbell -> completion)
+    double h2d_dev_gbps = 0, d2h_dev_gbps = 0;    // from completion-record cycles at CLK_HZ
+    uint32_t err_flags = 0;
+};
+// Random words through chunks 1..n-1 of the pinned pool (one doorbell per direction).
+std::vector<G4LoopResult> g4_loopback(FpgaRing& ring, uint32_t word_addr, uint64_t seed = 0x6A09E667F3BCC908ull);
+
+struct G4Options {
+    std::filesystem::path vectors_dir;  // .../runs/fpga-golden/vectors
+    std::string set = "all";            // "full", "compact" or "all"
+    std::string only;                   // substring filter on the vector prefix ("" = every vector)
+    double tol_rel_l2 = 1e-3;
+    bool verify_weights = true;         // D2H read-back of every loaded weight image
+    bool ref_hints = true;              // pass n_total / t_off / M_full to a mock (M3 numerics)
+    double gate_gbps = 30.0;
+    uint64_t gate_min_bytes_per_ch = 1ull << 20;  // "full-size" vectors the bandwidth gate applies to
+    bool verbose = true;
+};
+
+struct G4CaseResult {
+    std::string set, prefix, fmt, op;
+    int B = 0;
+    bool topk = false, fused = false;
+    uint64_t weight_bytes = 0;  // both channels
+    uint32_t err_flags = 0;
+    bool weights_verified = false;
+    double rel_l2_ref = -1, rel_l2_exact = -1;
+    bool bit_exact_ref = false;
+    bool topk_sets_equal = true;
+    uint64_t cycles = 0;
+    double dev_gbps = 0, wall_us = 0, temp_c = 0;
+    bool bw_gated = false, bw_pass = true;
+    bool pass = false;
+};
+
+struct G4GoldenReport {
+    std::vector<G4CaseResult> cases;
+    int n = 0, n_pass = 0, n_bit_exact = 0, n_bw_gated = 0, n_bw_pass = 0;
+    double max_rel_l2_ref = 0;
+    double temp_min = 1e9, temp_max = -1e9;
+    uint32_t clk_hz = 0;
+    bool pass = false;
+};
+G4GoldenReport g4_golden(FpgaRing& ring, const G4Options& opt);
+
+// Helpers (golden file formats).
+std::vector<uint8_t> read_hex_lines(const std::filesystem::path& p, size_t line_bytes);
+
+}  // namespace tritfabric::fpga

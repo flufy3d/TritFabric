@@ -110,6 +110,7 @@ struct RoutedMoe::Buffers {
     int8_t* aqs = nullptr;    // slots x kFF packed quants
     float* ady = nullptr;
     float* edown = nullptr;   // slots x kE (batch)
+    float* edown_split = nullptr;  // slots x kE (forward_split, allocated on first use)
     // grouping
     int32_t ecount[kNExp] = {};
     int32_t eoff[kNExp + 1] = {};
@@ -347,6 +348,132 @@ void RoutedMoe::batch(ThreadPool& pool, const ExpertSet& w, int T, const float* 
         for (int64_t t = t0; t < t1; ++t) {
             const float* dk[kTopK];
             for (int k = 0; k < kTopK; ++k) dk[k] = b.edown + (static_cast<size_t>(t) * kTopK + k) * kE;
+            weighted_sum(dk, wts + t * kTopK, out + t * ldo, kE);
+        }
+    });
+}
+
+// ---- WP-3.1 Hit/Miss split: host misses (expert-grouped), device hits joined before the sum ------
+void RoutedMoe::forward_split(ThreadPool& pool, const ExpertSet& w, int T, const float* x, int64_t ldx,
+                              const int32_t* sel, const float* wts, const uint8_t* on_dev, void (*join)(void*),
+                              void* join_user, const float* dev_out, float* out, int64_t ldo) {
+    if (T < 1 || T > max_tokens_) throw std::invalid_argument("RoutedMoe::forward_split: bad token count");
+    if (pool.n_threads() > n_threads_) throw std::invalid_argument("RoutedMoe::forward_split: pool larger than the per-thread buffers");
+    Buffers& b = *b_;
+    if (!b.edown_split) {
+        b.edown_split = b.take<float>(static_cast<size_t>(b.Tmax) * kTopK * kE);
+        std::memset(b.edown_split, 0, static_cast<size_t>(b.Tmax) * kTopK * kE * sizeof(float));
+    }
+    float* edown = b.edown_split;
+    const int S = T * kTopK;
+
+    // host slots grouped by expert, token order within an expert (same order as batch())
+    std::memset(b.ecount, 0, sizeof(b.ecount));
+    int n_host = 0;
+    for (int i = 0; i < S; ++i)
+        if (!on_dev[i]) {
+            b.ecount[sel[i]]++;
+            ++n_host;
+        }
+    b.eoff[0] = 0;
+    for (int e = 0; e < kNExp; ++e) b.eoff[e + 1] = b.eoff[e] + b.ecount[e];
+    {
+        int32_t fill[kNExp];
+        std::memcpy(fill, b.eoff, sizeof(fill));
+        for (int i = 0; i < S; ++i)
+            if (!on_dev[i]) b.elist[fill[sel[i]]++] = i;
+    }
+    int n_used = 0;
+    for (int e = 0; e < kNExp; ++e) n_used += b.ecount[e] > 0;
+    last_used_ = n_used;
+
+    if (n_host > 0) {
+        // expert inputs only of tokens with at least one host slot
+        pool.parallel_for(T, [&](int64_t t0, int64_t t1, int) {
+            for (int64_t t = t0; t < t1; ++t) {
+                bool need = false;
+                for (int k = 0; k < kTopK; ++k) need = need || !on_dev[t * kTopK + k];
+                if (need) prep_input(x + t * ldx, b.xr + t * kE, b.xqs + t * kE, b.xdy + t * kXq);
+            }
+        });
+
+        int n_items = 0;
+        for (int e = 0; e < kNExp; ++e)
+            if (b.ecount[e] > 0)
+                for (int rb = 0; rb < kGuItemsPerExpert; ++rb) b.items[n_items++] = e * kGuItemsPerExpert + rb;
+        run_dynamic(pool, n_items, [&](int it, int tid) {
+            const int e = b.items[it] / kGuItemsPerExpert;
+            const int rb = b.items[it] % kGuItemsPerExpert;
+            const int ne = b.ecount[e];
+            const int32_t* slots = b.elist + b.eoff[e];
+            xjit::ActQ8* acts = b.tacts + static_cast<size_t>(tid) * b.Tmax;
+            float** og = b.tout0 + static_cast<size_t>(tid) * b.Tmax;
+            float** ou = b.tout1 + static_cast<size_t>(tid) * b.Tmax;
+            const size_t r0 = static_cast<size_t>(rb) * kGuRows;
+            for (int j = 0; j < ne; ++j) {
+                const size_t s = static_cast<size_t>(slots[j]);
+                const size_t t = s / kTopK;
+                acts[j] = {b.xqs + t * kE, b.xdy + t * kXq};
+                og[j] = b.g + s * kFF + r0;
+                ou[j] = b.u + s * kFF + r0;
+            }
+            uint8_t* scr = b.scratch + static_cast<size_t>(tid) * b.scratch_stride;
+            const size_t off = r0 * kGuNb * sizeof(BlockPTQ1_0);
+            if (ne == 1) {
+                xjit::gemv(w.gate_e(e) + off, kGuNb, kGuRows, acts[0], og[0], w.up_e(e) + off);
+                xjit::gemv(w.up_e(e) + off, kGuNb, kGuRows, acts[0], ou[0]);
+            } else {
+                xjit::gemm(w.gate_e(e) + off, kGuNb, kGuRows, ne, acts, og, scr);
+                xjit::gemm(w.up_e(e) + off, kGuNb, kGuRows, ne, acts, ou, scr);
+            }
+            for (int j = 0; j < ne; ++j) {
+                const size_t s = static_cast<size_t>(slots[j]);
+                kern::swiglu_vec(b.g + s * kFF + r0, b.u + s * kFF + r0, b.act + s * kFF + r0, kGuRows);
+            }
+        });
+
+        pool.parallel_for(n_host, [&](int64_t j0, int64_t j1, int) {
+            for (int64_t j = j0; j < j1; ++j) {
+                const size_t s = static_cast<size_t>(b.elist[j]);
+                prep_act(b.act + s * kFF, b.aqs + s * kFF, b.ady + s * kAq);
+            }
+        });
+
+        n_items = 0;
+        for (int e = 0; e < kNExp; ++e)
+            if (b.ecount[e] > 0)
+                for (int rd = 0; rd < kDnItemsPerExpert; ++rd) b.items[n_items++] = e * kDnItemsPerExpert + rd;
+        run_dynamic(pool, n_items, [&](int it, int tid) {
+            const int e = b.items[it] / kDnItemsPerExpert;
+            const int rd = b.items[it] % kDnItemsPerExpert;
+            const int ne = b.ecount[e];
+            const int32_t* slots = b.elist + b.eoff[e];
+            xjit::ActQ8* acts = b.tacts + static_cast<size_t>(tid) * b.Tmax;
+            float** od = b.tout0 + static_cast<size_t>(tid) * b.Tmax;
+            const size_t r0 = static_cast<size_t>(rd) * kDnRowsBatch;
+            for (int j = 0; j < ne; ++j) {
+                const size_t s = static_cast<size_t>(slots[j]);
+                acts[j] = {b.aqs + s * kFF, b.ady + s * kAq};
+                od[j] = edown + s * kE + r0;
+            }
+            uint8_t* scr = b.scratch + static_cast<size_t>(tid) * b.scratch_stride;
+            const uint8_t* wd = w.down_e(e) + r0 * kDnNb * sizeof(BlockPTQ1_0);
+            if (ne == 1)
+                xjit::gemv(wd, kDnNb, kDnRowsBatch, acts[0], od[0]);
+            else
+                xjit::gemm(wd, kDnNb, kDnRowsBatch, ne, acts, od, scr);
+        });
+    }
+
+    if (join) join(join_user);  // device hot experts are in dev_out from here on
+
+    pool.parallel_for(T, [&](int64_t t0, int64_t t1, int) {
+        for (int64_t t = t0; t < t1; ++t) {
+            const float* dk[kTopK];
+            for (int k = 0; k < kTopK; ++k) {
+                const size_t s = static_cast<size_t>(t) * kTopK + static_cast<size_t>(k);
+                dk[k] = (on_dev[s] ? dev_out : edown) + s * kE;
+            }
             weighted_sum(dk, wts + t * kTopK, out + t * ldo, kE);
         }
     });

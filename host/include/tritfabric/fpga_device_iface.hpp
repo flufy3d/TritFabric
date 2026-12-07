@@ -83,6 +83,30 @@ public:
     virtual void submit(const MatmulDescriptor* descs, int n) = 0;
     // Blocks until every submitted descriptor's outputs are in host memory.
     virtual void wait() = 0;
+
+    // ---- WP-3.1 Hit/Miss MoE co-execution (optional) ------------------------------------------
+    // A backend holding resident routed experts computes the router's choices that hit its
+    // residency map while the host computes the misses (and the shared expert) concurrently. No
+    // weight crosses the link: the device gets the f32 expert input rows and returns one 2048-wide
+    // unweighted expert output per (token, slot); the host applies the router-weighted sum in
+    // router order, so the result is bit-identical to the host-only MoE.
+    virtual bool supports_moe_offload() const noexcept { return false; }
+    // Starts the resident experts of layer `layer` for T tokens (x: T rows of 2048 floats, ldx
+    // apart; sel: T x 8 router choices). Writes on_dev[t * 8 + k] = 1 for every slot the device
+    // computes, 0 for the host's misses, and returns the number of device slots. The device output
+    // of slot s = t * 8 + k goes to slot_out + s * 2048 (valid after wait_moe_hot_experts()).
+    virtual int submit_moe_hot_experts(int layer, int T, const float* x, int64_t ldx, const int32_t* sel,
+                                       uint8_t* on_dev, float* slot_out) {
+        (void)layer;
+        (void)x;
+        (void)ldx;
+        (void)sel;
+        (void)slot_out;
+        for (int i = 0; i < 8 * T; ++i) on_dev[i] = 0;
+        return 0;
+    }
+    // Blocks until every device slot of the last submit_moe_hot_experts() is in slot_out.
+    virtual void wait_moe_hot_experts() {}
 };
 
 // Default backend: the host owns every row; submit / wait are never called by the engine.

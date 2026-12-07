@@ -378,6 +378,7 @@ Qwen4Engine::Qwen4Engine(const Qwen4Model& model, const EngineOptions& opt)
         reg(W.output_hc_down);
         reg(W.output_hc_up);
         reg(W.output);
+        init_moe_offload();
     }
 }
 
@@ -1529,7 +1530,7 @@ void Qwen4Engine::ffn_layer(int T, int il, const OracleHook* hook) {
         // routed experts (moe_ptq1.cpp): FWHT-512 + Q8_0 input, Xbyak PTQ1_0 gate/up + SwiGLU,
         // FWHT-512 + Q8_0 activation, down, router-weighted sum -> b.moe. T == 1 is one dispatch;
         // T > 1 decodes every used expert once for all of its tokens.
-        moe_->forward(pool_, experts_[static_cast<size_t>(il)], T, b.mixed, E, b.sel, b.wts, b.moe, E);
+        routed_moe(T, il);
         // every used expert's gate, up and down slices are streamed once per chunk
         if (prof_) prof_->add_bytes(static_cast<uint64_t>(moe_->last_experts_used()) * moe::kExpertBytes);
     }
@@ -1573,6 +1574,33 @@ void Qwen4Engine::ffn_layer(int T, int il, const OracleHook* hook) {
         std::snprintf(name, sizeof(name), "ffn_out-%d", il);
         emit(hook, name, b.blk, E, E, T, cur_pos0_);
     }
+}
+
+void Qwen4Engine::init_moe_offload() {
+    moe_offload_ = accel_ && accel_->supports_moe_offload();
+    if (!moe_offload_) return;
+    const size_t S = static_cast<size_t>(b_->Tmax) * NEU;
+    moe_on_dev_.assign(S, 0);
+    moe_dev_out_.assign(S * static_cast<size_t>(E), 0.0f);
+}
+
+void Qwen4Engine::routed_moe(int T, int il) {
+    Buffers& b = *b_;
+    const moe::ExpertSet& es = experts_[static_cast<size_t>(il)];
+    if (!moe_offload_) {
+        moe_->forward(pool_, es, T, b.mixed, E, b.sel, b.wts, b.moe, E);
+        return;
+    }
+    // WP-3.1: the device starts the resident hot experts of the top-8 BEFORE the host computes the
+    // cold misses; the join runs right after the host's last expert, then the router-weighted sum
+    // (router order, host and device slots mixed) is bit-identical to the host-only path.
+    const int n_dev = accel_->submit_moe_hot_experts(il, T, b.mixed, E, b.sel, moe_on_dev_.data(), moe_dev_out_.data());
+    struct Join {
+        accel::AcceleratorBackend* be;
+        static void run(void* u) { static_cast<Join*>(u)->be->wait_moe_hot_experts(); }
+    } join{accel_};
+    moe_->forward_split(pool_, es, T, b.mixed, E, b.sel, b.wts, moe_on_dev_.data(), n_dev > 0 ? &Join::run : nullptr,
+                        &join, moe_dev_out_.data(), b.moe, E);
 }
 
 // ---------------------------------------------------------------------------

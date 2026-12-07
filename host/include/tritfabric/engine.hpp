@@ -25,6 +25,7 @@
 #include <memory>
 #include <span>
 #include <unordered_map>
+#include <vector>
 
 #include "tritfabric/config.hpp"
 #include "tritfabric/fpga_device_iface.hpp"
@@ -177,6 +178,9 @@ private:
     void qsa_index_select(int T, int32_t pos0, int qsa_layer, int n_pool);  // scores + exact Top-K -> kv_rows
     void qsa_sparse_fa(int T, int qsa_layer);                               // GQA-8 compact-row Q8_0 FA
     void ffn_layer(int T, int il, const OracleHook* hook);
+    // routed experts of layer il -> b.moe (host-only, or WP-3.1 Hit/Miss co-execution with the backend)
+    void routed_moe(int T, int il);
+    void init_moe_offload();
     void output_head(const float* res_rows, int n_rows, float* logits);
 
     void emit(const OracleHook* hook, const char* name, const void* data, int64_t row_elems, int64_t row_stride, int n_rows,
@@ -203,6 +207,10 @@ private:
     accel::AcceleratorBackend* accel_ = nullptr;
     std::unordered_map<const TensorView*, accel::RowSplit> splits_;  // per matrix (device backends only)
     std::unordered_map<const TensorView*, int32_t> matrix_ids_;
+    // WP-3.1 Hit/Miss MoE co-execution (backend supports_moe_offload()): per-slot device outputs
+    bool moe_offload_ = false;
+    std::vector<uint8_t> moe_on_dev_;  // [max_chunk * 8] 1 = the device computes the slot
+    std::vector<float> moe_dev_out_;   // [max_chunk * 8 * N_EMBD] unweighted device expert outputs
 };
 
 }  // namespace tritfabric

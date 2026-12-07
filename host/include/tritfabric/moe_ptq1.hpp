@@ -71,6 +71,14 @@ public:
     void forward(ThreadPool& pool, const ExpertSet& w, int T, const float* x, int64_t ldx, const int32_t* sel,
                  const float* wts, float* out, int64_t ldo);
 
+    // WP-3.1 Hit/Miss co-execution: the host computes only the slots with on_dev[t * kTopK + k] == 0
+    // (expert-grouped batch kernels, bit-identical per slot to forward()); then join(join_user) is
+    // called (the device's hot experts must be in dev_out afterwards: slot s at dev_out + s * kE)
+    // and the router-weighted sum runs over both sources in router order, exactly as forward().
+    void forward_split(ThreadPool& pool, const ExpertSet& w, int T, const float* x, int64_t ldx, const int32_t* sel,
+                       const float* wts, const uint8_t* on_dev, void (*join)(void*), void* join_user,
+                       const float* dev_out, float* out, int64_t ldo);
+
     // Number of distinct experts used by the last forward (for byte accounting).
     int last_experts_used() const { return last_used_; }
 

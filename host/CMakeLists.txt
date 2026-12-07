@@ -280,6 +280,46 @@ set_tests_properties(fpga_pack_weights fpga_export_golden fpga_packer PROPERTIES
 set_tests_properties(fpga_export_golden PROPERTIES DEPENDS fpga_pack_weights)
 set_tests_properties(fpga_packer PROPERTIES DEPENDS "fpga_pack_weights;fpga_export_golden")
 
+# WP-3.1a FPGA 1768 user-space driver backend: transport (Win32 driver 1.1 / offline mock tf_shell),
+# descriptor ring, Fpga1768Backend (50/50 trunk + lm_head TP, Hit/Miss MoE), Gate G4 steps
+add_library(tritfabric_fpga1768 STATIC
+    src/fpga/fpga_transport.cpp
+    src/fpga/transport_win32.cpp
+    src/fpga/transport_mock.cpp
+    src/fpga/fpga1768_backend.cpp
+    src/fpga/gate_g4.cpp
+)
+target_link_libraries(tritfabric_fpga1768 PUBLIC tritfabric_fpga)
+if (EXISTS "${TRITFABRIC_LAB_DIR}/projects/02_pcie_pio/driver/pcie_bar.h")
+    target_include_directories(tritfabric_fpga1768 SYSTEM PRIVATE "${TRITFABRIC_LAB_DIR}/projects/02_pcie_pio/driver")
+    target_compile_definitions(tritfabric_fpga1768 PRIVATE TRITFABRIC_HAVE_PCIE_BAR_H)
+    target_link_libraries(tritfabric_fpga1768 PUBLIC setupapi)
+endif()
+
+add_executable(fpga_gate_g4_verify
+    tools/fpga_gate_g4_verify.cpp
+)
+target_link_libraries(fpga_gate_g4_verify PRIVATE tritfabric_fpga1768)
+target_compile_definitions(fpga_gate_g4_verify PRIVATE "TRITFABRIC_GOLDEN_DIR=\"${TRITFABRIC_GOLDEN_DIR}\"")
+
+add_executable(test_fpga1768_backend
+    tests/test_fpga1768_backend.cpp
+)
+target_link_libraries(test_fpga1768_backend PRIVATE tritfabric_fpga1768)
+if (WIN32)
+    target_link_libraries(test_fpga1768_backend PRIVATE psapi)
+endif()
+target_compile_definitions(test_fpga1768_backend PRIVATE
+    "TRITFABRIC_MODEL_GGUF=\"${TRITFABRIC_MODEL_GGUF}\""
+    "TRITFABRIC_ORACLE_ROOT=\"${TRITFABRIC_ORACLE_ROOT}\""
+    "TRITFABRIC_GOLDEN_DIR=\"${TRITFABRIC_GOLDEN_DIR}\""
+)
+# offline only (MockFpgaTransport): never opens the live board
+add_test(NAME fpga_gate_g4_mock COMMAND fpga_gate_g4_verify --mock)
+add_test(NAME fpga1768_backend COMMAND test_fpga1768_backend --model "${TRITFABRIC_MODEL_GGUF}")
+set_tests_properties(fpga_gate_g4_mock fpga1768_backend PROPERTIES TIMEOUT 3600)
+set_tests_properties(fpga_gate_g4_mock fpga1768_backend PROPERTIES DEPENDS fpga_export_golden)
+
 # WP-0.2b / WP-0.3 oracle + expert-hotness extraction tool (links the external llama.cpp oracle build)
 if (TRITFABRIC_BUILD_ORACLE_TOOLS)
     add_executable(oracle_dumper
@@ -319,7 +359,7 @@ if (TRITFABRIC_PGO_USE AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
     set(_tf_pgo_untrained
         test_toolchain_smoke test_gguf_and_pool test_layer_oracle test_qsa_kernels test_ptq1_xbyak
         test_trunk_xbyak bench_qsa_kernels test_snapshot_and_spec fpga_pack_weights fpga_export_golden
-        test_fpga_packer)
+        test_fpga_packer fpga_gate_g4_verify test_fpga1768_backend)
     if (TRITFABRIC_BUILD_ORACLE_TOOLS)
         list(APPEND _tf_pgo_untrained oracle_dumper)
     endif()
@@ -328,5 +368,10 @@ if (TRITFABRIC_PGO_USE AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
     endif()
     foreach(_t IN LISTS _tf_pgo_untrained)
         target_compile_options(${_t} PRIVATE -Wno-profile-instr-out-of-date)
+    endforeach()
+    # The FPGA libraries (WP-2.1 packers, WP-3.1a transport / ring / backend / Gate G4) never run in
+    # the PGO training workload, so their files have no profile records at all.
+    foreach(_t tritfabric_fpga tritfabric_fpga1768)
+        target_compile_options(${_t} PRIVATE -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date)
     endforeach()
 endif()
