@@ -90,6 +90,9 @@ add_library(tritfabric_core STATIC
     src/kernels/norm_rope_hc.cpp
     src/kernels/gdn_f32.cpp
     src/kernels/qsa_sparse_fa.cpp
+    # WP-1.3b Xbyak PTQ1_0 microkernels (header-only Xbyak, still no llama/ggml linkage) + routed MoE
+    src/xbyak/ptq1_jit.cpp
+    src/moe_ptq1.cpp
 )
 target_link_libraries(tritfabric_core PUBLIC tritfabric_compile_opts)
 if (WIN32)
@@ -135,6 +138,15 @@ add_executable(test_qsa_kernels
 )
 target_link_libraries(test_qsa_kernels PRIVATE tritfabric_core)
 add_test(NAME qsa_kernels COMMAND test_qsa_kernels)
+
+# WP-1.3b Xbyak PTQ1_0 kernels: bit-exact parity vs the WP-1.2 reference (+ --bench micro-benchmarks)
+add_executable(test_ptq1_xbyak
+    tests/test_ptq1_xbyak.cpp
+)
+target_link_libraries(test_ptq1_xbyak PRIVATE tritfabric_core)
+target_compile_definitions(test_ptq1_xbyak PRIVATE "TRITFABRIC_MODEL_GGUF=\"${TRITFABRIC_MODEL_GGUF}\"")
+add_test(NAME ptq1_xbyak COMMAND test_ptq1_xbyak --model "${TRITFABRIC_MODEL_GGUF}")
+set_tests_properties(ptq1_xbyak PROPERTIES TIMEOUT 1800)
 
 # WP-1.3a kernel micro-benchmark (cold-DRAM 64k indexer / Top-K / FA phase timings; no model)
 add_executable(bench_qsa_kernels

@@ -116,7 +116,8 @@ void matmul_rows(const WeightRef& w, const void* xq, int n_tok, int64_t r0, int6
 void matmul_rows_gather(const WeightRef& w, const void* const* xq, float* const* y, int n_tok, int64_t r0, int64_t r1);
 
 // ---- Fast Walsh-Hadamard (normalized Sylvester, ggml_compute_forward_fwht order) --
-void fwht_inplace(float* x, int n);                        // n in {64, 128, 256, 512}
+void fwht_inplace(float* x, int n);                        // in-register fast path for n in {64..512}
+void fwht_inplace_ref(float* x, int n);                    // pass-by-pass reference (any power of 2 >= 8)
 void fwht_rows(float* x, int64_t n_elems, int block);      // FWHT every `block` elements
 
 // ---- Norms / activations ---------------------------------------------------------

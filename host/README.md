@@ -38,6 +38,32 @@ strictly as the **correctness verification oracle and baseline**.
 - `test_qsa_kernels` (ctest `qsa_kernels`) — every optimized QSA kernel is
   checked bit for bit against the oracle-literal reference kernels.
 
+## Routed experts: Xbyak PTQ1_0 microkernels (WP-1.3b)
+
+- `include/tritfabric/xbyak_ptq1.hpp`, `src/xbyak/ptq1_jit.cpp` — Haswell
+  AVX2/FMA JIT kernels for `PTQ1_0 x Q8_0`, bit-identical to
+  `ggml_vec_dot_ptq1_0_q8_0` (same exact integer quad sums, same per-lane FMA
+  sequence, same `hsum_float_8` order). A 4-row register tile interleaves the
+  rows per qword so every trit plane needs a single power of 3 (`x3` = two
+  `vpaddb`), and a dead-zone sign trick (`vpabsb`, `vpsubusb`, 2 x `vpsignb`)
+  replaces the oracle's `vpmullw` + `vpshufb` + compare decode.
+  `gemv` (B = 1) decodes and dots in one pass with software prefetch that runs
+  across calls (`pf_next`); `gemm` (B >= 2) decodes a tile once into L1 sign
+  vectors and streams token pairs over it, folding the fp16 weight-scale
+  significand into `vpmaddwd` and its exponent into the activation scale.
+  Activations are packed int8 quants + f32 scales (`quantize_act`).
+- `include/tritfabric/moe_ptq1.hpp`, `src/moe_ptq1.cpp` — the routed-expert MoE:
+  decode (T = 1) is one pool dispatch per layer (gate+up+SwiGLU items, per-expert
+  FWHT/Q8_0 by the finishing thread, down items that also apply the router
+  weights); prefill/batches group tokens by expert so each expert is decoded once.
+- `src/kernels/fwht512.cpp` — in-register two-pass FWHT (n = 64..512),
+  bit-identical to the pass-by-pass reference (`fwht_inplace_ref`).
+- `test_ptq1_xbyak` (ctest `ptq1_xbyak`) — bit parity of every kernel variant
+  vs `kern::dot_ptq1_0_q8_0` (synthetic edge cases + real `blk.0` experts,
+  B = 1..64), of the whole MoE layer vs the WP-1.2 path, and of the FWHT;
+  `--bench` adds micro-benchmarks, `--sweep` the prefetch-option sweep,
+  `--dump-code DIR` writes the generated loops for `llvm-mca -mcpu=haswell`.
+
 ## Scope
 
 - Zero-copy GGUF loader (PLE Q5_0 mmap, TP-friendly weight layout).

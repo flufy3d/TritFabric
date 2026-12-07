@@ -51,15 +51,9 @@ constexpr int MAX_KV_ROWS = KPOOL * TOPK_POOLS + KPOOL - 1;     // 2051
 constexpr int K_ROT = 256;                  // llama_kv_cache attn_rot: n_rot_k = 256 for head_dim 256
 constexpr int V_ROT = 64;                   //                          n_rot_v = 64
 
-// MoE
+// MoE router (the routed experts themselves run in moe::RoutedMoe, moe_ptq1.cpp)
 constexpr int NE = cfg::N_EXPERTS;          // 256
 constexpr int NEU = cfg::N_EXPERTS_USED;    // 8
-constexpr int FF = cfg::FFN_EXP;            // 512
-constexpr int FWHT_B = cfg::FWHT_BLOCK;     // 512
-constexpr int XQ_BLOCKS = E / QK8_0;        // 64
-constexpr int AQ_BLOCKS = FF / QK8_0;       // 16
-constexpr int RB_GU = 32;                   // gate/up rows per MoE work item
-constexpr int RB_D = 128;                   // down rows per MoE work item
 
 double now_ms() {
     using clk = std::chrono::steady_clock;
@@ -138,13 +132,9 @@ struct Qwen4Engine::Buffers {
     float *fa_s, *fa_ms, *fa_vs, *fa_mloc, *fa_thr, *fa_acc, *fa_ssum;
     uint8_t* fa_nm;
     kern::FaQGroup* fa_qg;
-    // MoE
-    float *router, *probs, *wts, *xrot, *eg, *eu, *act, *edown, *moe;
-    int32_t *sel, *ecount, *eoff, *elist, *items;
-    BlockQ8_0 *xq, *actq;
-    const void** g_x;   // [n_threads][Tmax] gathered activation pointers
-    float** g_y0;       // [n_threads][Tmax] gathered output pointers
-    float** g_y1;
+    // MoE router outputs and the routed-expert sum
+    float *router, *probs, *wts, *moe;
+    int32_t* sel;
     // shared expert
     float *su, *sg, *sact, *sdown, *sgate;
     // PLE
@@ -217,22 +207,8 @@ struct Qwen4Engine::Buffers {
         router = c.take<float>(T * NE);
         probs = c.take<float>(T * NE);
         wts = c.take<float>(T * NEU);
-        xrot = c.take<float>(T * E);
-        eg = c.take<float>(T * NEU * FF);
-        eu = c.take<float>(T * NEU * FF);
-        act = c.take<float>(T * NEU * FF);
-        edown = c.take<float>(T * NEU * E);
         moe = c.take<float>(T * E);
         sel = c.take<int32_t>(T * NEU);
-        ecount = c.take<int32_t>(NE);
-        eoff = c.take<int32_t>(NE + 1);
-        elist = c.take<int32_t>(T * NEU);
-        items = c.take<int32_t>(static_cast<size_t>(NE) * (E / RB_D + 1));
-        xq = c.take<BlockQ8_0>(T * XQ_BLOCKS);
-        actq = c.take<BlockQ8_0>(T * NEU * AQ_BLOCKS);
-        g_x = c.take<const void*>(static_cast<size_t>(n_threads) * T);
-        g_y0 = c.take<float*>(static_cast<size_t>(n_threads) * T);
-        g_y1 = c.take<float*>(static_cast<size_t>(n_threads) * T);
 
         su = c.take<float>(T * cfg::FFN_SHEXP);
         sg = c.take<float>(T * cfg::FFN_SHEXP);
@@ -285,6 +261,12 @@ Qwen4Engine::Qwen4Engine(const Qwen4Model& model, const EngineOptions& opt)
     real.base = ws_.base();
     b.carve(real);
     ws_.alloc_bytes(real.off);  // account the plan in the arena (pointers already carved)
+
+    for (int il = 0; il < cfg::N_LAYERS; ++il) {
+        const LayerWeights& lw = model_.w.layers[static_cast<size_t>(il)];
+        experts_[static_cast<size_t>(il)] = moe::expert_set(*lw.ffn_gate_exps, *lw.ffn_up_exps, *lw.ffn_down_exps);
+    }
+    moe_ = std::make_unique<moe::RoutedMoe>(b.Tmax, b.n_threads);
 }
 
 Qwen4Engine::~Qwen4Engine() = default;
@@ -1072,115 +1054,12 @@ void Qwen4Engine::ffn_layer(int T, int il, const OracleHook* hook) {
 
     {
     TF_PROF(prof_, moe_ptq1);
-    // ---- expert input: implicit Hadamard (FWHT-512 blocks) then Q8_0
-    par_tokens(T, [&](int t) {
-        float* xr = b.xrot + static_cast<size_t>(t) * E;
-        std::memcpy(xr, b.mixed + static_cast<size_t>(t) * E, E * sizeof(float));
-        kern::fwht_rows(xr, E, FWHT_B);
-        kern::quantize_row_q8_0(xr, b.xq + static_cast<size_t>(t) * XQ_BLOCKS, E);
-    });
-
-    // ---- group (token, slot) pairs by expert, token order within an expert
-    std::memset(b.ecount, 0, NE * sizeof(int32_t));
-    for (int i = 0; i < T * NEU; ++i) b.ecount[b.sel[i]]++;
-    b.eoff[0] = 0;
-    for (int e = 0; e < NE; ++e) b.eoff[e + 1] = b.eoff[e] + b.ecount[e];
-    {
-        int32_t fill[NE];
-        std::memcpy(fill, b.eoff, NE * sizeof(int32_t));
-        for (int i = 0; i < T * NEU; ++i) b.elist[fill[b.sel[i]]++] = i;  // i = t*8 + k
-    }
-    if (prof_) {  // every routed expert's gate, up and down slices are streamed once per chunk
-        const kern::WeightRef g0 = kern::expert_ref(*lw.ffn_gate_exps, 0);
-        const kern::WeightRef u0 = kern::expert_ref(*lw.ffn_up_exps, 0);
-        const kern::WeightRef d0 = kern::expert_ref(*lw.ffn_down_exps, 0);
-        const uint64_t per_expert = static_cast<uint64_t>(g0.n_out) * g0.row_bytes +
-                                    static_cast<uint64_t>(u0.n_out) * u0.row_bytes +
-                                    static_cast<uint64_t>(d0.n_out) * d0.row_bytes;
-        uint64_t used = 0;
-        for (int e = 0; e < NE; ++e) used += b.ecount[e] > 0 ? 1u : 0u;
-        prof_->add_bytes(used * per_expert);
-    }
-
-    auto run_items = [&](int n_items, auto&& work) {
-        std::atomic<int> next{0};
-        pool_.run([&](int tid, int) {
-            for (;;) {
-                const int it = next.fetch_add(1, std::memory_order_relaxed);
-                if (it >= n_items) break;
-                work(it, tid);
-            }
-        });
-    };
-
-    // ---- gate + up (PTQ1_0, 32-row items)
-    int n_items = 0;
-    for (int e = 0; e < NE; ++e)
-        if (b.ecount[e] > 0)
-            for (int rb = 0; rb < FF / RB_GU; ++rb) b.items[n_items++] = e * 1024 + rb;
-    run_items(n_items, [&](int it, int tid) {
-        const int e = b.items[it] / 1024;
-        const int rb = b.items[it] % 1024;
-        const int ne = b.ecount[e];
-        const int32_t* slots = b.elist + b.eoff[e];
-        const void** xs = b.g_x + static_cast<size_t>(tid) * b.Tmax;
-        float** yg = b.g_y0 + static_cast<size_t>(tid) * b.Tmax;
-        float** yu = b.g_y1 + static_cast<size_t>(tid) * b.Tmax;
-        for (int j = 0; j < ne; ++j) {
-            const int slot = slots[j];
-            xs[j] = b.xq + static_cast<size_t>(slot / NEU) * XQ_BLOCKS;
-            yg[j] = b.eg + static_cast<size_t>(slot) * FF;
-            yu[j] = b.eu + static_cast<size_t>(slot) * FF;
-        }
-        kern::matmul_rows_gather(kern::expert_ref(*lw.ffn_gate_exps, e), xs, yg, ne, rb * RB_GU, (rb + 1) * RB_GU);
-        kern::matmul_rows_gather(kern::expert_ref(*lw.ffn_up_exps, e), xs, yu, ne, rb * RB_GU, (rb + 1) * RB_GU);
-    });
-
-    // ---- SwiGLU, implicit Hadamard on the activation, Q8_0
-    pool_.parallel_for(static_cast<int64_t>(T) * NEU, [&](int64_t sb, int64_t se, int) {
-        for (int64_t s = sb; s < se; ++s) {
-            float* a = b.act + s * FF;
-            kern::swiglu_vec(b.eg + s * FF, b.eu + s * FF, a, FF);
-            kern::fwht_inplace(a, FF);
-            kern::quantize_row_q8_0(a, b.actq + s * AQ_BLOCKS, FF);
-        }
-    });
-
-    // ---- down (PTQ1_0, 128-row items)
-    n_items = 0;
-    for (int e = 0; e < NE; ++e)
-        if (b.ecount[e] > 0)
-            for (int rb = 0; rb < E / RB_D; ++rb) b.items[n_items++] = e * 1024 + rb;
-    run_items(n_items, [&](int it, int tid) {
-        const int e = b.items[it] / 1024;
-        const int rb = b.items[it] % 1024;
-        const int ne = b.ecount[e];
-        const int32_t* slots = b.elist + b.eoff[e];
-        const void** xs = b.g_x + static_cast<size_t>(tid) * b.Tmax;
-        float** yd = b.g_y0 + static_cast<size_t>(tid) * b.Tmax;
-        for (int j = 0; j < ne; ++j) {
-            const int slot = slots[j];
-            xs[j] = b.actq + static_cast<size_t>(slot) * AQ_BLOCKS;
-            yd[j] = b.edown + static_cast<size_t>(slot) * E;
-        }
-        kern::matmul_rows_gather(kern::expert_ref(*lw.ffn_down_exps, e), xs, yd, ne, rb * RB_D, (rb + 1) * RB_D);
-    });
-
-    // ---- weight and sum the experts in router order
-    par_tokens(T, [&](int t) {
-        float* m = b.moe + static_cast<size_t>(t) * E;
-        const float* w = b.wts + static_cast<size_t>(t) * NEU;
-        const float* e0 = b.edown + static_cast<size_t>(t) * NEU * E;
-        for (int i = 0; i < E; ++i) m[i] = e0[i] * w[0];
-        for (int k = 1; k < NEU; ++k) {
-            const float* ek = e0 + static_cast<size_t>(k) * E;
-            const float wk = w[k];
-            for (int i = 0; i < E; ++i) {
-                const float p = ek[i] * wk;
-                m[i] = m[i] + p;
-            }
-        }
-    });
+    // routed experts (moe_ptq1.cpp): FWHT-512 + Q8_0 input, Xbyak PTQ1_0 gate/up + SwiGLU,
+    // FWHT-512 + Q8_0 activation, down, router-weighted sum -> b.moe. T == 1 is one dispatch;
+    // T > 1 decodes every used expert once for all of its tokens.
+    moe_->forward(pool_, experts_[static_cast<size_t>(il)], T, b.mixed, E, b.sel, b.wts, b.moe, E);
+    // every used expert's gate, up and down slices are streamed once per chunk
+    if (prof_) prof_->add_bytes(static_cast<uint64_t>(moe_->last_experts_used()) * moe::kExpertBytes);
     }
     if (hook) {
         std::snprintf(name, sizeof(name), "ffn_moe_out-%d", il);

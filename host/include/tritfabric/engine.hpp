@@ -15,6 +15,7 @@
 //   * ProfileStats (profiler.hpp) times every op bucket with QPC (zero cost when nullptr).
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -23,6 +24,7 @@
 #include "tritfabric/config.hpp"
 #include "tritfabric/gguf_loader.hpp"
 #include "tritfabric/kernels.hpp"
+#include "tritfabric/moe_ptq1.hpp"
 #include "tritfabric/profiler.hpp"
 #include "tritfabric/state_cache.hpp"
 #include "tritfabric/thread_pool.hpp"
@@ -130,6 +132,8 @@ private:
     StateCache state_;
     Workspace ws_;
     std::unique_ptr<Buffers> b_;
+    std::array<moe::ExpertSet, cfg::N_LAYERS> experts_{};  // routed PTQ1_0 experts per layer
+    std::unique_ptr<moe::RoutedMoe> moe_;                  // WP-1.3b Xbyak routed-expert MoE
     ForwardTimings timings_;
     int32_t cur_pos0_ = 0;          // position of the current chunk's first token
     ProfileStats* prof_ = nullptr;  // active profiler of the current forward() (or nullptr)
