@@ -32,6 +32,13 @@ db/
 incremental_db/
 output_files/
 greybox_tmp/
+qdb/
+dni/
+tmp-clearbox/
+work/
+transcript
+*.rbf
+*.qsys.legacy
 *.qws
 *.qws.bak
 *.bak

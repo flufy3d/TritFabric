@@ -1,0 +1,5 @@
+# Questa / Quartus / reference-generator outputs (never commit build products or logs)
+build/
+transcript
+*.wlf
+modelsim.ini
