@@ -26,7 +26,9 @@ strictly as the **correctness verification oracle and baseline**.
   `ProfileStats*` to `Qwen4Engine::forward()` (nullptr = disabled). Buckets:
   `ple, hc_gemv, hc_misc, gdn_gemv, gdn_recurrence, qsa_proj, qsa_indexer,
   qsa_topk, qsa_fa, router, moe_ptq1, moe_shexp, lm_head` plus `total_step`;
-  scopes never nest, so `total_step - sum(buckets)` is the unaccounted gap.
+  scopes never nest, so `total_step - sum(buckets)` is the unaccounted gap. Since WP-1.3c the
+  fused epilogues are counted in the dispatch that runs them (HC pre-gating in `hc_gemv`, the
+  residual combine in `gdn_gemv` / `qsa_proj` / `moe_shexp`; router + shared gate/up split by bytes).
   Every bucket also accumulates its compulsory bytes (weights, KV rows,
   indexer keys, GDN state) for bytes/token and GB/s.
 - `bench_decode_profile` — real weights, synthetic Q8_0 KV + indexer fill to
@@ -63,6 +65,49 @@ strictly as the **correctness verification oracle and baseline**.
   B = 1..64), of the whole MoE layer vs the WP-1.2 path, and of the FWHT;
   `--bench` adds micro-benchmarks, `--sweep` the prefetch-option sweep,
   `--dump-code DIR` writes the generated loops for `llvm-mca -mcpu=haswell`.
+
+## Trunk: Xbyak BF16 / F32 / Q4_K / Q6_K + fused projection groups (WP-1.3c)
+
+- `include/tritfabric/xbyak_trunk.hpp`, `src/xbyak/{bf16_jit,q4k_q6k_jit,trunk_jit}.cpp` —
+  Haswell JIT kernels bit-identical to `kern::matmul_rows` for the oracle path of the ubatch
+  (`n_total`): `vec_dot_bf16` / `vec_dot_f32` / Q4_K repack gemv / `vec_dot_q6_K` at B = 1 and
+  tinyBLAS / Q4_K repack gemm+gemv split / Q6_K tiled (n >= 8) for batches.
+  - `gemv` (B = 1): 4-row tiles for Q4_K / Q6_K sharing every activation load (Q4_K transposes
+    the 4 rows' 6-bit scale headers and advances the 8 scalar `acc`/`accm` chains of the oracle
+    with ONE `vfmadd231ps` per block); 2-row tiles for BF16 / F32 (the oracle's four 8-lane chains
+    per row need 8 YMM accumulators). BF16 weights widen with `vpunpck{l,h}wd` against zero
+    (no shift uop) on "lane-paired" activations. A software prefetch stream (4 KiB, `prefetcht1`,
+    swept) runs ahead of each tile and into the caller's next chunk.
+  - `gemm` (B >= 2): BF16 / F32 4 rows x 3 tokens = 12 FMA accumulators; Q4_K / Q6_K 4 rows x 2
+    tokens with one float lane per output and `vphaddd`-tree integer reductions.
+  - Activations are quantized once per group by exact vectorized ports of
+    `quantize_row_q8_K` (NaN / Inf / ties included) and `ggml_cpu_fp32_to_bf16`.
+- `include/tritfabric/trunk_gemm.hpp`, `src/trunk_gemm.cpp` — fused projection groups: every
+  projection reading the same input runs in ONE pool dispatch (GDN qkv_gate + beta_alpha;
+  QSA idx_k + idx_q + wq + wk + wv; router + shared gate + shared gate/up), threads claim chunks
+  dynamically (B = 1: "guided" shrinking chunks, small-chunk claim-ahead so the prefetch
+  stream crosses chunk boundaries), and per-chunk epilogues run as soon as a chunk's rows are
+  final: HC pre-gating after the HC up GEMV, the residual combine after every block output
+  projection, SwiGLU after the shared-expert gate/up, `moe + shexp * gate` after the shared down.
+  Each job carries `[row_begin, row_end)` — the M5 tensor-parallel seam.
+- `include/tritfabric/fpga_device_iface.hpp` — `accel::AcceleratorBackend` (WP-2.1 descriptor
+  fields, `plan_rows` / `submit` / `wait`) and the default `NullCpuBackend`, which the engine drops
+  to a nullptr (zero hot-path cost). With a device backend each matrix's host rows shrink to the
+  backend's split and the epilogues run after `wait()`.
+- `kern::gdn_decode` (`src/kernels/gdn_f32.cpp`) — the whole decode GDN token mixer in one
+  dispatch: 16 q/k items (conv4 + SiLU + L2 + gates, published by flags), 64 half-head items that
+  read and write each state row ONCE (scale, k-dot, delta update, q-dot), finisher-run gated norm
+  and the Q8_K activation of `ssm_out`.
+- `src/kernels/norm_rope_hc.cpp` — exact vectorized HC helpers (`rms_scale_rows`: the 4 streams'
+  sequential double sums as 4 lanes of one chain; `hc_pre_gated_range` with scalar UCRT `expf`,
+  oracle-identical, the rest vectorized) and `topk_desc` (router top-8 == the oracle's
+  `std::sort`, with a `std::sort` fallback on ties / NaN).
+- `test_trunk_xbyak` (ctest `trunk_xbyak`) — bit parity of every kernel / activation format /
+  group / epilogue / TP split / hc helper / `gdn_decode` / top-k against the WP-1.2 reference, and
+  an engine whose mock backend owns 50% of every trunk matrix (computed by the reference) vs the
+  plain engine. `--bench` (DRAM ceiling, hot loops, B = 4/16/32 GMAC/s, GDN, cold 40-layer trunk
+  families), `--sweep` (scheduling / prefetch), `--dump-code DIR` (`.loop.obj` COFF wrappers for
+  `llvm-objdump -d` -> `llvm-mca -mcpu=haswell`).
 
 ## Scope
 

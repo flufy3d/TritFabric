@@ -1,0 +1,256 @@
+// TritFabric — WP-1.3c fused trunk projection dispatcher. See trunk_gemm.hpp.
+#include "tritfabric/trunk_gemm.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+
+#include "tritfabric/thread_pool.hpp"
+#include "tritfabric/xbyak_trunk.hpp"
+
+namespace tritfabric::trunk {
+
+namespace {
+
+constexpr int kMaxJobs = 16;
+
+size_t wrow_bytes(GgmlType t, int64_t n_in) {
+    return static_cast<size_t>(n_in / ggml_type_block_size(t) * ggml_type_byte_size(t));
+}
+
+// Chunk rows: multiples of 8 (every kernel tile divides 8, and the vectorized epilogues need
+// 8-aligned row ranges).
+int64_t auto_chunk_rows(const Job& j, int T, int nth, uint64_t group_bytes) {
+    const int64_t rows = j.row_end - j.row_begin;
+    const uint64_t per_row = static_cast<uint64_t>(j.n_sub) * wrow_bytes(j.type, j.n_in);
+    uint64_t target;
+    if (T == 1) {
+        // memory bound: ~8 chunks per thread over the whole group, 16 .. 256 KiB each
+        target = std::clamp<uint64_t>(group_bytes / (static_cast<uint64_t>(nth) * 8), 16u << 10, 256u << 10);
+    } else {
+        // compute bound: ~48 KiB of weights per chunk (they stay in L2 while every token tile passes)
+        target = 48u << 10;
+    }
+    int64_t c = static_cast<int64_t>(target / std::max<uint64_t>(per_row, 1));
+    c = std::max<int64_t>(8, c - c % 8);
+    if (T > 1) {  // keep >= 4 chunks per thread when the matrix allows it
+        while (c > 8 && (rows + c - 1) / c < 4 * nth) c = std::max<int64_t>(8, (c / 2) - (c / 2) % 8);
+    }
+    return std::min<int64_t>(c, std::max<int64_t>(rows, 1));
+}
+
+void run_rows_impl(const Job& j, int64_t r0, int64_t r1, const uint8_t* pf_next) {
+    if (r1 <= r0) return;
+    const Acts& a = *j.acts;
+    const ActView& av = a.of(j.type);
+    const size_t rb = wrow_bytes(j.type, j.n_in);
+    for (int s = 0; s < j.n_sub; ++s) {
+        const uint8_t* w = j.sub[s].w + static_cast<size_t>(r0) * rb;
+        const uint8_t* nx = s + 1 < j.n_sub ? j.sub[s + 1].w + static_cast<size_t>(r0) * rb : pf_next;
+        if (a.n_total == 1)
+            xjit::trunk::gemv(j.type, w, j.n_in, r1 - r0, av.data, j.sub[s].y + r0, nx);
+        else
+            xjit::trunk::gemm(j.type, w, j.n_in, r1 - r0, j.n_out_full, av.data, av.ld, a.T, a.n_total, a.t_off,
+                              j.sub[s].y + r0, j.ldy, nullptr);
+    }
+}
+
+}  // namespace
+
+size_t act_store_q8k_bytes(int max_tokens, int64_t max_n_in) {
+    return static_cast<size_t>(max_tokens) * static_cast<size_t>(max_n_in / QK_K) * sizeof(kern::BlockQ8_K) + 64;
+}
+size_t act_store_bf16_floats(int max_tokens, int64_t max_n_in) {
+    return static_cast<size_t>(max_tokens) * static_cast<size_t>(max_n_in) + 16;
+}
+
+unsigned act_need(GgmlType t) {
+    switch (t) {
+        case GgmlType::Q4_K:
+        case GgmlType::Q6_K:
+            return kNeedQ8K;
+        case GgmlType::BF16:
+            return kNeedBF16;
+        case GgmlType::F32:
+            return kNeedF32;
+        default:
+            std::fprintf(stderr, "trunk::act_need: unsupported weight type %s\n", ggml_type_name(t));
+            std::abort();
+    }
+}
+
+Acts prepare(ThreadPool* pool, const float* x, int64_t ldx, int64_t n_in, int T, int n_total, int t_off, unsigned need,
+             const ActStore& store) {
+    Acts a;
+    a.T = T;
+    a.n_total = n_total;
+    a.t_off = t_off;
+    a.n_in = n_in;
+    a.src = x;
+    a.ld_src = ldx;
+    const size_t q8_ld = static_cast<size_t>(n_in / QK_K) * sizeof(kern::BlockQ8_K);
+    if (need & kNeedF32) a.f32 = {x, static_cast<size_t>(ldx) * sizeof(float)};
+    if (need & kNeedQ8K) {
+        if (q8_ld * static_cast<size_t>(T) > store.q8k_bytes) {
+            std::fprintf(stderr, "trunk::prepare: Q8_K store too small\n");
+            std::abort();
+        }
+        a.q8k = {store.q8k, q8_ld};
+    }
+    if (need & kNeedBF16) {
+        if (static_cast<size_t>(n_in) * static_cast<size_t>(T) > store.bf16_floats) {
+            std::fprintf(stderr, "trunk::prepare: bf16 store too small\n");
+            std::abort();
+        }
+        a.bf16 = {store.bf16, static_cast<size_t>(n_in) * sizeof(float)};
+    }
+    const bool paired = n_total == 1;
+    auto one = [&](int64_t t) {
+        const float* xr = x + t * ldx;
+        if (need & kNeedQ8K)
+            xjit::trunk::quantize_q8_K(xr, n_in, reinterpret_cast<kern::BlockQ8_K*>(store.q8k + static_cast<size_t>(t) * q8_ld));
+        if (need & kNeedBF16) xjit::trunk::bf16_act(xr, n_in, store.bf16 + t * n_in, paired);
+    };
+    if (T == 1 || !pool) {
+        for (int t = 0; t < T; ++t) one(t);
+    } else {
+        pool->parallel_for(T, [&](int64_t b, int64_t e, int) {
+            for (int64_t t = b; t < e; ++t) one(t);
+        });
+    }
+    return a;
+}
+
+Job make_job(const kern::WeightRef& w, const Acts* acts, float* y, int64_t ldy, int64_t row_begin, int64_t row_end) {
+    Job j;
+    j.type = w.type;
+    j.n_in = w.n_in;
+    j.n_out_full = w.n_out;
+    j.n_sub = 1;
+    j.sub[0] = {static_cast<const uint8_t*>(w.data), y};
+    j.ldy = ldy;
+    j.row_begin = row_begin;
+    j.row_end = row_end < 0 ? w.n_out : row_end;
+    j.acts = acts;
+    return j;
+}
+
+uint64_t job_bytes(const Job& j) {
+    return static_cast<uint64_t>(j.n_sub) * static_cast<uint64_t>(std::max<int64_t>(0, j.row_end - j.row_begin)) *
+           wrow_bytes(j.type, j.n_in);
+}
+
+void run_rows(const Job& j, int64_t r0, int64_t r1, const void* pf_next) {
+    run_rows_impl(j, r0, r1, static_cast<const uint8_t*>(pf_next));
+}
+
+namespace {
+
+DispatchOptions g_dopt;
+
+struct Chunk {
+    int32_t job;
+    int64_t r0, r1;
+    uint64_t bytes;
+};
+constexpr int kMaxChunks = 2048;
+
+// B = 1 guided table: each chunk takes 1 / (guided_k * nth) of the bytes still unassigned (at
+// least min_chunk), so every thread starts on one long contiguous stream and the group ends on
+// small chunks that even out the finish (OpenMP "guided"). Rows stay multiples of 8 / 4.
+int build_guided(const Job* jobs, int n_jobs, int nth, uint64_t group_bytes, Chunk* out) {
+    uint64_t remaining = group_bytes;
+    uint64_t min_bytes = static_cast<uint64_t>(std::max(g_dopt.min_chunk_kib, 1)) << 10;
+    // a huge group would overflow the table: raise the floor (~guided_k * nth * ln(B / min) chunks)
+    while (static_cast<double>(g_dopt.guided_k) * nth * std::log(std::max(2.0, static_cast<double>(group_bytes) / min_bytes)) +
+               4.0 * n_jobs >
+           kMaxChunks / 2)
+        min_bytes *= 2;
+    int n = 0;
+    for (int ji = 0; ji < n_jobs; ++ji) {
+        const Job& j = jobs[ji];
+        const uint64_t per_row = static_cast<uint64_t>(j.n_sub) * wrow_bytes(j.type, j.n_in);
+        const int64_t align = j.epi_tag >= 0 ? 8 : 4;
+        int64_t r = j.row_begin;
+        while (r < j.row_end) {
+            const uint64_t target = std::max(min_bytes, remaining / (static_cast<uint64_t>(g_dopt.guided_k) * nth));
+            int64_t rows = static_cast<int64_t>(target / std::max<uint64_t>(per_row, 1));
+            rows = std::max(align, rows - rows % align);
+            int64_t r1 = std::min(r + rows, j.row_end);
+            if (j.row_end - r1 < align) r1 = j.row_end;  // no sliver at the job's end
+            out[n++] = {ji, r, r1, static_cast<uint64_t>(r1 - r) * per_row};
+            remaining -= static_cast<uint64_t>(r1 - r) * per_row;
+            r = r1;
+        }
+    }
+    return n;
+}
+
+int build_uniform(const Job* jobs, int n_jobs, int T, int nth, uint64_t group_bytes, Chunk* out) {
+    int n = 0;
+    for (int ji = 0; ji < n_jobs; ++ji) {
+        const Job& j = jobs[ji];
+        const uint64_t per_row = static_cast<uint64_t>(j.n_sub) * wrow_bytes(j.type, j.n_in);
+        int64_t c = j.chunk_rows > 0 ? j.chunk_rows : auto_chunk_rows(j, T, nth, group_bytes);
+        const int64_t rows = std::max<int64_t>(0, j.row_end - j.row_begin);
+        while ((rows + c - 1) / c + n > kMaxChunks) c *= 2;
+        for (int64_t r = j.row_begin; r < j.row_end; r += c) {
+            const int64_t r1 = std::min(r + c, j.row_end);
+            out[n++] = {ji, r, r1, static_cast<uint64_t>(r1 - r) * per_row};
+        }
+    }
+    return n;
+}
+
+}  // namespace
+
+void set_dispatch_options(const DispatchOptions& o) { g_dopt = o; }
+const DispatchOptions& dispatch_options() { return g_dopt; }
+
+void run(ThreadPool& pool, const Job* jobs, int n_jobs, EpiFn epi, void* epi_ctx) {
+    if (n_jobs <= 0) return;
+    if (n_jobs > kMaxJobs) {
+        std::fprintf(stderr, "trunk::run: too many jobs (%d)\n", n_jobs);
+        std::abort();
+    }
+    const int nth = pool.n_threads();
+    const int T = jobs[0].acts->T;
+    uint64_t group_bytes = 0;
+    for (int i = 0; i < n_jobs; ++i) group_bytes += job_bytes(jobs[i]);
+    thread_local Chunk table[kMaxChunks];
+    const bool guided = T == 1 && g_dopt.mode == DispatchOptions::kGuided;
+    const int total = guided ? build_guided(jobs, n_jobs, nth, group_bytes, table)
+                             : build_uniform(jobs, n_jobs, T, nth, group_bytes, table);
+    if (total == 0) return;
+    const Chunk* tab = table;
+    auto start_of = [&](int c) -> const uint8_t* {
+        if (c >= total) return nullptr;
+        const Job& j = jobs[tab[c].job];
+        return j.sub[0].w + static_cast<size_t>(tab[c].r0) * wrow_bytes(j.type, j.n_in);
+    };
+    const uint64_t ahead_max = static_cast<uint64_t>(g_dopt.claim_ahead_kib) << 10;
+    std::atomic<int> next{0};
+    pool.run([&](int tid, int) {
+        // claim-ahead (small chunks only): the next chunk is known while the current one runs,
+        // so the kernel's prefetch stream continues into it; a large chunk is not held ahead
+        // (a thread slowed by foreign load would sit on two of them)
+        int c = next.fetch_add(1, std::memory_order_relaxed);
+        while (c < total) {
+            const Chunk& k = tab[c];
+            int cn = -1;
+            const uint8_t* pf = nullptr;
+            if (k.bytes <= ahead_max) {
+                cn = next.fetch_add(1, std::memory_order_relaxed);
+                pf = start_of(cn);
+            }
+            const Job& j = jobs[k.job];
+            run_rows_impl(j, k.r0, k.r1, pf);
+            if (epi && j.epi_tag >= 0) epi(epi_ctx, j.epi_tag, k.r0, k.r1, tid);
+            c = cn >= 0 ? cn : next.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+}
+
+}  // namespace tritfabric::trunk

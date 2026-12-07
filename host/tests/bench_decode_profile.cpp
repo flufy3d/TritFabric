@@ -20,9 +20,14 @@
 // is computed per step (total_step - sum of that step's buckets) before taking its median.
 // By default the process runs at HIGH_PRIORITY_CLASS (--priority normal to disable).
 //
+// WP-1.3c --prefill N: additionally profiles a prefill of N random tokens from an empty context in
+// ubatches of --chunk C (default 512, the oracle's n_ubatch), after one unmeasured warm-up pass
+// over the same tokens (PLE table pages resident), --prefill-reps times, and prints the per-op
+// breakdown (median ms over reps, share, GB/s) and prefill tok/s.
+//
 // Usage: bench_decode_profile [--model PATH] [--ctx 2048,8192,16384,32768,65536] [--steps 32]
 //                             [--reps 3] [--warmup 8] [--threads 6] [--seed N] [--csv FILE]
-//                             [--priority high|normal]
+//                             [--priority high|normal] [--prefill N] [--chunk 512] [--prefill-reps 2]
 #include <windows.h>
 #include <psapi.h>
 
@@ -58,6 +63,9 @@ struct Options {
     uint64_t seed = 0x5eed2026u;
     std::string csv;
     bool high_priority = true;
+    int prefill = 0;       // tokens of the profiled cold prefill (0 = skip)
+    int chunk = 512;       // its ubatch
+    int prefill_reps = 2;
 };
 
 constexpr int kPre = 16;  // real prefill length (multiple of the pool size 4)
@@ -325,6 +333,12 @@ bool parse_args(int argc, char** argv, Options& o) {
             const std::string p = v;
             if (p != "high" && p != "normal") return false;
             o.high_priority = p == "high";
+        } else if (a == "--prefill" && (v = next())) {
+            o.prefill = std::atoi(v);
+        } else if (a == "--chunk" && (v = next())) {
+            o.chunk = std::atoi(v);
+        } else if (a == "--prefill-reps" && (v = next())) {
+            o.prefill_reps = std::atoi(v);
         } else {
             std::fprintf(stderr, "bad argument %s\n", a.c_str());
             return false;
@@ -335,7 +349,45 @@ bool parse_args(int argc, char** argv, Options& o) {
             std::fprintf(stderr, "--ctx values must be multiples of 4 and >= %d\n", 4 * kPre);
             return false;
         }
-    return o.steps > 0 && o.reps > 0 && !o.ctx.empty();
+    return o.steps > 0 && o.reps > 0 && !o.ctx.empty() && o.prefill >= 0 && o.chunk > 0 && o.prefill_reps > 0;
+}
+
+// Cold prefill of n random tokens (ubatches of the engine's max_chunk), profiled per op.
+void profile_prefill(Qwen4Engine& eng, const Options& o) {
+    std::vector<int32_t> toks(static_cast<size_t>(o.prefill));
+    Rng r(o.seed ^ 0x9e11u);
+    for (auto& t : toks) t = static_cast<int32_t>(r.next() % 150000u) + 1000;
+    std::vector<ProfileStats> ps(static_cast<size_t>(o.prefill_reps));
+    std::vector<double> wall;
+    {  // unmeasured warm-up: random tokens touch random rows of the 13 GiB demand-paged PLE table,
+       // whose first-touch page faults would otherwise dominate (the same tokens are replayed)
+        eng.reset();
+        const double t0 = now_ms();
+        eng.forward(toks, 0);
+        std::printf("\n  prefill warm-up (PLE pages faulted in): %.1f ms\n", now_ms() - t0);
+    }
+    for (int k = 0; k < o.prefill_reps; ++k) {
+        eng.reset();
+        const double t0 = now_ms();
+        eng.forward(toks, 0, false, nullptr, &ps[static_cast<size_t>(k)]);
+        wall.push_back(now_ms() - t0);
+    }
+    const double ms = median(wall);
+    std::printf("\n=== prefill %d tokens, ubatch %d, %d reps: median %.1f ms = %.2f tok/s  [reps:", o.prefill,
+                eng.options().max_chunk, o.prefill_reps, ms, 1000.0 * o.prefill / ms);
+    for (double w : wall) std::printf(" %.1f", w);
+    std::printf("]\n  %-16s %10s %7s %10s %8s\n", "op (median)", "ms", "%", "MB", "GB/s");
+    double sum = 0;
+    for (int i = 0; i < kProfOps; ++i) {
+        std::vector<double> v;
+        for (const auto& p : ps) v.push_back(qpc_to_ms(p.ticks[i]));
+        const double m = median(v);
+        const double mb = static_cast<double>(ps.front().bytes[i]) / 1e6;
+        sum += m;
+        std::printf("  %-16s %10.1f %6.1f%% %10.1f %8.2f\n", kProfOpNames[i], m, 100.0 * m / ms, mb, m > 0 ? mb / m : 0.0);
+    }
+    std::printf("  %-16s %10.1f\n  %-16s %10.1f\n", "sum(medians)", sum, "wall", ms);
+    std::fflush(stdout);
 }
 
 }  // namespace
@@ -345,7 +397,8 @@ int main(int argc, char** argv) {
     if (!parse_args(argc, argv, opt)) {
         std::fprintf(stderr,
                      "usage: bench_decode_profile [--model PATH] [--ctx 2048,8192,...] [--steps 32] [--reps 3]"
-                     " [--warmup 8] [--threads 6] [--seed N] [--csv FILE] [--priority high|normal]\n");
+                     " [--warmup 8] [--threads 6] [--seed N] [--csv FILE] [--priority high|normal]"
+                     " [--prefill N] [--chunk 512] [--prefill-reps 2]\n");
         return 2;
     }
     std::setvbuf(stdout, nullptr, _IOLBF, 1 << 16);
@@ -356,10 +409,10 @@ int main(int argc, char** argv) {
         Qwen4Model model(opt.model);
         std::printf("model %s: %u tensors bound in %.0f ms\n", opt.model.string().c_str(), model.w.n_bound, now_ms() - tl);
 
-        const int max_kv = *std::max_element(opt.ctx.begin(), opt.ctx.end());
+        const int max_kv = std::max(*std::max_element(opt.ctx.begin(), opt.ctx.end()), opt.prefill);
         EngineOptions eo;
         eo.max_ctx = ((max_kv + std::max(opt.steps, opt.warmup) + 8 + 3) / 4) * 4;
-        eo.max_chunk = kPre;
+        eo.max_chunk = opt.prefill > 0 ? std::max(kPre, opt.chunk) : kPre;
         eo.max_logit_rows = 1;
         eo.n_threads = opt.threads;
         Qwen4Engine eng(model, eo);
@@ -375,6 +428,8 @@ int main(int argc, char** argv) {
             Rng r(opt.seed ^ 0x1234u);
             for (auto& t : prompt) t = static_cast<int32_t>(r.next() % 150000u) + 1000;
         }
+        if (opt.prefill > 0) profile_prefill(eng, opt);
+
         std::vector<float> snap(StateCache::kRecurrentFloats);
         std::vector<CtxResult> all;
 

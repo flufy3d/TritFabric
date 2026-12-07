@@ -25,6 +25,14 @@
 //   moe_ptq1       routed experts: FWHT/Q8_0 input, PTQ1_0 gate/up/down, SwiGLU, weighted sum
 //   moe_shexp      shared expert + shared gate
 //   lm_head        Q6_K output projection
+//
+// WP-1.3c fused dispatches (attribution follows the dispatch that runs the work):
+//   * hc_gemv includes the HC pre-gating (scalar-expf sigmoid mix), fused as the up GEMV's epilogue;
+//   * gdn_gemv / qsa_proj / moe_shexp include the residual hc_combine, fused into the block output
+//     projection (ssm_out / attn_output / shared down); hc_misc keeps the 2*sigmoid(inject) coefficients;
+//   * router + shared-expert gate/up (+ SwiGLU) run as ONE dispatch whose time is split between the
+//     router and moe_shexp buckets in proportion to their weight bytes (ProfSplitScope);
+//   * gdn_recurrence keeps its scope (gates, conv4, L2, recurrence, gated norm) in one dispatch.
 #pragma once
 
 #include <windows.h>
@@ -130,6 +138,43 @@ public:
 private:
     ProfileStats* p_;
     ProfOp op_;
+    int64_t t0_ = 0;
+};
+
+// Times ONE fused dispatch whose work belongs to two buckets (WP-1.3c: router + shared-expert
+// gate/up read the same input and run as one memory-bound dispatch). The ticks are attributed in
+// proportion to the weight bytes each bucket streams, the bytes are added here (callers must not
+// add them again). Like ProfScope it must not nest; the total stays exact for the gap accounting.
+class ProfSplitScope {
+public:
+    ProfSplitScope(ProfileStats* p, ProfOp a, uint64_t bytes_a, ProfOp b, uint64_t bytes_b) noexcept
+        : p_(p), a_(a), b_(b), ba_(bytes_a), bb_(bytes_b) {
+        if (p_) {
+            p_->cur = a_;
+            t0_ = qpc_now();
+        }
+    }
+    ~ProfSplitScope() {
+        if (!p_) return;
+        const int64_t dt = qpc_now() - t0_;
+        const uint64_t tot = ba_ + bb_;
+        const int64_t da =
+            tot ? static_cast<int64_t>(static_cast<double>(dt) * static_cast<double>(ba_) / static_cast<double>(tot)) : dt;
+        const int ia = static_cast<int>(a_), ib = static_cast<int>(b_);
+        p_->ticks[ia] += da;
+        p_->ticks[ib] += dt - da;
+        p_->bytes[ia] += ba_;
+        p_->bytes[ib] += bb_;
+        p_->calls[ia] += 1;
+        p_->calls[ib] += 1;
+    }
+    ProfSplitScope(const ProfSplitScope&) = delete;
+    ProfSplitScope& operator=(const ProfSplitScope&) = delete;
+
+private:
+    ProfileStats* p_;
+    ProfOp a_, b_;
+    uint64_t ba_, bb_;
     int64_t t0_ = 0;
 };
 

@@ -130,6 +130,11 @@ void  swiglu_vec(const float* g, const float* u, float* y, int n);         // gg
 inline float sigmoid_scalar(float x) { return 1.0f / (1.0f + std::exp(-x)); }  // op_sigmoid
 float softplus_scalar(float x);                                            // op_softplus
 void  softmax_vec(const float* x, float* y, int n);                        // ggml soft_max (scale 1, no mask)
+// The first k (<= 15) indices of std::sort(idx, idx + n, pr[a] > pr[b]) — the oracle's
+// ggml_argsort(DESC) + top-k view (MoE router). A top-(k+1) insertion scan answers whenever the
+// k + 1 largest values are strictly decreasing (then any sort orders them identically); ties among
+// them or a NaN fall back to the full std::sort.
+void  topk_desc(const float* pr, int n, int k, int32_t* sel);
 
 // ---- IMRoPE (text positions: t = h = w = pos), NEOX pair layout -----------------
 struct RopeCache {
@@ -145,17 +150,68 @@ void hc_pre_gated(const float* xn, const float* gate, float* mixed, int n_embd, 
 // out[s][i] = x[i] * post[s] + res[s][i]                  (ggml_dsv4_hc_post, comb = NULL)
 void hc_post(const float* x, const float* res, const float* post, float* out, int n_embd, int hc);
 
+// ---- WP-1.3c vectorized / range-restricted forms (bit-identical to the ops above) -----------
+// rms_scale() of n_rows <= 4 rows of n floats (`ld` apart): each row keeps the reference's
+// sequential double sum of float squares, the rows run as the lanes of one vector chain.
+void rms_scale_rows(const float* x, int64_t ld, int n_rows, int n, float eps, float* scale);
+// y[s*n + i] = (x[s*n + i] * scale[s]) * w[s*n + i] for the hc streams (rms_norm_mul per stream)
+void hc_norm_apply(const float* x, const float* scale, const float* w, float* y, int n_embd, int hc);
+// hc_pre_gated for outputs [i0, i1) only (scalar UCRT expf per gate, the rest vectorized)
+void hc_pre_gated_range(const float* xn, const float* gate, float* mixed, int n_embd, int hc, float scale, int i0,
+                        int i1);
+// hc_post for elements [i0, i1) of every stream (out may alias res)
+void hc_post_range(const float* x, const float* res, const float* post, float* out, int n_embd, int hc, int i0, int i1);
+
 
 // ---- Gated DeltaNet (gdn_f32.cpp) ----------------------------------------------------
 // Causal depthwise conv (kernel 4) + SiLU over T tokens. state: [3][C] time-major history
 // (updated in place), x: [T][ldx] (first C channels), w: [C][4] (GGUF ssm_conv1d), y: [T][C].
 void gdn_conv4_silu(const float* x, int64_t ldx, int T, float* state, const float* w, float* y, int C, ThreadPool* pool);
+// WP-1.2 scalar form (channel-major, separate SiLU pass); the reference of the vectorized one above.
+void gdn_conv4_silu_ref(const float* x, int64_t ldx, int T, float* state, const float* w, float* y, int C,
+                        ThreadPool* pool);
 void gdn_l2norm(float* x, int n, float eps);  // build_gdn_l2_norm, in place
 // One value head over T tokens; s is the transposed 128x128 state (s[j*128+i] = S[i][j]).
 void gdn_recurrence_head(float* s, const float* q, const float* k, int64_t qk_ld, const float* v, int64_t v_ld,
                          const float* g, const float* beta, int64_t gb_ld, float* out, int64_t out_ld, int T);
 // y = (rms_norm(x) * w) * sigmoid(z), per head of head_dim.
 void gdn_gated_norm(const float* x, const float* z, const float* w, float* y, int n_heads, int head_dim, float eps);
+// WP-1.3c batched (T > 1) form of gdn_recurrence_head restricted to state rows [j0, j1): row-major
+// over tiles of 32 tokens, so each 512-byte state row is loaded once per tile and runs the oracle's
+// exact per-token sequence (scale by eg, k-dot, delta, rank-1 update, q-dot) for every token of the
+// tile (rows never interact, so the result is bit-identical). eg = exp(g) per token (gb_ld apart).
+void gdn_recurrence_rows(float* s, const float* q, const float* k, int64_t qk_ld, const float* v, int64_t v_ld,
+                         const float* eg, const float* beta, int64_t gb_ld, float* out, int64_t out_ld, int T, int j0,
+                         int j1);
+
+// WP-1.3c decode (T == 1) GDN token mixer of one layer in ONE pool dispatch, bit-identical to
+// gates + gdn_conv4_silu + gdn_l2norm + gdn_recurrence_head + gdn_gated_norm:
+//   16 items  q/k head h: conv4 + SiLU (+ conv-state update) + L2 norm of q_h and k_h, and the
+//             gates beta = sigmoid, g = softplus(alpha + dt) * A, exp(g) of v-heads h and h + 16;
+//             published through a per-head ready flag;
+//   64 items  half a v-head (64 state rows): conv4 + SiLU of its 64 v channels, then the fused
+//             single pass over its rows j (s_j *= exp(g); sk = s_j . k; delta = (v_j - sk) * beta;
+//             s_j += k * delta; o_j = (s_j . q) / sqrt(d)) — the 64 KiB head is read and written
+//             once instead of four times; the thread finishing a head's second half runs the gated
+//             RMSNorm of the head, and the one finishing a 256-wide block of gnorm quantizes it to
+//             Q8_K (the ssm_out activation) when gnorm_q8 != nullptr.
+struct GdnDecode {
+    const float* qkvz = nullptr;     // [12288] q | k | v | z (z = gate of the gated norm)
+    const float* ba = nullptr;       // [64]    beta logits | alpha
+    const float* dt_bias = nullptr;  // [32]
+    const float* a = nullptr;        // [32]    ssm_a
+    const float* conv_w = nullptr;   // [8192][4]
+    float* conv_state = nullptr;     // [3][8192] time-major history (updated)
+    const float* norm_w = nullptr;   // [128]   ssm_norm
+    float* state = nullptr;          // [32][128 x 128] transposed f32 state (updated)
+    float* conv_out = nullptr;       // [8192]  scratch: conv + SiLU (+ L2) outputs
+    float* core = nullptr;           // [4096]  recurrence output
+    float* gnorm = nullptr;          // [4096]  gated-norm output
+    BlockQ8_K* gnorm_q8 = nullptr;   // [16]    optional Q8_K of gnorm
+    float eps = 0.0f;
+    int pf_rows = 4;                 // software prefetch distance in state rows (0 = off)
+};
+void gdn_decode(ThreadPool& pool, const GdnDecode& a);
 
 // ---- PLE n-gram embedding (ple_lookup.cpp) ---------------------------------------------
 // 16 table rows for a token and its two predecessors (prev < 0 = missing -> EOS).

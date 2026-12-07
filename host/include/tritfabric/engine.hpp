@@ -9,8 +9,10 @@
 //   } -> head hc mixer (= output norm) -> lm_head (Q6_K)
 //
 // Seams for later work packages:
-//   * every weight GEMV/GEMM goes through Qwen4Engine::linear() — the single point
-//     where WP-1.3 Xbyak kernels and the M5 50/50 host/FPGA row split plug in;
+//   * every trunk / lm_head weight GEMV/GEMM goes through a projection group (Group, run_group):
+//     WP-1.3c Xbyak kernels in one fused dispatch per group of projections sharing an input,
+//     and the M5 50/50 host/FPGA row split (EngineOptions::accel, fpga_device_iface.hpp) — each
+//     matrix's host rows are [host_begin, host_end), the device slice goes out as a descriptor;
 //   * OracleHook exposes every intermediate tensor (zero cost when nullptr);
 //   * ProfileStats (profiler.hpp) times every op bucket with QPC (zero cost when nullptr).
 #pragma once
@@ -20,14 +22,17 @@
 #include <filesystem>
 #include <memory>
 #include <span>
+#include <unordered_map>
 
 #include "tritfabric/config.hpp"
+#include "tritfabric/fpga_device_iface.hpp"
 #include "tritfabric/gguf_loader.hpp"
 #include "tritfabric/kernels.hpp"
 #include "tritfabric/moe_ptq1.hpp"
 #include "tritfabric/profiler.hpp"
 #include "tritfabric/state_cache.hpp"
 #include "tritfabric/thread_pool.hpp"
+#include "tritfabric/trunk_gemm.hpp"
 #include "tritfabric/workspace.hpp"
 
 namespace tritfabric {
@@ -68,6 +73,10 @@ struct EngineOptions {
     int  max_logit_rows = 1;   // logits rows forward() can return at once
     int  n_threads = 6;
     bool pin_threads = true;
+    // M5 tensor-parallel seam: nullptr (or a NullCpuBackend) = the host computes every row with
+    // fused projection groups. A device backend gets the device slices of each group as
+    // descriptors (submit/wait around the host dispatch); epilogues then run after wait().
+    accel::AcceleratorBackend* accel = nullptr;
 };
 
 struct ForwardTimings {
@@ -101,20 +110,41 @@ public:
     StateCache& state() { return state_; }
     const StateCache& state() const { return state_; }
 
+    // Fraction of trunk / lm_head rows the host computes (1.0 without a device backend).
+    const accel::RowSplit& split_of(const TensorView& w) const;
+
 private:
     struct Buffers;
+    struct Group;  // one fused projection group (jobs + device descriptors + epilogue ranges)
 
     void forward_chunk(const int32_t* tokens, int T, int32_t pos0, int n_out, float* logits_out, const OracleHook* hook);
 
-    // y[T][ldy] = W x[T][ldx]  (the single GEMV/GEMM seam, see header comment)
-    void linear(const TensorView& w, const float* x, int64_t ldx, int T, float* y, int64_t ldy);
-    void linear_ref(const kern::WeightRef& w, const float* x, int64_t ldx, int T, float* y, int64_t ldy);
+    // ---- projection groups (the single GEMV/GEMM seam, see header comment) ----
+    // input x (T rows, ldx floats apart) in every activation format `need` asks for
+    trunk::Acts prepare(const float* x, int64_t ldx, int64_t n_in, int T, unsigned need);
+    // y[t * ldy + r] = W[r] . x_t over the matrix's host rows (+ device descriptor for the rest)
+    void add_matrix(Group& g, const TensorView& w, const trunk::Acts& a, float* y, int64_t ldy, int epi_tag = -1);
+    // n_streams row groups of one matrix (rows s * rows_per + [0, rows_per)) sharing a partition so
+    // the epilogue sees all streams of an output index (HC up + pre-gating)
+    void add_streams(Group& g, const TensorView& w, const trunk::Acts& a, float* y, int64_t ldy, int n_streams,
+                     int epi_tag);
+    // two matrices of one shape computed with one partition (shared-expert gate + up -> SwiGLU)
+    void add_pair(Group& g, const TensorView& w0, float* y0, const TensorView& w1, float* y1, const trunk::Acts& a,
+                  int64_t ldy, int epi_tag);
+    // epilogue tag's full logical row range (used when the epilogue cannot run per chunk)
+    void set_epi_rows(Group& g, int epi_tag, int64_t rows);
+    template <class Epi>
+    void run_group(Group& g, Epi&& epi);
+    void run_group(Group& g);
+    uint64_t group_bytes(const Group& g) const;
 
     void hc_mix(int T, const TensorView& norm_w, const TensorView& down_inject, const TensorView& up, float* inject);
     void hc_combine(int T, const float* blk, const float* inject);
+    void hc_post_coefs(int T, const float* inject);              // b.post = 2 * sigmoid(inject)
+    void combine_rows(int T, const float* blk, int64_t r0, int64_t r1);  // fused hc_combine slice
     void ple_block(int T, const LayerWeights& lw);
-    void gdn_layer(int T, int il);
-    void qsa_layer(int T, int32_t pos0, int il, const OracleHook* hook);
+    void gdn_layer(int T, int il, bool fuse_combine);
+    void qsa_layer(int T, int32_t pos0, int il, const OracleHook* hook, bool fuse_combine);
     void qsa_index_select(int T, int32_t pos0, int qsa_layer, int n_pool);  // scores + exact Top-K -> kv_rows
     void qsa_sparse_fa(int T, int qsa_layer);                               // GQA-8 compact-row Q8_0 FA
     void ffn_layer(int T, int il, const OracleHook* hook);
@@ -137,6 +167,10 @@ private:
     ForwardTimings timings_;
     int32_t cur_pos0_ = 0;          // position of the current chunk's first token
     ProfileStats* prof_ = nullptr;  // active profiler of the current forward() (or nullptr)
+    // M5 seam: nullptr unless a device backend owns rows (NullCpuBackend is dropped here)
+    accel::AcceleratorBackend* accel_ = nullptr;
+    std::unordered_map<const TensorView*, accel::RowSplit> splits_;  // per matrix (device backends only)
+    std::unordered_map<const TensorView*, int32_t> matrix_ids_;
 };
 
 }  // namespace tritfabric

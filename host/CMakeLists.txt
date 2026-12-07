@@ -93,6 +93,11 @@ add_library(tritfabric_core STATIC
     # WP-1.3b Xbyak PTQ1_0 microkernels (header-only Xbyak, still no llama/ggml linkage) + routed MoE
     src/xbyak/ptq1_jit.cpp
     src/moe_ptq1.cpp
+    # WP-1.3c Xbyak trunk microkernels (BF16 / F32 / Q4_K / Q6_K) + fused projection dispatcher
+    src/xbyak/bf16_jit.cpp
+    src/xbyak/q4k_q6k_jit.cpp
+    src/xbyak/trunk_jit.cpp
+    src/trunk_gemm.cpp
 )
 target_link_libraries(tritfabric_core PUBLIC tritfabric_compile_opts)
 if (WIN32)
@@ -147,6 +152,16 @@ target_link_libraries(test_ptq1_xbyak PRIVATE tritfabric_core)
 target_compile_definitions(test_ptq1_xbyak PRIVATE "TRITFABRIC_MODEL_GGUF=\"${TRITFABRIC_MODEL_GGUF}\"")
 add_test(NAME ptq1_xbyak COMMAND test_ptq1_xbyak --model "${TRITFABRIC_MODEL_GGUF}")
 set_tests_properties(ptq1_xbyak PROPERTIES TIMEOUT 1800)
+
+# WP-1.3c Xbyak trunk kernels + fused dispatcher + hc/GDN fusions: bit-exact parity vs the WP-1.2
+# reference, the M5 row-range seam (+ --bench micro-benchmarks, --sweep, --dump-code for llvm-mca)
+add_executable(test_trunk_xbyak
+    tests/test_trunk_xbyak.cpp
+)
+target_link_libraries(test_trunk_xbyak PRIVATE tritfabric_core)
+target_compile_definitions(test_trunk_xbyak PRIVATE "TRITFABRIC_MODEL_GGUF=\"${TRITFABRIC_MODEL_GGUF}\"")
+add_test(NAME trunk_xbyak COMMAND test_trunk_xbyak --model "${TRITFABRIC_MODEL_GGUF}")
+set_tests_properties(trunk_xbyak PROPERTIES TIMEOUT 1800)
 
 # WP-1.3a kernel micro-benchmark (cold-DRAM 64k indexer / Top-K / FA phase timings; no model)
 add_executable(bench_qsa_kernels
