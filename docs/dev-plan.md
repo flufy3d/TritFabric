@@ -1,6 +1,6 @@
 # TritFabric 详细开发计划（M2b – M6）
 
-> 状态：**待用户确认后开工**（2026-12-06）。
+> 状态：**阶段 0 与阶段 1（M3 门 G3）已全部完成并验收通过**（2026-12-07）；待用户确认 G2b Multi-Hop 豁免/补测与推送后进入阶段 2（WP-2.0 板卡实测）。
 > 架构依据：[ADR 0006](decisions/0006-qwen4-specialized-engine.md)、[architecture.md](architecture.md)、[plan.md](plan.md)。
 > 实测基准：[m2-qwen4-port-assessment.md](../reports/m2-qwen4-port-assessment.md)。
 

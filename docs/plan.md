@@ -42,8 +42,8 @@
 |---|---|---|
 | **M0 Bootstrap** | 仓库、硬件 G0 事实、Bonsai 27B 清单 | ✅ 通过（2026-12-05） |
 | **M1–M2a 27B 探索与评估** | Host STREAM/GEMV、Bonsai 64k QSA 稀疏、事后复盘（ADR 0005） | ✅ 闭环并归档于 `backup/route-27b-dense-fpga` |
-| **M2b Qwen4 基线与 Profile** | Qwen4 全量校验、`llama.cpp` 移植（`104431274`）、2048/4k/8k/32k 实测与逐算子拆解、ADR 0006 | 🔄 进行中 — 补齐 **G2b**：32k 质量筛查（RULER/NoLiMa）+ 40 层专家热度曲线 + BF16 指数熵实测 + 3 次重复中位数 |
-| **M3 自研 Host 引擎（C++20/Clang）** | `host/` 独立 Qwen4 引擎（GGUF 加载、LTO+PGO、AVX2/Xbyak、紧凑 `kv_rows` GQA-8 FA、并行 QSA、零 gap 调度、n-gram 投机、prefix cache） | **G3**：与 `llama.cpp` 逐层/token 一致；64k `B=1` ≥ **9.0 tok/s**；非矩阵乘 Host 地板 ≤ **25 ms**；Peak RAM ≤ 24 GB |
+| **M2b Qwen4 基线与 Profile** | Qwen4 全量校验、`llama.cpp` 主分支（`104431274`）、BF16 熵（26.5–31.8%）、40 层专家热度（55% 覆盖 89.5–93.0%）、3 次重复中位数与 32k 质量筛查 | 🟡 **G2b 检索 10/10 通过**（RULER 7/7、NoLiMa 3/3；Multi-Hop C-Q1 0/1 经 220-tok 复现确认为非检索算术脆弱性，待用户确认豁免或配对补测） |
+| **M3 自研 Host 引擎（C++20/Clang）** | `host/` 独立 Qwen4 引擎（Clang 23.1.7 ThinLTO+PGO、Xbyak v7.46、紧凑 `kv_rows` GQA-8 FA、并行 QSA、Prefix Snapshot、无损 N-gram `B=4` 投机、独立 BPE CLI） | ✅ **G3 全部通过（2026-12-07）**：64k `B=1` **14.42 tok/s（12T）/ 12.93 tok/s（6T）**（2.52 GB/tok）、非矩阵乘地板 **7.03 / 9.65 ms**、gap **0.18 ms**、峰值 RAM **8.04 GiB**、`rel L2 = 0.0` 全链路 bit-exact（见 `reports/m3-host-engine-g3.md`） |
 | **M4 FPGA 单一矩阵核心 RTL** | Arria 10 双格式矩阵核心（ALM `PTQ1_0`+FWHT-512 + DSP `Q4_K/Q6_K/BF16` 无损指数解码、`B=1..64`、72-bit DDR4 调度） | **G4**：持续 DDR ≥ **30 GB/s**（72-bit raw）；单层数值误差 ≤ 1e-3（三值 bit-exact）；时序收敛、温度受控 |
 | **M5 异构集成（Host + 1768）** | 50/50 Trunk/`lm_head` TP + 55% 热点专家 Hit/Miss 并发 + 轮询 PCIe ring + `B=4` 投机 + `B=32..256` 冷 Prefill | **G5**：64k `B=1` ≥ **16 tok/s**（目标 17.5–19）；`B=4` 投机 ≥ **28 tok/s**；32k 冷 Prefill ≤ **3 min**；PCIe 同步 < 2 ms/step；质量与 oracle 一致 |
 | **M6 128k 扩展与硬化** | 128k Q8 KV（1.40 GiB）、prefix snapshot、一键复现、CI 与完整报告 | **G6**：128k 质量与速度建档；一键复现通过 |
@@ -144,4 +144,6 @@
 
 ---
 
-**当前状态（2026-12-06）：** 文档与特化架构（ADR 0006）已同步完成。待用户确认后，起草详细开发计划文档并启动 **M2b 质量/热度门 + M3 自研 C++20 Host 引擎** 开发。
+**当前状态（2026-12-07）：**
+- **阶段 1（M3 自研 C++20 Host 引擎）门 G3 全部大幅通过**（见 `reports/m3-host-engine-g3.md`）：64k `B=1` 实测 **14.42 tok/s（12T）/ 12.93 tok/s（6T）**（相对 `llama.cpp` ~5.0–5.6 tok/s 提速 2.3–2.8×），真实 64.6k 冷 Prefill **54.75 tok/s（19.7 min）**，880 MB 64k 快照恢复 **0.46 s**，64k 非矩阵乘地板压至 **7.03–9.65 ms**（gap **0.18 ms**），峰值 RAM **8.04 GiB**，全链路 `rel L2 = 0.0`、CTest 13/13、0 警告。基于实测地板，M5 Host+FPGA 1768 回放估算提升至 **19.9–23.7 tok/s**（估算）。
+- **阶段 0（M2b）**：BF16 无损压缩（`reports/m2b-bf16-entropy.md`，FOR-32 省 **26.5%** / Huffman 省 **31.8%**）、40 层专家热度（`reports/m2b-expert-hotness.md`，55% 命中 **89.5–93.0%**，跨领域留一法 58.4–84.8%）、3 次重复基线中位数（`reports/m2b-32k-quality-g2b.md`）均已闭环；32k 质量筛查检索项 **10/10 全过**（RULER 7/7、NoLiMa 3/3），Multi-Hop C-Q1 算术组合项 0/1（已在 220-tok 短上下文双引擎复现为非检索脆弱性），待用户确认 G2b 豁免或配对补测后启动 **阶段 2 WP-2.0（1768 板卡 PCIe/DDR4/热基线实测）**。
