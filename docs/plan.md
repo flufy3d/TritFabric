@@ -42,7 +42,7 @@
 |---|---|---|
 | **M0 Bootstrap** | 仓库、硬件 G0 事实、Bonsai 27B 清单 | ✅ 通过（2026-12-05） |
 | **M1–M2a 27B 探索与评估** | Host STREAM/GEMV、Bonsai 64k QSA 稀疏、事后复盘（ADR 0005） | ✅ 闭环并归档于 `backup/route-27b-dense-fpga` |
-| **M2b Qwen4 基线与 Profile** | Qwen4 全量校验、`llama.cpp` 主分支（`104431274`）、BF16 熵（26.5–31.8%）、40 层专家热度（55% 覆盖 89.5–93.0%）、3 次重复中位数与 32k 质量筛查 | 🟡 **G2b 检索 10/10 通过**（RULER 7/7、NoLiMa 3/3；Multi-Hop C-Q1 0/1 经 220-tok 复现确认为非检索算术脆弱性，待用户确认豁免或配对补测） |
+| **M2b Qwen4 基线与 Profile** | Qwen4 全量校验、`llama.cpp` 主分支（`104431274`）、BF16 熵（26.5–31.8%）、40 层专家热度（55% 覆盖 89.5–93.0%）、3 次重复中位数与 32k 质量筛查 | ✅ **G2b 通过（含记录豁免，2026-12-07）**：检索 10/10 全过（RULER 7/7、NoLiMa 3/3）；Multi-Hop C-Q1 0/1 已在 220-tok 短上下文双引擎复现为 1.75 bpw 原模型算术组合局限，已记入 §4 已知局限 |
 | **M3 自研 Host 引擎（C++20/Clang）** | `host/` 独立 Qwen4 引擎（Clang 23.1.7 ThinLTO+PGO、Xbyak v7.46、紧凑 `kv_rows` GQA-8 FA、并行 QSA、Prefix Snapshot、无损 N-gram `B=4` 投机、独立 BPE CLI） | ✅ **G3 全部通过（2026-12-07）**：64k `B=1` **14.42 tok/s（12T）/ 12.93 tok/s（6T）**（2.52 GB/tok）、非矩阵乘地板 **7.03 / 9.65 ms**、gap **0.18 ms**、峰值 RAM **8.04 GiB**、`rel L2 = 0.0` 全链路 bit-exact（见 `reports/m3-host-engine-g3.md`） |
 | **M4 FPGA 单一矩阵核心 RTL** | Arria 10 双格式矩阵核心（ALM `PTQ1_0`+FWHT-512 + DSP `Q4_K/Q6_K/BF16` 无损指数解码、`B=1..64`、72-bit DDR4 调度） | **G4**：持续 DDR ≥ **30 GB/s**（72-bit raw）；单层数值误差 ≤ 1e-3（三值 bit-exact）；时序收敛、温度受控 |
 | **M5 异构集成（Host + 1768）** | 50/50 Trunk/`lm_head` TP + 55% 热点专家 Hit/Miss 并发 + 轮询 PCIe ring + `B=4` 投机 + `B=32..256` 冷 Prefill | **G5**：64k `B=1` ≥ **16 tok/s**（目标 17.5–19）；`B=4` 投机 ≥ **28 tok/s**；32k 冷 Prefill ≤ **3 min**；PCIe 同步 < 2 ms/step；质量与 oracle 一致 |
@@ -128,6 +128,7 @@
 
 | 风险 | 触发条件 | 回退方案 |
 |---|---|---|
+| Qwen4 1.75 bpw 多跳算术组合脆弱性（G2b 已记录局限） | 220-tok 短上下文与 32k 在 `llama.cpp`/TritFabric 双引擎复现同一算术跳步（`5682` vs `5882`），但 10/10 长程检索全过 | 属 1.75 bpw 量化基线已知局限（非 QSA/引擎缺陷）；若业务强依赖复杂多跳心算，沿同套架构切换 2.5–3.0 bpw 检查点 |
 | Qwen4 1.75 bpw 32k/64k 检索质量不足 | G2b RULER/NoLiMa 掉点超门 | 评估社区 2.5–3.0 bpw Qwen4-35B-A3B（Q2_K/IQ2_S/Strata），复用同套架构 |
 | 热点专家集中度低于预期（55% 覆盖 < 65%） | G2b 热度统计 | 增大 Host 冷专家并发份额或按会话动态微调热点表（仅会话间换入，绝不逐 token 传权重） |
 | BF16 指数无损压缩收益 < 15% | G2b 熵实测 | 放弃压缩，直接存原 BF16（多占 ~100 MiB，热点专家从 55% 微调至 53.5%，影响极小） |
@@ -146,4 +147,4 @@
 
 **当前状态（2026-12-07）：**
 - **阶段 1（M3 自研 C++20 Host 引擎）门 G3 全部大幅通过**（见 `reports/m3-host-engine-g3.md`）：64k `B=1` 实测 **14.42 tok/s（12T）/ 12.93 tok/s（6T）**（相对 `llama.cpp` ~5.0–5.6 tok/s 提速 2.3–2.8×），真实 64.6k 冷 Prefill **54.75 tok/s（19.7 min）**，880 MB 64k 快照恢复 **0.46 s**，64k 非矩阵乘地板压至 **7.03–9.65 ms**（gap **0.18 ms**），峰值 RAM **8.04 GiB**，全链路 `rel L2 = 0.0`、CTest 13/13、0 警告。基于实测地板，M5 Host+FPGA 1768 回放估算提升至 **19.9–23.7 tok/s**（估算）。
-- **阶段 0（M2b）**：BF16 无损压缩（`reports/m2b-bf16-entropy.md`，FOR-32 省 **26.5%** / Huffman 省 **31.8%**）、40 层专家热度（`reports/m2b-expert-hotness.md`，55% 命中 **89.5–93.0%**，跨领域留一法 58.4–84.8%）、3 次重复基线中位数（`reports/m2b-32k-quality-g2b.md`）均已闭环；32k 质量筛查检索项 **10/10 全过**（RULER 7/7、NoLiMa 3/3），Multi-Hop C-Q1 算术组合项 0/1（已在 220-tok 短上下文双引擎复现为非检索脆弱性），待用户确认 G2b 豁免或配对补测后启动 **阶段 2 WP-2.0（1768 板卡 PCIe/DDR4/热基线实测）**。
+- **阶段 0（M2b）门 G2b 已关闭（含记录豁免，2026-12-07）**：BF16 无损压缩（`reports/m2b-bf16-entropy.md`，FOR-32 省 **26.5%** / Huffman 省 **31.8%**）、40 层专家热度（`reports/m2b-expert-hotness.md`，55% 命中 **89.5–93.0%**，跨领域留一法 58.4–84.8%）、3 次重复基线中位数与 32k 质量筛查（`reports/m2b-32k-quality-g2b.md`，检索 10/10 全过，Multi-Hop C-Q1 经 220-tok 双引擎复现确认为非检索算术脆弱性并获用户豁免归档）全部收口。当前正式进入 **阶段 2 WP-2.0（1768 板卡 PCIe 轮询延迟 / 72-bit 关 ECC DDR4 / 热基线实测）**。
