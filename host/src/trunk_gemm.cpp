@@ -47,6 +47,20 @@ void run_rows_impl(const Job& j, int64_t r0, int64_t r1, const uint8_t* pf_next)
     const ActView& av = a.of(j.type);
     const size_t rb = wrow_bytes(j.type, j.n_in);
     for (int s = 0; s < j.n_sub; ++s) {
+        if (a.n_total == 1 && j.sub[s].for32 != nullptr) {
+            const for32::Matrix& fm = *j.sub[s].for32;
+            const int64_t gr0 = j.sub[s].for32_row0 + r0;
+            const int64_t gr1 = j.sub[s].for32_row0 + r1;
+            const uint8_t* nx = (s + 1 < j.n_sub && j.sub[s + 1].for32 != nullptr)
+                                    ? j.sub[s + 1].for32->row_ptr(j.sub[s + 1].for32_row0 + r0)
+                                    : pf_next;
+            if (a.T == 1) {
+                for32::gemv(fm, gr0, gr1, static_cast<const float*>(av.data), j.sub[s].y + r0, nx);
+            } else {
+                for32::gemv_multi(fm, gr0, gr1, av.data, av.ld, a.T, j.sub[s].y + r0, j.ldy, nx);
+            }
+            continue;
+        }
         const uint8_t* w = j.sub[s].w + static_cast<size_t>(r0) * rb;
         const uint8_t* nx = s + 1 < j.n_sub ? j.sub[s + 1].w + static_cast<size_t>(r0) * rb : pf_next;
         if (a.n_total == 1 && a.T == 1) {
@@ -142,7 +156,21 @@ Job make_job(const kern::WeightRef& w, const Acts* acts, float* y, int64_t ldy, 
 }
 
 uint64_t job_bytes(const Job& j) {
-    return static_cast<uint64_t>(j.n_sub) * static_cast<uint64_t>(std::max<int64_t>(0, j.row_end - j.row_begin)) *
+    if (j.row_end <= j.row_begin) return 0;
+    if (j.acts && j.acts->n_total == 1) {
+        uint64_t sum = 0;
+        const size_t rb = wrow_bytes(j.type, j.n_in);
+        for (int s = 0; s < j.n_sub; ++s) {
+            if (j.sub[s].for32 != nullptr) {
+                sum += j.sub[s].for32->slice_bytes(j.sub[s].for32_row0 + j.row_begin,
+                                                   j.sub[s].for32_row0 + j.row_end);
+            } else {
+                sum += static_cast<uint64_t>(j.row_end - j.row_begin) * rb;
+            }
+        }
+        return sum;
+    }
+    return static_cast<uint64_t>(j.n_sub) * static_cast<uint64_t>(j.row_end - j.row_begin) *
            wrow_bytes(j.type, j.n_in);
 }
 
@@ -175,7 +203,8 @@ int build_guided(const Job* jobs, int n_jobs, int nth, uint64_t group_bytes, Chu
     int n = 0;
     for (int ji = 0; ji < n_jobs; ++ji) {
         const Job& j = jobs[ji];
-        const uint64_t per_row = static_cast<uint64_t>(j.n_sub) * wrow_bytes(j.type, j.n_in);
+        const int64_t jrows = std::max<int64_t>(1, j.row_end - j.row_begin);
+        const uint64_t per_row = std::max<uint64_t>(1, job_bytes(j) / static_cast<uint64_t>(jrows));
         const int64_t align = j.epi_tag >= 0 ? 8 : 4;
         int64_t r = j.row_begin;
         while (r < j.row_end) {
@@ -233,6 +262,8 @@ void run(ThreadPool& pool, const Job* jobs, int n_jobs, EpiFn epi, void* epi_ctx
     auto start_of = [&](int c) -> const uint8_t* {
         if (c >= total) return nullptr;
         const Job& j = jobs[tab[c].job];
+        if (j.acts->n_total == 1 && j.sub[0].for32 != nullptr)
+            return j.sub[0].for32->row_ptr(j.sub[0].for32_row0 + tab[c].r0);
         return j.sub[0].w + static_cast<size_t>(tab[c].r0) * wrow_bytes(j.type, j.n_in);
     };
     const uint64_t ahead_max = static_cast<uint64_t>(g_dopt.claim_ahead_kib) << 10;

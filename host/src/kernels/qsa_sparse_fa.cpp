@@ -368,7 +368,7 @@ namespace {
 
 constexpr int kKPrefetchRows = 3;  // K rows prefetched ahead in the K pass
 
-template <int Hint = _MM_HINT_T0>
+template <auto Hint = _MM_HINT_T0>
 inline void prefetch_row272(const BlockQ8_0* p) {  // 8 blocks = 272 B, 5 cache lines at any 16-B offset
     const char* c = reinterpret_cast<const char*>(p);
     _mm_prefetch(c, Hint);
@@ -441,9 +441,23 @@ void fa_rowmax_gqa8(const float* s, int n, float* m8) {
     _mm256_storeu_ps(m8, M);
 }
 
-void fa_softmax_gqa8(const float* s, int n, float* m8, float* ms, float* vs, uint8_t* nm) {
+void fa_softmax_gqa8(const float* s, int n, float* m8, float* ms, float* vs, uint8_t* nm, bool fast_math) {
     __m256 M = _mm256_loadu_ps(m8);
     const __m256 one = _mm256_set1_ps(1.0f);
+    if (fast_math) {
+        for (int i = 0; i < n; ++i) {
+            const __m256 sv = _mm256_loadu_ps(s + static_cast<size_t>(i) * kFaGqa);
+            const __m256 gt = _mm256_cmp_ps(sv, M, _CMP_GT_OQ);
+            const __m256 arg = _mm256_blendv_ps(_mm256_sub_ps(sv, M), _mm256_sub_ps(M, sv), gt);
+            M = _mm256_blendv_ps(M, sv, gt);
+            const __m256 ev = simd::v_expf(arg);
+            _mm256_storeu_ps(ms + static_cast<size_t>(i) * kFaGqa, _mm256_blendv_ps(one, ev, gt));
+            _mm256_storeu_ps(vs + static_cast<size_t>(i) * kFaGqa, _mm256_blendv_ps(ev, one, gt));
+            nm[i] = static_cast<uint8_t>(_mm256_movemask_ps(gt));
+        }
+        _mm256_storeu_ps(m8, M);
+        return;
+    }
     alignas(32) float arg[kFaGqa];
     alignas(32) float e[kFaGqa];
     for (int i = 0; i < n; ++i) {
@@ -563,7 +577,7 @@ void fa_finish_gqa8(const float* acc, const float* s8, int b0, int b1, float* ou
 }
 
 void fa_q8_sparse_gqa8(const float* q, const BlockQ8_0* k_head, const BlockQ8_0* v_head, size_t cell_stride_blocks,
-                       const int32_t* rows, int n_rows, float scale, float* out, float* scratch) {
+                       const int32_t* rows, int n_rows, float scale, float* out, float* scratch, bool fast_math) {
     FaQGroup g;
     fa_prepare_q(q, g);
     float* acc = scratch;                                               // [8][256]
@@ -582,7 +596,7 @@ void fa_q8_sparse_gqa8(const float* q, const BlockQ8_0* k_head, const BlockQ8_0*
     for (int t0 = 0; t0 < n_rows; t0 += kFaTileRows) {
         const int cnt = std::min(kFaTileRows, n_rows - t0);
         fa_kdots_gqa8(k_head, cell_stride_blocks, rows + t0, cnt, g, scale, s);
-        fa_softmax_gqa8(s, cnt, m8, ms, vs, nm);
+        fa_softmax_gqa8(s, cnt, m8, ms, vs, nm, fast_math);
         fa_vaccum_gqa8(v_head, cell_stride_blocks, rows + t0, cnt, ms, vs, nm, 0, kFaBlocks, acc, s8, tile);
     }
     fa_finish_gqa8(acc, s8, 0, kFaBlocks, out, kFaHeadDim);

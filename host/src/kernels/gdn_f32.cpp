@@ -174,7 +174,31 @@ void gdn_recurrence_head(float* s, const float* q, const float* k, int64_t qk_ld
     }
 }
 
-void gdn_gated_norm(const float* x, const float* z, const float* w, float* y, int n_heads, int head_dim, float eps) {
+void gdn_gated_norm(const float* x, const float* z, const float* w, float* y, int n_heads, int head_dim, float eps,
+                    bool fast_math) {
+    if (fast_math) {
+        const __m256 one = _mm256_set1_ps(1.0f);
+        const __m256 zero = _mm256_setzero_ps();
+        for (int h = 0; h < n_heads; ++h) {
+            const float* xh = x + h * head_dim;
+            const float* zh = z + h * head_dim;
+            float* yh = y + h * head_dim;
+            const float scale = rms_scale(xh, head_dim, eps);
+            const __m256 vsc = _mm256_set1_ps(scale);
+            int i = 0;
+            for (; i + 8 <= head_dim; i += 8) {
+                const __m256 norm = _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(xh + i), vsc), _mm256_loadu_ps(w + i));
+                const __m256 ev = simd::v_expf(_mm256_sub_ps(zero, _mm256_loadu_ps(zh + i)));
+                const __m256 sig = _mm256_div_ps(one, _mm256_add_ps(one, ev));
+                _mm256_storeu_ps(yh + i, _mm256_mul_ps(norm, sig));
+            }
+            for (; i < head_dim; ++i) {
+                const float normalized = (xh[i] * scale) * w[i];
+                yh[i] = normalized * sigmoid_scalar(zh[i]);
+            }
+        }
+        return;
+    }
     for (int h = 0; h < n_heads; ++h) {
         const float* xh = x + h * head_dim;
         const float* zh = z + h * head_dim;
@@ -287,6 +311,287 @@ void gdn_rows(float* s, const float* q, const float* k, const float* v, float eg
     }
 }
 
+inline __m128 fold256(__m256 s) {
+    return _mm_add_ps(_mm256_castps256_ps128(s), _mm256_extractf128_ps(s, 1));
+}
+
+inline __m128 reduce_ggml_128(__m256 s0, __m256 s1, __m256 s2, __m256 s3) {
+    s0 = _mm256_add_ps(s0, s2);
+    s1 = _mm256_add_ps(s1, s3);
+    s0 = _mm256_add_ps(s0, s1);
+    return fold256(s0);
+}
+
+// One 32-float stripe (offset lane_off, stride 32, st = 0..3) of the fused cross-token step
+// (mad_k(t) + dot_q(t) + scale(t+1) + dot_k(t+1)) across 2 independent state rows sharing kt/qt/kn.
+// Keeps 14 YMM live (0 spills on Haswell) while preserving the exact 4-chain ggml_vec_dot_f32 order.
+inline void gdn_stripe_fused_2rows(float* r0, float* r1, const float* kt, const float* qt, const float* kn, __m256 vd0,
+                                   __m256 vd1, __m256 vgn, int lane_off, __m256& q0, __m256& q1, __m256& k0, __m256& k1) {
+    q0 = q1 = k0 = k1 = _mm256_setzero_ps();
+    for (int st = 0; st < 4; ++st) {
+        const int off = 32 * st + lane_off;
+        const __m256 vk = _mm256_load_ps(kt + off);
+        const __m256 vq = _mm256_load_ps(qt + off);
+        const __m256 vn = _mm256_load_ps(kn + off);
+
+        __m256 x0 = _mm256_fmadd_ps(vk, vd0, _mm256_load_ps(r0 + off));
+        q0 = _mm256_fmadd_ps(x0, vq, q0);
+        x0 = _mm256_mul_ps(x0, vgn);
+        _mm256_store_ps(r0 + off, x0);
+        k0 = _mm256_fmadd_ps(x0, vn, k0);
+
+        __m256 x1 = _mm256_fmadd_ps(vk, vd1, _mm256_load_ps(r1 + off));
+        q1 = _mm256_fmadd_ps(x1, vq, q1);
+        x1 = _mm256_mul_ps(x1, vgn);
+        _mm256_store_ps(r1 + off, x1);
+        k1 = _mm256_fmadd_ps(x1, vn, k1);
+    }
+}
+
+template <int kPairs>
+void gdn_tile_pairs(float* s, const float (*qkb)[2 * kD], const float (*vb)[16], float (*ob)[16], const float* egb,
+                    const float* bb, int nt, int j, int jj, float scale) {
+    constexpr int R = 2 * kPairs;
+    alignas(32) float rb[R][kD];
+    float sk[R];
+
+    // Prologue: scale(0) + dot_k(0)
+    {
+        const float* kt = qkb[0] + kD;
+        const __m256 vg = _mm256_set1_ps(egb[0]);
+        for (int p = 0; p < kPairs; ++p) {
+            const int b = 2 * p;
+            const float* s0 = s + (j + b + 0) * kD;
+            const float* s1 = s + (j + b + 1) * kD;
+            __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps(), a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+            __m256 b0 = _mm256_setzero_ps(), b1 = _mm256_setzero_ps(), b2 = _mm256_setzero_ps(), b3 = _mm256_setzero_ps();
+            for (int st = 0; st < 4; ++st) {
+                const int off = 32 * st;
+                __m256 vk = _mm256_load_ps(kt + off + 0);
+                __m256 x0 = _mm256_mul_ps(_mm256_loadu_ps(s0 + off + 0), vg);
+                __m256 x1 = _mm256_mul_ps(_mm256_loadu_ps(s1 + off + 0), vg);
+                _mm256_store_ps(rb[b + 0] + off + 0, x0);
+                _mm256_store_ps(rb[b + 1] + off + 0, x1);
+                a0 = _mm256_fmadd_ps(x0, vk, a0);
+                b0 = _mm256_fmadd_ps(x1, vk, b0);
+
+                vk = _mm256_load_ps(kt + off + 8);
+                x0 = _mm256_mul_ps(_mm256_loadu_ps(s0 + off + 8), vg);
+                x1 = _mm256_mul_ps(_mm256_loadu_ps(s1 + off + 8), vg);
+                _mm256_store_ps(rb[b + 0] + off + 8, x0);
+                _mm256_store_ps(rb[b + 1] + off + 8, x1);
+                a1 = _mm256_fmadd_ps(x0, vk, a1);
+                b1 = _mm256_fmadd_ps(x1, vk, b1);
+
+                vk = _mm256_load_ps(kt + off + 16);
+                x0 = _mm256_mul_ps(_mm256_loadu_ps(s0 + off + 16), vg);
+                x1 = _mm256_mul_ps(_mm256_loadu_ps(s1 + off + 16), vg);
+                _mm256_store_ps(rb[b + 0] + off + 16, x0);
+                _mm256_store_ps(rb[b + 1] + off + 16, x1);
+                a2 = _mm256_fmadd_ps(x0, vk, a2);
+                b2 = _mm256_fmadd_ps(x1, vk, b2);
+
+                vk = _mm256_load_ps(kt + off + 24);
+                x0 = _mm256_mul_ps(_mm256_loadu_ps(s0 + off + 24), vg);
+                x1 = _mm256_mul_ps(_mm256_loadu_ps(s1 + off + 24), vg);
+                _mm256_store_ps(rb[b + 0] + off + 24, x0);
+                _mm256_store_ps(rb[b + 1] + off + 24, x1);
+                a3 = _mm256_fmadd_ps(x0, vk, a3);
+                b3 = _mm256_fmadd_ps(x1, vk, b3);
+            }
+            const __m128 u = _mm_hadd_ps(reduce_ggml_128(a0, a1, a2, a3), reduce_ggml_128(b0, b1, b2, b3));
+            const __m128 r2 = _mm_hadd_ps(u, u);
+            sk[b + 0] = _mm_cvtss_f32(r2);
+            sk[b + 1] = _mm_cvtss_f32(_mm_shuffle_ps(r2, r2, 1));
+        }
+    }
+
+    // Main fused loop across tokens: 1 L1 read + 1 L1 write per state row per token
+    for (int t = 0; t < nt - 1; ++t) {
+        const float* qt = qkb[t];
+        const float* kt = qkb[t] + kD;
+        const float* kn = qkb[t + 1] + kD;
+        const __m256 vgn = _mm256_set1_ps(egb[t + 1]);
+        for (int p = 0; p < kPairs; ++p) {
+            const int b = 2 * p;
+            const __m256 vd0 = _mm256_set1_ps((vb[t][jj + b + 0] - sk[b + 0]) * bb[t]);
+            const __m256 vd1 = _mm256_set1_ps((vb[t][jj + b + 1] - sk[b + 1]) * bb[t]);
+            __m256 q0_02, q1_02, k0_02, k1_02;
+            __m256 q0_13, q1_13, k0_13, k1_13;
+            __m256 tq0, tq1, tk0, tk1;
+
+            gdn_stripe_fused_2rows(rb[b + 0], rb[b + 1], kt, qt, kn, vd0, vd1, vgn, 0, q0_02, q1_02, k0_02, k1_02);
+            gdn_stripe_fused_2rows(rb[b + 0], rb[b + 1], kt, qt, kn, vd0, vd1, vgn, 16, tq0, tq1, tk0, tk1);
+            q0_02 = _mm256_add_ps(q0_02, tq0);
+            q1_02 = _mm256_add_ps(q1_02, tq1);
+            k0_02 = _mm256_add_ps(k0_02, tk0);
+            k1_02 = _mm256_add_ps(k1_02, tk1);
+
+            gdn_stripe_fused_2rows(rb[b + 0], rb[b + 1], kt, qt, kn, vd0, vd1, vgn, 8, q0_13, q1_13, k0_13, k1_13);
+            gdn_stripe_fused_2rows(rb[b + 0], rb[b + 1], kt, qt, kn, vd0, vd1, vgn, 24, tq0, tq1, tk0, tk1);
+            q0_13 = _mm256_add_ps(q0_13, tq0);
+            q1_13 = _mm256_add_ps(q1_13, tq1);
+            k0_13 = _mm256_add_ps(k0_13, tk0);
+            k1_13 = _mm256_add_ps(k1_13, tk1);
+
+            const __m128 qu = _mm_hadd_ps(fold256(_mm256_add_ps(q0_02, q0_13)), fold256(_mm256_add_ps(q1_02, q1_13)));
+            const __m128 ku = _mm_hadd_ps(fold256(_mm256_add_ps(k0_02, k0_13)), fold256(_mm256_add_ps(k1_02, k1_13)));
+            const __m128 all4 = _mm_hadd_ps(qu, ku);
+            ob[t][jj + b + 0] = _mm_cvtss_f32(all4) * scale;
+            ob[t][jj + b + 1] = _mm_cvtss_f32(_mm_shuffle_ps(all4, all4, 1)) * scale;
+            sk[b + 0] = _mm_cvtss_f32(_mm_shuffle_ps(all4, all4, 2));
+            sk[b + 1] = _mm_cvtss_f32(_mm_shuffle_ps(all4, all4, 3));
+        }
+    }
+
+    // Epilogue: mad_k(nt-1) + dot_q(nt-1) -> store updated state rows to s
+    {
+        const int t = nt - 1;
+        const float* qt = qkb[t];
+        const float* kt = qkb[t] + kD;
+        for (int p = 0; p < kPairs; ++p) {
+            const int b = 2 * p;
+            float* s0 = s + (j + b + 0) * kD;
+            float* s1 = s + (j + b + 1) * kD;
+            const __m256 vd0 = _mm256_set1_ps((vb[t][jj + b + 0] - sk[b + 0]) * bb[t]);
+            const __m256 vd1 = _mm256_set1_ps((vb[t][jj + b + 1] - sk[b + 1]) * bb[t]);
+            __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps(), a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+            __m256 b0 = _mm256_setzero_ps(), b1 = _mm256_setzero_ps(), b2 = _mm256_setzero_ps(), b3 = _mm256_setzero_ps();
+            for (int st = 0; st < 4; ++st) {
+                const int off = 32 * st;
+                __m256 vk = _mm256_load_ps(kt + off + 0), vq = _mm256_load_ps(qt + off + 0);
+                __m256 x0 = _mm256_fmadd_ps(vk, vd0, _mm256_load_ps(rb[b + 0] + off + 0));
+                __m256 x1 = _mm256_fmadd_ps(vk, vd1, _mm256_load_ps(rb[b + 1] + off + 0));
+                _mm256_storeu_ps(s0 + off + 0, x0);
+                _mm256_storeu_ps(s1 + off + 0, x1);
+                a0 = _mm256_fmadd_ps(x0, vq, a0);
+                b0 = _mm256_fmadd_ps(x1, vq, b0);
+
+                vk = _mm256_load_ps(kt + off + 8);
+                vq = _mm256_load_ps(qt + off + 8);
+                x0 = _mm256_fmadd_ps(vk, vd0, _mm256_load_ps(rb[b + 0] + off + 8));
+                x1 = _mm256_fmadd_ps(vk, vd1, _mm256_load_ps(rb[b + 1] + off + 8));
+                _mm256_storeu_ps(s0 + off + 8, x0);
+                _mm256_storeu_ps(s1 + off + 8, x1);
+                a1 = _mm256_fmadd_ps(x0, vq, a1);
+                b1 = _mm256_fmadd_ps(x1, vq, b1);
+
+                vk = _mm256_load_ps(kt + off + 16);
+                vq = _mm256_load_ps(qt + off + 16);
+                x0 = _mm256_fmadd_ps(vk, vd0, _mm256_load_ps(rb[b + 0] + off + 16));
+                x1 = _mm256_fmadd_ps(vk, vd1, _mm256_load_ps(rb[b + 1] + off + 16));
+                _mm256_storeu_ps(s0 + off + 16, x0);
+                _mm256_storeu_ps(s1 + off + 16, x1);
+                a2 = _mm256_fmadd_ps(x0, vq, a2);
+                b2 = _mm256_fmadd_ps(x1, vq, b2);
+
+                vk = _mm256_load_ps(kt + off + 24);
+                vq = _mm256_load_ps(qt + off + 24);
+                x0 = _mm256_fmadd_ps(vk, vd0, _mm256_load_ps(rb[b + 0] + off + 24));
+                x1 = _mm256_fmadd_ps(vk, vd1, _mm256_load_ps(rb[b + 1] + off + 24));
+                _mm256_storeu_ps(s0 + off + 24, x0);
+                _mm256_storeu_ps(s1 + off + 24, x1);
+                a3 = _mm256_fmadd_ps(x0, vq, a3);
+                b3 = _mm256_fmadd_ps(x1, vq, b3);
+            }
+            const __m128 u = _mm_hadd_ps(reduce_ggml_128(a0, a1, a2, a3), reduce_ggml_128(b0, b1, b2, b3));
+            const __m128 r2 = _mm_hadd_ps(u, u);
+            ob[t][jj + b + 0] = _mm_cvtss_f32(r2) * scale;
+            ob[t][jj + b + 1] = _mm_cvtss_f32(_mm_shuffle_ps(r2, r2, 1)) * scale;
+        }
+    }
+}
+
+void gdn_tile_one(float* s, const float (*qkb)[2 * kD], const float (*vb)[16], float (*ob)[16], const float* egb,
+                  const float* bb, int nt, int j, int jj, float scale) {
+    float* sj = s + j * kD;
+    alignas(32) float r[kD];
+    float sk = 0.0f;
+    {
+        const float* kt = qkb[0] + kD;
+        const __m256 vg = _mm256_set1_ps(egb[0]);
+        __m256 k0 = _mm256_setzero_ps(), k1 = _mm256_setzero_ps(), k2 = _mm256_setzero_ps(), k3 = _mm256_setzero_ps();
+        for (int st = 0; st < 4; ++st) {
+            const int off = 32 * st;
+            __m256 x0 = _mm256_mul_ps(_mm256_loadu_ps(sj + off + 0), vg);
+            __m256 x1 = _mm256_mul_ps(_mm256_loadu_ps(sj + off + 8), vg);
+            __m256 x2 = _mm256_mul_ps(_mm256_loadu_ps(sj + off + 16), vg);
+            __m256 x3 = _mm256_mul_ps(_mm256_loadu_ps(sj + off + 24), vg);
+            _mm256_store_ps(r + off + 0, x0);
+            _mm256_store_ps(r + off + 8, x1);
+            _mm256_store_ps(r + off + 16, x2);
+            _mm256_store_ps(r + off + 24, x3);
+            k0 = _mm256_fmadd_ps(x0, _mm256_load_ps(kt + off + 0), k0);
+            k1 = _mm256_fmadd_ps(x1, _mm256_load_ps(kt + off + 8), k1);
+            k2 = _mm256_fmadd_ps(x2, _mm256_load_ps(kt + off + 16), k2);
+            k3 = _mm256_fmadd_ps(x3, _mm256_load_ps(kt + off + 24), k3);
+        }
+        sk = reduce_ggml(k0, k1, k2, k3);
+    }
+    for (int t = 0; t < nt - 1; ++t) {
+        const float* qt = qkb[t];
+        const float* kt = qkb[t] + kD;
+        const float* kn = qkb[t + 1] + kD;
+        const __m256 vd = _mm256_set1_ps((vb[t][jj] - sk) * bb[t]);
+        const __m256 vgn = _mm256_set1_ps(egb[t + 1]);
+        __m256 q0 = _mm256_setzero_ps(), q1 = _mm256_setzero_ps(), q2 = _mm256_setzero_ps(), q3 = _mm256_setzero_ps();
+        __m256 k0 = _mm256_setzero_ps(), k1 = _mm256_setzero_ps(), k2 = _mm256_setzero_ps(), k3 = _mm256_setzero_ps();
+        for (int st = 0; st < 4; ++st) {
+            const int off = 32 * st;
+            __m256 x0 = _mm256_fmadd_ps(_mm256_load_ps(kt + off + 0), vd, _mm256_load_ps(r + off + 0));
+            q0 = _mm256_fmadd_ps(x0, _mm256_load_ps(qt + off + 0), q0);
+            x0 = _mm256_mul_ps(x0, vgn);
+            _mm256_store_ps(r + off + 0, x0);
+            k0 = _mm256_fmadd_ps(x0, _mm256_load_ps(kn + off + 0), k0);
+
+            __m256 x1 = _mm256_fmadd_ps(_mm256_load_ps(kt + off + 8), vd, _mm256_load_ps(r + off + 8));
+            q1 = _mm256_fmadd_ps(x1, _mm256_load_ps(qt + off + 8), q1);
+            x1 = _mm256_mul_ps(x1, vgn);
+            _mm256_store_ps(r + off + 8, x1);
+            k1 = _mm256_fmadd_ps(x1, _mm256_load_ps(kn + off + 8), k1);
+
+            __m256 x2 = _mm256_fmadd_ps(_mm256_load_ps(kt + off + 16), vd, _mm256_load_ps(r + off + 16));
+            q2 = _mm256_fmadd_ps(x2, _mm256_load_ps(qt + off + 16), q2);
+            x2 = _mm256_mul_ps(x2, vgn);
+            _mm256_store_ps(r + off + 16, x2);
+            k2 = _mm256_fmadd_ps(x2, _mm256_load_ps(kn + off + 16), k2);
+
+            __m256 x3 = _mm256_fmadd_ps(_mm256_load_ps(kt + off + 24), vd, _mm256_load_ps(r + off + 24));
+            q3 = _mm256_fmadd_ps(x3, _mm256_load_ps(qt + off + 24), q3);
+            x3 = _mm256_mul_ps(x3, vgn);
+            _mm256_store_ps(r + off + 24, x3);
+            k3 = _mm256_fmadd_ps(x3, _mm256_load_ps(kn + off + 24), k3);
+        }
+        const __m128 u = _mm_hadd_ps(reduce_ggml_128(q0, q1, q2, q3), reduce_ggml_128(k0, k1, k2, k3));
+        const __m128 both = _mm_hadd_ps(u, u);
+        ob[t][jj] = _mm_cvtss_f32(both) * scale;
+        sk = _mm_cvtss_f32(_mm_shuffle_ps(both, both, 1));
+    }
+    {
+        const int t = nt - 1;
+        const float* qt = qkb[t];
+        const float* kt = qkb[t] + kD;
+        const __m256 vd = _mm256_set1_ps((vb[t][jj] - sk) * bb[t]);
+        __m256 q0 = _mm256_setzero_ps(), q1 = _mm256_setzero_ps(), q2 = _mm256_setzero_ps(), q3 = _mm256_setzero_ps();
+        for (int st = 0; st < 4; ++st) {
+            const int off = 32 * st;
+            __m256 x0 = _mm256_fmadd_ps(_mm256_load_ps(kt + off + 0), vd, _mm256_load_ps(r + off + 0));
+            __m256 x1 = _mm256_fmadd_ps(_mm256_load_ps(kt + off + 8), vd, _mm256_load_ps(r + off + 8));
+            __m256 x2 = _mm256_fmadd_ps(_mm256_load_ps(kt + off + 16), vd, _mm256_load_ps(r + off + 16));
+            __m256 x3 = _mm256_fmadd_ps(_mm256_load_ps(kt + off + 24), vd, _mm256_load_ps(r + off + 24));
+            _mm256_storeu_ps(sj + off + 0, x0);
+            _mm256_storeu_ps(sj + off + 8, x1);
+            _mm256_storeu_ps(sj + off + 16, x2);
+            _mm256_storeu_ps(sj + off + 24, x3);
+            q0 = _mm256_fmadd_ps(x0, _mm256_load_ps(qt + off + 0), q0);
+            q1 = _mm256_fmadd_ps(x1, _mm256_load_ps(qt + off + 8), q1);
+            q2 = _mm256_fmadd_ps(x2, _mm256_load_ps(qt + off + 16), q2);
+            q3 = _mm256_fmadd_ps(x3, _mm256_load_ps(qt + off + 24), q3);
+        }
+        ob[t][jj] = reduce_ggml(q0, q1, q2, q3) * scale;
+    }
+}
+
 }  // namespace
 
 void gdn_recurrence_rows(float* s, const float* q, const float* k, int64_t qk_ld, const float* v, int64_t v_ld,
@@ -294,56 +599,40 @@ void gdn_recurrence_rows(float* s, const float* q, const float* k, int64_t qk_ld
                          int j1) {
     // Token rows of q / k / v / out sit 32-48 KiB apart in the engine (multiples of 4 KiB: every
     // token maps to the same L1 set and two L2 sets), so each tile's operands are gathered into
-    // contiguous buffers once and the outputs scattered once, instead of per state row.
-    constexpr int kTile = 32;
-    const int nr = j1 - j0;
-    if (nr <= 0) return;
-    alignas(32) float qkb[kTile][2 * kD];  // q | k per token (32 KiB)
-    alignas(32) float vb[kTile][kD];
-    alignas(32) float ob[kTile][kD];
+    // compact L1-resident buffers (qkb 16 KiB + vb/ob 2 KiB + rb 4 KiB = 22 KiB < 32 KiB L1D on
+    // Haswell). Interleaving 4 independent row pairs across tokens hides the dot->delta serial
+    // latency chain and eliminates the 68 YMM register spills while staying bit-identical to
+    // gdn_recurrence_head.
+    constexpr int kTile = 16;
+    constexpr int kRowChunk = 16;
+    if (T <= 0 || j1 <= j0) return;
+    alignas(32) float qkb[kTile][2 * kD];  // q | k per token (16 KiB)
+    alignas(32) float vb[kTile][kRowChunk];
+    alignas(32) float ob[kTile][kRowChunk];
     float egb[kTile], bb[kTile];
     const float scale = 1.0f / std::sqrt(static_cast<float>(kD));
+
     for (int t0 = 0; t0 < T; t0 += kTile) {
         const int t1 = std::min(T, t0 + kTile);
-        for (int t = t0; t < t1; ++t) {
-            std::memcpy(qkb[t - t0], q + t * qk_ld, kD * sizeof(float));
-            std::memcpy(qkb[t - t0] + kD, k + t * qk_ld, kD * sizeof(float));
-            std::memcpy(vb[t - t0], v + t * v_ld + j0, static_cast<size_t>(nr) * sizeof(float));
-            egb[t - t0] = eg[t * gb_ld];
-            bb[t - t0] = beta[t * gb_ld];
+        const int nt = t1 - t0;
+        for (int t = 0; t < nt; ++t) {
+            std::memcpy(qkb[t], q + (t0 + t) * qk_ld, kD * sizeof(float));
+            std::memcpy(qkb[t] + kD, k + (t0 + t) * qk_ld, kD * sizeof(float));
+            egb[t] = eg[(t0 + t) * gb_ld];
+            bb[t] = beta[(t0 + t) * gb_ld];
         }
-        for (int j = j0; j < j1; ++j) {
-            float* sj = s + j * kD;
-            __m256 x[16];
-            for (int i = 0; i < 16; ++i) x[i] = _mm256_loadu_ps(sj + 8 * i);
-            for (int t = t0; t < t1; ++t) {
-                const float* qt = qkb[t - t0];
-                const float* kt = qkb[t - t0] + kD;
-                const __m256 vg = _mm256_set1_ps(egb[t - t0]);
-                for (int i = 0; i < 16; ++i) x[i] = _mm256_mul_ps(x[i], vg);  // ggml_vec_scale_f32
-                __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps(), a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
-                for (int st = 0; st < 4; ++st) {
-                    a0 = _mm256_fmadd_ps(x[4 * st + 0], _mm256_loadu_ps(kt + 32 * st + 0), a0);
-                    a1 = _mm256_fmadd_ps(x[4 * st + 1], _mm256_loadu_ps(kt + 32 * st + 8), a1);
-                    a2 = _mm256_fmadd_ps(x[4 * st + 2], _mm256_loadu_ps(kt + 32 * st + 16), a2);
-                    a3 = _mm256_fmadd_ps(x[4 * st + 3], _mm256_loadu_ps(kt + 32 * st + 24), a3);
-                }
-                const float sk = reduce_ggml(a0, a1, a2, a3);
-                const float delta = (vb[t - t0][j - j0] - sk) * bb[t - t0];
-                const __m256 vd = _mm256_set1_ps(delta);
-                for (int i = 0; i < 16; ++i) x[i] = _mm256_fmadd_ps(_mm256_loadu_ps(kt + 8 * i), vd, x[i]);
-                a0 = a1 = a2 = a3 = _mm256_setzero_ps();
-                for (int st = 0; st < 4; ++st) {
-                    a0 = _mm256_fmadd_ps(x[4 * st + 0], _mm256_loadu_ps(qt + 32 * st + 0), a0);
-                    a1 = _mm256_fmadd_ps(x[4 * st + 1], _mm256_loadu_ps(qt + 32 * st + 8), a1);
-                    a2 = _mm256_fmadd_ps(x[4 * st + 2], _mm256_loadu_ps(qt + 32 * st + 16), a2);
-                    a3 = _mm256_fmadd_ps(x[4 * st + 3], _mm256_loadu_ps(qt + 32 * st + 24), a3);
-                }
-                ob[t - t0][j - j0] = reduce_ggml(a0, a1, a2, a3) * scale;
-            }
-            for (int i = 0; i < 16; ++i) _mm256_storeu_ps(sj + 8 * i, x[i]);
+        for (int jb = j0; jb < j1; jb += kRowChunk) {
+            const int je = std::min(j1, jb + kRowChunk);
+            const int nr = je - jb;
+            for (int t = 0; t < nt; ++t)
+                std::memcpy(vb[t], v + (t0 + t) * v_ld + jb, static_cast<size_t>(nr) * sizeof(float));
+            int j = jb;
+            for (; j + 8 <= je; j += 8) gdn_tile_pairs<4>(s, qkb, vb, ob, egb, bb, nt, j, j - jb, scale);
+            for (; j + 2 <= je; j += 2) gdn_tile_pairs<1>(s, qkb, vb, ob, egb, bb, nt, j, j - jb, scale);
+            for (; j < je; ++j) gdn_tile_one(s, qkb, vb, ob, egb, bb, nt, j, j - jb, scale);
+            for (int t = 0; t < nt; ++t)
+                std::memcpy(out + (t0 + t) * out_ld + jb, ob[t], static_cast<size_t>(nr) * sizeof(float));
         }
-        for (int t = t0; t < t1; ++t) std::memcpy(out + t * out_ld + j0, ob[t - t0], static_cast<size_t>(nr) * sizeof(float));
     }
 }
 
@@ -391,7 +680,8 @@ void gdn_decode(ThreadPool& pool, const GdnDecode& a) {
                      a.conv_out + vc, eg[hv], beta[hv], a.core + hv * kD, j0, j0 + kHalf, a.pf_rows);
             // the second finisher of the head runs its gated norm (acq_rel: sees the other half's rows)
             if (head_done[hv].v.fetch_add(1, std::memory_order_acq_rel) == 1) {
-                gdn_gated_norm(a.core + hv * kD, a.qkvz + kCh + hv * kD, a.norm_w, a.gnorm + hv * kD, 1, kD, a.eps);
+                gdn_gated_norm(a.core + hv * kD, a.qkvz + kCh + hv * kD, a.norm_w, a.gnorm + hv * kD, 1, kD, a.eps,
+                               a.fast_math);
                 if (a.gnorm_q8 && blk_done[hv / 2].v.fetch_add(1, std::memory_order_acq_rel) == 1) {
                     const int blk = hv / 2;
                     xjit::trunk::quantize_q8_K(a.gnorm + blk * QK_K, QK_K, a.gnorm_q8 + blk);

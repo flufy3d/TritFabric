@@ -370,6 +370,36 @@ void test_fa(std::mt19937& rng) {
     }
     std::printf("    %d FA cases (tiled, 3-phase C=1..6, dynamic CA=7/12 layout) bit-identical: %s\n", cases,
                 mism == 0 ? "yes" : "NO");
+
+    // Opt-in fast_math accuracy check (including -INFINITY initial max)
+    {
+        const int n = 257;
+        std::vector<int32_t> rows(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) rows[static_cast<size_t>(i)] = i * 3;
+        std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+        std::vector<float> q(16 * 256);
+        for (float& v : q) v = dist(rng);
+        std::vector<float> o_ref(16 * 256), o_fm(16 * 256);
+        AlignedF scr(kFaThreadFloats);
+        for (int g = 0; g < 2; ++g) {
+            fa_q8_sparse_gqa8(q.data() + g * 2048, kv.k.data() + g * 8, kv.v.data() + g * 8, CS, rows.data(), n, scale,
+                              o_ref.data() + g * 2048, scr.p, false);
+            fa_q8_sparse_gqa8(q.data() + g * 2048, kv.k.data() + g * 8, kv.v.data() + g * 8, CS, rows.data(), n, scale,
+                              o_fm.data() + g * 2048, scr.p, true);
+        }
+        double err2 = 0.0, ref2 = 0.0;
+        int nans = 0;
+        for (size_t i = 0; i < o_ref.size(); ++i) {
+            if (!std::isfinite(o_fm[i])) ++nans;
+            const double d = static_cast<double>(o_fm[i]) - static_cast<double>(o_ref[i]);
+            err2 += d * d;
+            ref2 += static_cast<double>(o_ref[i]) * static_cast<double>(o_ref[i]);
+        }
+        const double rl2 = ref2 > 0 ? std::sqrt(err2 / ref2) : std::sqrt(err2);
+        CHECK(nans == 0 && rl2 < 1e-6, "fa_q8_sparse_gqa8 fast_math: nans=%d rel_l2=%.3e", nans, rl2);
+        std::printf("    fa_q8_sparse_gqa8 fast_math vs exact: nans=%d rel_l2=%.3e (%s)\n", nans, rl2,
+                    (nans == 0 && rl2 < 1e-6) ? "ok" : "FAIL");
+    }
 }
 
 }  // namespace

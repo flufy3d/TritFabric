@@ -128,6 +128,7 @@ float silu_scalar(float x);                                                // x/
 void  silu_vec(const float* x, float* y, int n);                           // ggml_vec_silu_f32
 void  swiglu_vec(const float* g, const float* u, float* y, int n);         // ggml_vec_swiglu_f32
 inline float sigmoid_scalar(float x) { return 1.0f / (1.0f + std::exp(-x)); }  // op_sigmoid
+void  mul_sigmoid_vec(float* x, const float* gate, int n, bool fast_math = false);  // x[i] *= sigmoid(gate[i])
 float softplus_scalar(float x);                                            // op_softplus
 void  softmax_vec(const float* x, float* y, int n);                        // ggml soft_max (scale 1, no mask)
 // The first k (<= 15) indices of std::sort(idx, idx + n, pr[a] > pr[b]) — the oracle's
@@ -156,9 +157,9 @@ void hc_post(const float* x, const float* res, const float* post, float* out, in
 void rms_scale_rows(const float* x, int64_t ld, int n_rows, int n, float eps, float* scale);
 // y[s*n + i] = (x[s*n + i] * scale[s]) * w[s*n + i] for the hc streams (rms_norm_mul per stream)
 void hc_norm_apply(const float* x, const float* scale, const float* w, float* y, int n_embd, int hc);
-// hc_pre_gated for outputs [i0, i1) only (scalar UCRT expf per gate, the rest vectorized)
+// hc_pre_gated for outputs [i0, i1) only (scalar UCRT expf by default; simd::v_expf when fast_math = true)
 void hc_pre_gated_range(const float* xn, const float* gate, float* mixed, int n_embd, int hc, float scale, int i0,
-                        int i1);
+                        int i1, bool fast_math = false);
 // hc_post for elements [i0, i1) of every stream (out may alias res)
 void hc_post_range(const float* x, const float* res, const float* post, float* out, int n_embd, int hc, int i0, int i1);
 
@@ -175,7 +176,8 @@ void gdn_l2norm(float* x, int n, float eps);  // build_gdn_l2_norm, in place
 void gdn_recurrence_head(float* s, const float* q, const float* k, int64_t qk_ld, const float* v, int64_t v_ld,
                          const float* g, const float* beta, int64_t gb_ld, float* out, int64_t out_ld, int T);
 // y = (rms_norm(x) * w) * sigmoid(z), per head of head_dim.
-void gdn_gated_norm(const float* x, const float* z, const float* w, float* y, int n_heads, int head_dim, float eps);
+void gdn_gated_norm(const float* x, const float* z, const float* w, float* y, int n_heads, int head_dim, float eps,
+                    bool fast_math = false);
 // WP-1.3c batched (T > 1) form of gdn_recurrence_head restricted to state rows [j0, j1): row-major
 // over tiles of 32 tokens, so each 512-byte state row is loaded once per tile and runs the oracle's
 // exact per-token sequence (scale by eg, k-dot, delta, rank-1 update, q-dot) for every token of the
@@ -210,6 +212,7 @@ struct GdnDecode {
     BlockQ8_K* gnorm_q8 = nullptr;   // [16]    optional Q8_K of gnorm
     float eps = 0.0f;
     int pf_rows = 4;                 // software prefetch distance in state rows (0 = off)
+    bool fast_math = false;          // opt-in vectorized simd::v_expf in gated norm
 };
 void gdn_decode(ThreadPool& pool, const GdnDecode& a);
 
@@ -318,7 +321,7 @@ void fa_kdots_gqa8(const BlockQ8_0* k_head, size_t cell_stride_blocks, const int
 void fa_rowmax_gqa8(const float* s, int n, float* m8);
 // Online-softmax factors for rows [0, n), continuing from the running max m8 (updated):
 //   new max: ms = expf(Mold - s), vs = 1 ; else ms = 1, vs = expf(s - M) ; nm bit h = new max
-void fa_softmax_gqa8(const float* s, int n, float* m8, float* ms, float* vs, uint8_t* nm);
+void fa_softmax_gqa8(const float* s, int n, float* m8, float* ms, float* vs, uint8_t* nm, bool fast_math = false);
 // acc[h][32b..32b+32) for blocks b in [b0, b1): replay rows [0, n) (scale on new max, FMA
 // with vs on the dequantized V row); s8 (8 heads, may be nullptr) replays S = S*ms + vs.
 // tile: kFaTileRows*256 floats.
@@ -331,6 +334,6 @@ void fa_finish_gqa8(const float* acc, const float* s8, int b0, int b1, float* ou
 // Complete single-thread attention of one token for one KV group (8 heads), row-tiled.
 // scratch: kFaThreadFloats floats (64-byte aligned).
 void fa_q8_sparse_gqa8(const float* q, const BlockQ8_0* k_head, const BlockQ8_0* v_head, size_t cell_stride_blocks,
-                       const int32_t* rows, int n_rows, float scale, float* out, float* scratch);
+                       const int32_t* rows, int n_rows, float scale, float* out, float* scratch, bool fast_math = false);
 
 }  // namespace tritfabric::kern

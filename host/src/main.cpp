@@ -57,6 +57,9 @@ struct Options {
     std::string snap_save;
     std::string snap_load;
     bool profile = false;
+    bool qsa_overlap = false;
+    bool host_for32 = true;
+    bool fast_math = false;
     bool special = false;
     bool stop_at_eog = true;
     bool high_priority = false;
@@ -79,7 +82,7 @@ void usage() {
                  "usage: tritfabric [--model <gguf>] (--prompt <str> | --prompt-file <path> | --tokens-file <json>)\n"
                  "                  [--n-ctx 8192] [--n-gen 64] [--threads 6] [--threads-prefill N] [--chunk 512]\n"
                  "                  [--spec-ngram [K=3]] [--spec-fixed] [--snapshot-save <path>] [--snapshot-load <path>]\n"
-                 "                  [--profile] [--special] [--no-stop] [--priority high|normal] [--quiet]\n"
+                 "                  [--profile] [--qsa-overlap] [--no-for32] [--fast-math] [--special] [--no-stop] [--priority high|normal] [--quiet]\n"
                  "  --tokens-file: a JSON array of token ids, or an object with \"prompt_tokens\" (oracle manifest)\n"
                  "  --spec-ngram:  zero-memory prompt/suffix n-gram drafts, K per B = K + 1 verify batch (output\n"
                  "                 identical to B = 1); k <= K is chosen per step from measured verify cost and\n"
@@ -118,6 +121,9 @@ bool parse_args(int argc, char** argv, Options& o) {
         else if (a == "--snapshot-save" && (v = next())) o.snap_save = v;
         else if (a == "--snapshot-load" && (v = next())) o.snap_load = v;
         else if (a == "--profile") o.profile = true;
+        else if (a == "--qsa-overlap") { o.qsa_overlap = true; o.profile = true; }
+        else if (a == "--no-for32") o.host_for32 = false;
+        else if (a == "--fast-math") o.fast_math = true;
         else if (a == "--special") o.special = true;
         else if (a == "--no-stop") o.stop_at_eog = false;
         else if (a == "--quiet") o.quiet = true;
@@ -152,6 +158,14 @@ void print_profile(const char* what, const ProfileStats& p, int64_t n_tokens) {
     std::printf("    QSA: %llu selections, %llu pools scored, %llu rows attended, %llu Top-K replays\n",
                 static_cast<unsigned long long>(p.qsa_selects), static_cast<unsigned long long>(p.qsa_pools_scored),
                 static_cast<unsigned long long>(p.qsa_rows), static_cast<unsigned long long>(p.qsa_topk_fallbacks));
+    if (p.track_qsa_overlap && p.qsa_jaccard_pairs > 0) {
+        const double j_mean = p.qsa_jaccard_sum / static_cast<double>(p.qsa_jaccard_pairs);
+        const double r16 = p.qsa_w16_uniq ? static_cast<double>(p.qsa_w16_refs) / static_cast<double>(p.qsa_w16_uniq) : 0.0;
+        const double r32 = p.qsa_w32_uniq ? static_cast<double>(p.qsa_w32_refs) / static_cast<double>(p.qsa_w32_uniq) : 0.0;
+        const double r64 = p.qsa_w64_uniq ? static_cast<double>(p.qsa_w64_refs) / static_cast<double>(p.qsa_w64_uniq) : 0.0;
+        std::printf("    QSA pool overlap: adj-Jaccard %.3f (%llu pairs) | unique-pool reuse: W16 %.2fx, W32 %.2fx, W64 %.2fx\n",
+                    j_mean, static_cast<unsigned long long>(p.qsa_jaccard_pairs), r16, r32, r64);
+    }
 }
 
 int run(const Options& o) {
@@ -188,14 +202,17 @@ int run(const Options& o) {
     eo.max_logit_rows = 1;
     eo.max_verify = o.spec_k > 0 ? o.spec_k + 1 : 0;
     eo.n_threads = std::max(o.threads, o.threads_prefill);
+    eo.host_for32 = o.host_for32;
+    eo.fast_math = o.fast_math;
     t0 = now_ms();
     Qwen4Engine eng(model, eo);
     const double engine_ms = now_ms() - t0;
     std::printf("[tritfabric] model %s: mapped + tokenizer in %.0f ms (vocab %d, %zu eog ids), engine %.0f ms "
-                "(state %.0f MiB incl. KV %.0f MiB, workspace %.0f MiB), n_ctx %d, threads %d / prefill %d\n",
+                "(state %.0f MiB incl. KV %.0f MiB, workspace %.0f MiB, for32 %.0f MiB), n_ctx %d, threads %d / prefill %d\n",
                 model_path.c_str(), load_ms, tok.n_vocab(), tok.eog().size(), engine_ms,
                 static_cast<double>(eng.state_bytes()) / 1048576.0, static_cast<double>(eng.state().kv_bytes()) / 1048576.0,
-                static_cast<double>(eng.workspace_bytes()) / 1048576.0, o.n_ctx, o.threads, o.threads_prefill);
+                static_cast<double>(eng.workspace_bytes()) / 1048576.0,
+                static_cast<double>(eng.for32_bytes()) / 1048576.0, o.n_ctx, o.threads, o.threads_prefill);
 
     std::vector<float> last_logits;
     // ---- optional snapshot restore
@@ -215,6 +232,7 @@ int run(const Options& o) {
 
     // ---- prefill
     ProfileStats pprof;
+    pprof.track_qsa_overlap = o.qsa_overlap;
     double prefill_ms = 0;
     if (!prompt.empty()) {
         eng.pool().set_active(o.threads_prefill);

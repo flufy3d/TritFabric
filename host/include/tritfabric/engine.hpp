@@ -27,6 +27,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "tritfabric/bf16_for32.hpp"
 #include "tritfabric/config.hpp"
 #include "tritfabric/fpga_device_iface.hpp"
 #include "tritfabric/gguf_loader.hpp"
@@ -80,6 +81,13 @@ struct EngineOptions {
     int  max_verify = 0;
     int  n_threads = 6;
     bool pin_threads = true;
+    // Host-side lossless FOR-32 BF16 decode packing (~73.5% of raw BF16 bytes, 100% bit-exact).
+    // Packs only host-owned BF16 rows [host_begin, host_end) once at engine construction.
+    bool host_for32 = true;
+    // Opt-in vectorized AVX2 expf (simd::v_expf, ~1.5 ULP max error, same polynomial as llama.cpp
+    // SiLU/Softmax) in HC pre-gate, QSA FA softmax, QSA output gate, and GDN gated norm.
+    // Default false preserves 100% bit-exact oracle parity (rel L2 == 0.0).
+    bool fast_math = false;
     // M5 tensor-parallel seam: nullptr (or a NullCpuBackend) = the host computes every row with
     // fused projection groups. A device backend gets the device slices of each group as
     // descriptors (submit/wait around the host dispatch); epilogues then run after wait().
@@ -129,6 +137,7 @@ public:
     const ForwardTimings& last_timings() const { return timings_; }
     size_t workspace_bytes() const { return ws_.capacity(); }
     size_t state_bytes() const { return state_.bytes(); }
+    size_t for32_bytes() const { return for32_bytes_; }
     ThreadPool& pool() { return pool_; }
     // Direct state access for benchmarks and snapshot tooling (synthetic long-context fills).
     StateCache& state() { return state_; }
@@ -203,6 +212,8 @@ private:
     ForwardTimings timings_;
     int32_t cur_pos0_ = 0;          // position of the current chunk's first token
     ProfileStats* prof_ = nullptr;  // active profiler of the current forward() (or nullptr)
+    const for32::Matrix* find_for32(const TensorView& w) const;
+
     // M5 seam: nullptr unless a device backend owns rows (NullCpuBackend is dropped here)
     accel::AcceleratorBackend* accel_ = nullptr;
     std::unordered_map<const TensorView*, accel::RowSplit> splits_;  // per matrix (device backends only)
@@ -211,6 +222,8 @@ private:
     bool moe_offload_ = false;
     std::vector<uint8_t> moe_on_dev_;  // [max_chunk * 8] 1 = the device computes the slot
     std::vector<float> moe_dev_out_;   // [max_chunk * 8 * N_EMBD] unweighted device expert outputs
+    std::unordered_map<const TensorView*, for32::Matrix> for32_mats_;
+    size_t for32_bytes_ = 0;
 };
 
 }  // namespace tritfabric

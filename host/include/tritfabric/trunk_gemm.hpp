@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <type_traits>
 
+#include "tritfabric/bf16_for32.hpp"
 #include "tritfabric/kernels.hpp"
 #include "tritfabric/tensor_types.hpp"
 
@@ -76,6 +77,8 @@ Acts prepare(ThreadPool* pool, const float* x, int64_t ldx, int64_t n_in, int T,
 struct Sub {
     const uint8_t* w = nullptr;  // row 0 of the matrix ([row_begin, row_end) indexes it)
     float* y = nullptr;          // output: y[t * ldy + r]
+    const for32::Matrix* for32 = nullptr;  // optional lossless FOR-32 packed BF16 (used when n_total == 1)
+    int64_t for32_row0 = 0;                // global row index corresponding to local row 0
 };
 
 struct Job {

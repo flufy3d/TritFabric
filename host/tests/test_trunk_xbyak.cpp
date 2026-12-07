@@ -49,6 +49,7 @@
 #include <string>
 #include <vector>
 
+#include "tritfabric/bf16_for32.hpp"
 #include "tritfabric/config.hpp"
 #include "tritfabric/engine.hpp"
 #include "tritfabric/fpga_device_iface.hpp"
@@ -798,6 +799,154 @@ bool parity_gdn(ThreadPool& pool) {
     ok = check("gdn_decode recurrence output (core)", co, true) && ok;
     ok = check("gdn_decode gated norm (gnorm)", cn, true) && ok;
     ok = check("gdn_decode gnorm Q8_K blocks == quantize_row_q8_K", cq, true) && ok;
+
+    // Batched gdn_recurrence_rows (interleaved stripe-2 fused kernel) vs reference gdn_recurrence_head
+    {
+        constexpr int D = cfg::GDN_STATE;
+        Cmp crs, cro;
+        const int Ts[] = {1, 2, 3, 15, 16, 17, 32, 33, 64};
+        const int nrs[] = {1, 2, 3, 7, 8, 9, 15, 16, 25, 128};
+        for (int T : Ts) {
+            const int64_t qk_ld = 2048 + 37, v_ld = 1024 + 13, gb_ld = 32, out_ld = 512 + 5;
+            std::vector<float> s0(static_cast<size_t>(D) * D);
+            std::vector<float> q(static_cast<size_t>(T) * static_cast<size_t>(qk_ld));
+            std::vector<float> k(static_cast<size_t>(T) * static_cast<size_t>(qk_ld));
+            std::vector<float> v(static_cast<size_t>(T) * static_cast<size_t>(v_ld));
+            std::vector<float> g(static_cast<size_t>(T) * static_cast<size_t>(gb_ld));
+            std::vector<float> eg(g.size()), beta(g.size());
+            for (auto& x : s0) x = 0.25f * rng.gauss();
+            for (auto& x : q) x = 0.25f * rng.gauss();
+            for (auto& x : k) x = 0.25f * rng.gauss();
+            for (auto& x : v) x = 0.25f * rng.gauss();
+            for (int t = 0; t < T; ++t) {
+                g[static_cast<size_t>(t) * static_cast<size_t>(gb_ld)] = -0.01f - 0.4f * rng.uni();
+                eg[static_cast<size_t>(t) * static_cast<size_t>(gb_ld)] =
+                    std::exp(g[static_cast<size_t>(t) * static_cast<size_t>(gb_ld)]);
+                beta[static_cast<size_t>(t) * static_cast<size_t>(gb_ld)] = 0.01f + 0.2f * rng.uni();
+            }
+            std::vector<float> s_ref = s0, o_ref(static_cast<size_t>(T) * static_cast<size_t>(out_ld), -99.0f);
+            kern::gdn_recurrence_head(s_ref.data(), q.data(), k.data(), qk_ld, v.data(), v_ld, g.data(), beta.data(), gb_ld,
+                                      o_ref.data(), out_ld, T);
+            for (int nr : nrs) {
+                std::vector<float> s_got = s0, o_got(o_ref.size(), -99.0f);
+                for (int j0 = 0; j0 < D; j0 += nr) {
+                    const int j1 = std::min(D, j0 + nr);
+                    kern::gdn_recurrence_rows(s_got.data(), q.data(), k.data(), qk_ld, v.data(), v_ld, eg.data(), beta.data(),
+                                              gb_ld, o_got.data(), out_ld, T, j0, j1);
+                }
+                crs.add(s_ref.data(), s_got.data(), s_ref.size());
+                cro.add(o_ref.data(), o_got.data(), o_ref.size());
+            }
+        }
+        ok = check("gdn_recurrence_rows state (9 T x 10 row-splits)", crs, true) && ok;
+        ok = check("gdn_recurrence_rows output (9 T x 10 row-splits)", cro, true) && ok;
+    }
+
+    // Host-side lossless FOR-32 BF16 decode: exhaustive 65,536-value round-trip + gemv/gemv_multi parity (k=0..8)
+    {
+        // 1. Exhaustive round-trip of all 65,536 16-bit BF16 bit patterns (incl. subnormals, +-0, +-Inf, NaNs)
+        std::vector<uint16_t> all16(65536);
+        for (int i = 0; i < 65536; ++i) all16[static_cast<size_t>(i)] = static_cast<uint16_t>(i);
+        const for32::Matrix m_all = for32::pack(all16.data(), 0, 256, 256);
+        std::vector<uint16_t> dec16(65536, 0xBEEF);
+        for32::unpack_rows(m_all, 0, 256, dec16.data());
+        uint64_t rt_bad = 0;
+        for (size_t i = 0; i < 65536; ++i)
+            if (dec16[i] != all16[i]) ++rt_bad;
+        std::printf("  %-58s  %s  (65536 bf16, mismatches %llu)\n", "for32::pack/unpack exhaustive all 65,536 BF16 values",
+                    rt_bad == 0 ? "PASS" : "FAIL", static_cast<unsigned long long>(rt_bad));
+        ok = ok && (rt_bad == 0);
+
+        // 2. Bit-exact gemv and gemv_multi across all widths k = 0..8 and non-zero row_base slices
+        constexpr int64_t M = 64, K = 512;
+        std::vector<uint16_t> w(static_cast<size_t>(M * K));
+        for (int64_t r = 0; r < M; ++r) {
+            for (int64_t b = 0; b < K; b += 32) {
+                const int tk = static_cast<int>((r + b / 32) % 9);  // 0..8
+                const uint32_t base = tk == 8 ? 0u : (95u + static_cast<uint32_t>(rng.next() % 30u));
+                const uint32_t span = tk == 0 ? 0u : ((1u << tk) - 1u);
+                for (int i = 0; i < 32; ++i) {
+                    uint32_t e = base + (span ? static_cast<uint32_t>(rng.next() % (span + 1u)) : 0u);
+                    if (e > 254u) e = 254u;
+                    if (tk == 8 && i == 0) e = 0u;
+                    if (tk == 8 && i == 1) e = 254u;
+                    w[static_cast<size_t>(r * K + b + i)] = static_cast<uint16_t>(
+                        ((rng.next() & 1u) << 15) | (e << 7) | (rng.next() & 0x7Fu));
+                }
+            }
+        }
+        const for32::Matrix m_full = for32::pack(w.data(), 0, M, K);
+        const for32::Matrix m_half = for32::pack(w.data(), 24, M, K);  // non-zero row_base M5 slice
+        Cmp c_gemv, c_multi, c_half;
+        for (int B : {1, 2, 3, 4, 5}) {
+            std::vector<float> x(static_cast<size_t>(B * K)), act(static_cast<size_t>(B * K));
+            for (float& v : x) v = rng.gauss();
+            for (int t = 0; t < B; ++t) xjit::trunk::bf16_act(x.data() + t * K, K, act.data() + t * K, true);
+            std::vector<float> y_ref(static_cast<size_t>(B * M)), y_got(static_cast<size_t>(B * M), -99.0f);
+            xjit::trunk::gemv_multi(GgmlType::BF16, w.data(), K, M, act.data(), static_cast<size_t>(K) * sizeof(float), B,
+                                    y_ref.data(), M);
+            if (B == 1) {
+                for32::gemv(m_full, 0, M, act.data(), y_got.data());
+                c_gemv.add(y_ref.data(), y_got.data(), static_cast<size_t>(M));
+            }
+            std::fill(y_got.begin(), y_got.end(), -99.0f);
+            for32::gemv_multi(m_full, 0, M, act.data(), static_cast<size_t>(K) * sizeof(float), B, y_got.data(), M);
+            c_multi.add(y_ref.data(), y_got.data(), y_ref.size());
+
+            // Non-zero row_base slice [24, 53)
+            constexpr int64_t r0 = 24, r1 = 53;
+            std::vector<float> y_h(static_cast<size_t>(B * M), -99.0f);
+            for32::gemv_multi(m_half, r0, r1, act.data(), static_cast<size_t>(K) * sizeof(float), B, y_h.data() + r0, M);
+            for (int t = 0; t < B; ++t) c_half.add(y_ref.data() + t * M + r0, y_h.data() + t * M + r0, static_cast<size_t>(r1 - r0));
+        }
+        ok = check("for32::gemv (k=0..8) == xjit::trunk::gemv(BF16)", c_gemv, true) && ok;
+        ok = check("for32::gemv_multi (B=1..5, k=0..8) == gemv_multi(BF16)", c_multi, true) && ok;
+        ok = check("for32::gemv_multi non-zero row_base slice [24, 53)", c_half, true) && ok;
+    }
+
+    // Opt-in --fast-math vectorized expf accuracy vs bit-exact scalar UCRT path (rel L2 < 1e-6, 0 NaNs)
+    {
+        constexpr int E = 2048, HC = 4;
+        std::vector<float> xn(E * HC), gate(E * HC), m_ref(E), m_fm(E);
+        for (float& v : xn) v = rng.gauss();
+        for (float& v : gate) v = 4.0f * rng.gauss();
+        kern::hc_pre_gated_range(xn.data(), gate.data(), m_ref.data(), E, HC, 0.25f, 0, E, false);
+        kern::hc_pre_gated_range(xn.data(), gate.data(), m_fm.data(), E, HC, 0.25f, 0, E, true);
+        Cmp c_hc;
+        c_hc.add(m_ref.data(), m_fm.data(), E);
+        const bool hc_ok = c_hc.rel_l2() < 1e-6;
+        std::printf("  %-58s  %s  (rel L2 %.3e)\n", "hc_pre_gated_range fast_math vs exact",
+                    hc_ok ? "PASS" : "FAIL", c_hc.rel_l2());
+        ok = ok && hc_ok;
+
+        std::vector<float> a_ref(4096), a_fm(4096), ag(4096);
+        for (size_t i = 0; i < 4096; ++i) {
+            a_ref[i] = a_fm[i] = rng.gauss();
+            ag[i] = 4.0f * rng.gauss();
+        }
+        kern::mul_sigmoid_vec(a_ref.data(), ag.data(), 4096, false);
+        kern::mul_sigmoid_vec(a_fm.data(), ag.data(), 4096, true);
+        Cmp c_ms;
+        c_ms.add(a_ref.data(), a_fm.data(), 4096);
+        const bool ms_ok = c_ms.rel_l2() < 1e-6;
+        std::printf("  %-58s  %s  (rel L2 %.3e)\n", "mul_sigmoid_vec fast_math vs exact",
+                    ms_ok ? "PASS" : "FAIL", c_ms.rel_l2());
+        ok = ok && ms_ok;
+
+        constexpr int NH = 32, HD = 128;
+        std::vector<float> gx(NH * HD), gz(NH * HD), gw(HD), gy_ref(NH * HD), gy_fm(NH * HD);
+        for (float& v : gx) v = rng.gauss();
+        for (float& v : gz) v = 4.0f * rng.gauss();
+        for (float& v : gw) v = 1.0f + 0.2f * rng.gauss();
+        kern::gdn_gated_norm(gx.data(), gz.data(), gw.data(), gy_ref.data(), NH, HD, 1e-6f, false);
+        kern::gdn_gated_norm(gx.data(), gz.data(), gw.data(), gy_fm.data(), NH, HD, 1e-6f, true);
+        Cmp c_gn;
+        c_gn.add(gy_ref.data(), gy_fm.data(), NH * HD);
+        const bool gn_ok = c_gn.rel_l2() < 1e-6;
+        std::printf("  %-58s  %s  (rel L2 %.3e)\n", "gdn_gated_norm fast_math vs exact",
+                    gn_ok ? "PASS" : "FAIL", c_gn.rel_l2());
+        ok = ok && gn_ok;
+    }
     return ok;
 }
 

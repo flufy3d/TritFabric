@@ -50,6 +50,20 @@ void swiglu_vec(const float* g, const float* u, float* y, int n) {
     for (; i < n; ++i) y[i] = silu_scalar(g[i]) * u[i];
 }
 
+void mul_sigmoid_vec(float* x, const float* gate, int n, bool fast_math) {
+    int i = 0;
+    if (fast_math) {
+        const __m256 one = _mm256_set1_ps(1.0f);
+        const __m256 zero = _mm256_setzero_ps();
+        for (; i + 8 <= n; i += 8) {
+            const __m256 gv = _mm256_loadu_ps(gate + i);
+            const __m256 sig = _mm256_div_ps(one, _mm256_add_ps(one, simd::v_expf(_mm256_sub_ps(zero, gv))));
+            _mm256_storeu_ps(x + i, _mm256_mul_ps(_mm256_loadu_ps(x + i), sig));
+        }
+    }
+    for (; i < n; ++i) x[i] = x[i] * sigmoid_scalar(gate[i]);
+}
+
 float softplus_scalar(float x) { return (x > 20.0f) ? x : std::log1p(std::exp(x)); }
 
 void softmax_vec(const float* x, float* y, int n) {
@@ -220,22 +234,36 @@ void hc_norm_apply(const float* x, const float* scale, const float* w, float* y,
 }
 
 void hc_pre_gated_range(const float* xn, const float* gate, float* mixed, int n_embd, int hc, float scale, int i0,
-                        int i1) {
+                        int i1, bool fast_math) {
     constexpr int kMaxHc = 8;
     const __m256 one = _mm256_set1_ps(1.0f);
     const __m256 vs = _mm256_set1_ps(scale);
     int i = i0;
-    for (; i + 8 <= i1; i += 8) {
-        // sigmoid(g) = 1 / (1 + expf(-g)): the expf calls stay scalar (UCRT, oracle-identical)
-        alignas(32) float e[kMaxHc][8];
-        for (int s = 0; s < hc; ++s)
-            for (int k = 0; k < 8; ++k) e[s][k] = std::exp(-gate[s * n_embd + i + k]);
-        __m256 sum = _mm256_setzero_ps();
-        for (int s = 0; s < hc; ++s) {
-            const __m256 wv = _mm256_div_ps(one, _mm256_add_ps(one, _mm256_load_ps(e[s])));
-            sum = _mm256_add_ps(sum, _mm256_mul_ps(_mm256_loadu_ps(xn + s * n_embd + i), wv));
+    if (fast_math) {
+        const __m256 zero = _mm256_setzero_ps();
+        for (; i + 8 <= i1; i += 8) {
+            __m256 sum = _mm256_setzero_ps();
+            for (int s = 0; s < hc; ++s) {
+                const __m256 gv = _mm256_loadu_ps(gate + s * n_embd + i);
+                const __m256 ev = simd::v_expf(_mm256_sub_ps(zero, gv));
+                const __m256 wv = _mm256_div_ps(one, _mm256_add_ps(one, ev));
+                sum = _mm256_add_ps(sum, _mm256_mul_ps(_mm256_loadu_ps(xn + s * n_embd + i), wv));
+            }
+            _mm256_storeu_ps(mixed + i, _mm256_mul_ps(vs, sum));
         }
-        _mm256_storeu_ps(mixed + i, _mm256_mul_ps(vs, sum));
+    } else {
+        for (; i + 8 <= i1; i += 8) {
+            // sigmoid(g) = 1 / (1 + expf(-g)): the expf calls stay scalar (UCRT, oracle-identical)
+            alignas(32) float e[kMaxHc][8];
+            for (int s = 0; s < hc; ++s)
+                for (int k = 0; k < 8; ++k) e[s][k] = std::exp(-gate[s * n_embd + i + k]);
+            __m256 sum = _mm256_setzero_ps();
+            for (int s = 0; s < hc; ++s) {
+                const __m256 wv = _mm256_div_ps(one, _mm256_add_ps(one, _mm256_load_ps(e[s])));
+                sum = _mm256_add_ps(sum, _mm256_mul_ps(_mm256_loadu_ps(xn + s * n_embd + i), wv));
+            }
+            _mm256_storeu_ps(mixed + i, _mm256_mul_ps(vs, sum));
+        }
     }
     for (; i < i1; ++i) {
         float sum = 0.0f;

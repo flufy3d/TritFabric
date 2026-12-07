@@ -66,6 +66,8 @@ struct Options {
     int prefill = 0;       // tokens of the profiled cold prefill (0 = skip)
     int chunk = 512;       // its ubatch
     int prefill_reps = 2;
+    bool host_for32 = true;
+    bool fast_math = false;
 };
 
 constexpr int kPre = 16;  // real prefill length (multiple of the pool size 4)
@@ -339,6 +341,10 @@ bool parse_args(int argc, char** argv, Options& o) {
             o.chunk = std::atoi(v);
         } else if (a == "--prefill-reps" && (v = next())) {
             o.prefill_reps = std::atoi(v);
+        } else if (a == "--no-for32") {
+            o.host_for32 = false;
+        } else if (a == "--fast-math") {
+            o.fast_math = true;
         } else {
             std::fprintf(stderr, "bad argument %s\n", a.c_str());
             return false;
@@ -398,7 +404,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr,
                      "usage: bench_decode_profile [--model PATH] [--ctx 2048,8192,...] [--steps 32] [--reps 3]"
                      " [--warmup 8] [--threads 6] [--seed N] [--csv FILE] [--priority high|normal]"
-                     " [--prefill N] [--chunk 512] [--prefill-reps 2]\n");
+                     " [--prefill N] [--chunk 512] [--prefill-reps 2] [--no-for32] [--fast-math]\n");
         return 2;
     }
     std::setvbuf(stdout, nullptr, _IOLBF, 1 << 16);
@@ -415,12 +421,17 @@ int main(int argc, char** argv) {
         eo.max_chunk = opt.prefill > 0 ? std::max(kPre, opt.chunk) : kPre;
         eo.max_logit_rows = 1;
         eo.n_threads = opt.threads;
+        eo.host_for32 = opt.host_for32;
+        eo.fast_math = opt.fast_math;
+        const double te = now_ms();
         Qwen4Engine eng(model, eo);
-        std::printf("engine: max_ctx %d, threads %d, workspace %.1f MiB, state %.1f MiB (KV %.1f MiB), QPC %.3f MHz,"
-                    " priority %s\n",
+        std::printf("engine: max_ctx %d, threads %d, workspace %.1f MiB, state %.1f MiB (KV %.1f MiB), "
+                    "for32 %.1f MiB (init %.0f ms), fast_math %s, QPC %.3f MHz, priority %s\n",
                     eo.max_ctx, eo.n_threads, static_cast<double>(eng.workspace_bytes()) / 1048576.0,
                     static_cast<double>(eng.state_bytes()) / 1048576.0,
-                    static_cast<double>(eng.state().kv_bytes()) / 1048576.0, static_cast<double>(qpc_freq()) / 1e6,
+                    static_cast<double>(eng.state().kv_bytes()) / 1048576.0,
+                    static_cast<double>(eng.for32_bytes()) / 1048576.0, now_ms() - te,
+                    eo.fast_math ? "on" : "off", static_cast<double>(qpc_freq()) / 1e6,
                     opt.high_priority ? "high" : "normal");
 
         std::vector<int32_t> prompt(kPre);

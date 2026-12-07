@@ -92,6 +92,7 @@ add_library(tritfabric_core STATIC
     src/kernels/norm_rope_hc.cpp
     src/kernels/gdn_f32.cpp
     src/kernels/qsa_sparse_fa.cpp
+    src/kernels/bf16_for32.cpp
     # WP-1.3b Xbyak PTQ1_0 microkernels (header-only Xbyak, still no llama/ggml linkage) + routed MoE
     src/xbyak/ptq1_jit.cpp
     src/moe_ptq1.cpp

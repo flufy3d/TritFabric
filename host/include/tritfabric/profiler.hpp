@@ -98,6 +98,14 @@ struct ProfileStats {
     uint64_t qsa_selects = 0;        // Top-K selections performed
     uint64_t qsa_topk_fallbacks = 0; // selections that needed the exact partial_sort replay
 
+    // Optional prefill QSA pool-overlap probe (zero cost when false; runs outside timed scopes)
+    bool track_qsa_overlap = false;
+    double   qsa_jaccard_sum = 0.0;  // sum of adjacent-token Top-K pool Jaccard ratios
+    uint64_t qsa_jaccard_pairs = 0;  // number of sparse adjacent token pairs (nv > TOPK_POOLS)
+    uint64_t qsa_w16_refs = 0, qsa_w16_uniq = 0;  // pool references vs unique pools per 16-tok window
+    uint64_t qsa_w32_refs = 0, qsa_w32_uniq = 0;  // per 32-tok window
+    uint64_t qsa_w64_refs = 0, qsa_w64_uniq = 0;  // per 64-tok window
+
     void reset() noexcept { *this = ProfileStats{}; }
     void add_bytes(uint64_t n) noexcept { bytes[static_cast<int>(cur)] += n; }
 
