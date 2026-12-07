@@ -14,6 +14,8 @@ option(TRITFABRIC_ENABLE_ASAN "Enable AddressSanitizer" OFF)
 set(TRITFABRIC_LLAMA_DIR "E:/Projects/llama.cpp" CACHE PATH "External llama.cpp oracle checkout")
 set(TRITFABRIC_LLAMA_BUILD_DIR "E:/Projects/llama.cpp/build-tf-qsa" CACHE PATH "External llama.cpp build dir")
 option(TRITFABRIC_BUILD_ORACLE_TOOLS "Build oracle/hotness extraction tools linked against llama.dll" ON)
+option(TRITFABRIC_BUILD_FPGA_TOOLS "Build FPGA 1768 Hardware Lab probe/driver tools" ON)
+set(TRITFABRIC_LAB_DIR "E:/Projects/MS-FPGA1768-Hardware-Lab" CACHE PATH "External MS-FPGA1768-Hardware-Lab checkout")
 
 set(TRITFABRIC_XBYAK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/xbyak")
 
@@ -244,6 +246,19 @@ if (TRITFABRIC_BUILD_ORACLE_TOOLS)
     )
 endif()
 
+if (TRITFABRIC_BUILD_FPGA_TOOLS AND EXISTS "${TRITFABRIC_LAB_DIR}/projects/02_pcie_pio/driver/pcie_bar.h")
+    add_executable(fpga_wp20_probe
+        tools/fpga_wp20_probe.cpp
+    )
+    target_include_directories(fpga_wp20_probe SYSTEM PRIVATE
+        "${TRITFABRIC_LAB_DIR}/projects/02_pcie_pio/driver"
+    )
+    target_link_libraries(fpga_wp20_probe PRIVATE
+        tritfabric_compile_opts
+        setupapi
+    )
+endif()
+
 # WP-1.4 PGO: the profile is trained on tritfabric_core + bench_decode_profile + tritfabric only.
 # Every other executable's `main` shares its name with the two profiled `main` records but not
 # their CFG hash, so clang reports "1 function has mismatched data" once per such TU. Silence
@@ -255,6 +270,9 @@ if (TRITFABRIC_PGO_USE AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
         test_trunk_xbyak bench_qsa_kernels test_snapshot_and_spec)
     if (TRITFABRIC_BUILD_ORACLE_TOOLS)
         list(APPEND _tf_pgo_untrained oracle_dumper)
+    endif()
+    if (TARGET fpga_wp20_probe)
+        list(APPEND _tf_pgo_untrained fpga_wp20_probe)
     endif()
     foreach(_t IN LISTS _tf_pgo_untrained)
         target_compile_options(${_t} PRIVATE -Wno-profile-instr-out-of-date)
