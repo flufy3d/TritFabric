@@ -42,7 +42,8 @@ struct ActView {
 // The group's input in every format (unused formats stay empty).
 struct Acts {
     int T = 0;          // rows (tokens) in this call
-    int n_total = 1;    // tokens of the oracle ubatch these rows belong to
+    int n_total = 1;    // tokens of the oracle ubatch these rows belong to (n_total == 1 with
+                        // T > 1: decode numerics per row, see Qwen4Engine::verify)
     int t_off = 0;      // global index of row 0 inside that ubatch
     int64_t n_in = 0;
     const float* src = nullptr;  // the f32 input (device descriptors ship it over PCIe)

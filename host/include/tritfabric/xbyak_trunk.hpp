@@ -77,6 +77,17 @@ void gemm(GgmlType type, const void* w, int64_t n_in, int64_t n_rows, int64_t n_
 // Bytes per activation row in the format gemv / gemm expect for `type`.
 size_t act_row_bytes(GgmlType type, int64_t n_in);
 
+// ---- decode numerics for several tokens (WP-1.5 speculative verify) ------------------------
+// y[t * ldy + r] = W[r, :] . x_t for r in [0, n_rows), t in [0, n_tok), with exactly gemv()'s
+// arithmetic for every token (activations in gemv's format: Q8_K, lane-paired bf16-as-f32, f32;
+// act_ld bytes apart), while the weights stream from memory once per call instead of once per
+// token: Q4_K / Q6_K run gemm()'s gemv-order kernels (4 rows x 2 tokens; a 1-token ubatch never
+// takes the repack-gemm or tiled path), BF16 / F32 a 1-row x 2-token vec_dot kernel (the row is
+// re-read from L1 for further token pairs). A software prefetch stream runs one row group ahead
+// and continues into pf_next (the caller's next range) like gemv's.
+void gemv_multi(GgmlType type, const void* w, int64_t n_in, int64_t n_rows, const void* act, size_t act_ld, int n_tok,
+                float* y, int64_t ldy, const void* pf_next = nullptr);
+
 // ---- options (benchmarks / sweeps); defaults = best measured ------------------------------
 struct Options {
     int pf_bytes = 4096;  // software prefetch distance ahead of the current tile (0 = off)

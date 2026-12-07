@@ -38,7 +38,12 @@ public:
     ThreadPool(const ThreadPool&) = delete;
     ThreadPool& operator=(const ThreadPool&) = delete;
 
-    int n_threads() const { return n_threads_; }
+    // Threads a default dispatch (active = 0) runs on; set_active() lowers it at run time (e.g. a
+    // different decode / prefill thread count) without re-creating the pool. max_threads() is the
+    // size the pool (and every per-thread buffer sized from it at construction) was built with.
+    int n_threads() const { return n_active_; }
+    int max_threads() const { return n_threads_; }
+    void set_active(int n) { n_active_ = n <= 0 || n > n_threads_ ? n_threads_ : n; }
     int n_physical_cores() const { return n_cores_; }
     void set_spin_us(int us);
 
@@ -73,7 +78,7 @@ private:
     static constexpr uint64_t kStopBit = 1ull << 63;
 
     int clamp_active(int active) const {
-        return active <= 0 || active > n_threads_ ? n_threads_ : active;
+        return active <= 0 || active > n_active_ ? n_active_ : active;
     }
     void dispatch(int64_t n_items, int active, void* ctx, Trampoline call);
     void worker_main(int tid);
@@ -81,6 +86,7 @@ private:
     void run_slice(int tid, int active);
 
     int n_threads_ = 1;
+    int n_active_ = 1;
     int n_cores_ = 1;
 
     // Hot, read-mostly control word (gen | active << 32 | stop).

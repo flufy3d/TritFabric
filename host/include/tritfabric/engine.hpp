@@ -14,7 +14,9 @@
 //     and the M5 50/50 host/FPGA row split (EngineOptions::accel, fpga_device_iface.hpp) — each
 //     matrix's host rows are [host_begin, host_end), the device slice goes out as a descriptor;
 //   * OracleHook exposes every intermediate tensor (zero cost when nullptr);
-//   * ProfileStats (profiler.hpp) times every op bucket with QPC (zero cost when nullptr).
+//   * ProfileStats (profiler.hpp) times every op bucket with QPC (zero cost when nullptr);
+//   * WP-1.5 speculative verification (verify / accept): B tokens with B = 1 numerics per row and
+//     an exact rollback of the recurrent state (shadow GDN bank + conv / PLE replay).
 #pragma once
 
 #include <array>
@@ -71,6 +73,10 @@ struct EngineOptions {
     int  max_ctx = 4096;       // KV / indexer capacity in tokens (multiple of 4)
     int  max_chunk = 512;      // tokens per internal ubatch (llama.cpp n_ubatch)
     int  max_logit_rows = 1;   // logits rows forward() can return at once
+    // WP-1.5 speculative verification: largest verify batch B = K + 1 (0 = verify() disabled).
+    // Enables the 60 MiB shadow GDN bank and ~8 MiB of rollback scratch; max_logit_rows is
+    // raised to at least max_verify.
+    int  max_verify = 0;
     int  n_threads = 6;
     bool pin_threads = true;
     // M5 tensor-parallel seam: nullptr (or a NullCpuBackend) = the host computes every row with
@@ -99,6 +105,23 @@ public:
     std::span<const float> forward(std::span<const int32_t> tokens, int32_t pos0, bool compute_all_logits = false,
                                    const OracleHook* hook = nullptr, ProfileStats* prof = nullptr);
 
+    // ---- WP-1.5 speculative decoding ------------------------------------------------------
+    // Runs B = tokens.size() (1 <= B <= max_verify) tokens at pos0 = n_past() and returns the
+    // logits of every row (B * N_VOCAB). Unlike forward(), every kernel runs the B = 1 decode
+    // numerics per token (trunk / lm_head weights are still streamed once per batch), so row i is
+    // bit-identical to the logits a B = 1 forward() of tokens[0..i] would return, and the state
+    // after the batch is bit-identical to B sequential B = 1 steps. The batch stays pending until
+    // accept().
+    std::span<const float> verify(std::span<const int32_t> tokens, ProfileStats* prof = nullptr);
+    // Keeps the first n_keep (1 <= n_keep <= B) tokens of the pending verify batch. n_keep == B
+    // costs nothing; otherwise the pre-batch GDN states (shadow bank), conv4 and PLE histories
+    // are restored and only the kept tokens' recurrences are replayed from inputs saved during
+    // the batch (no weight GEMV runs again). Afterwards n_past() == pos0 + n_keep and the state is
+    // bit-identical to n_keep B = 1 steps.
+    void accept(int n_keep, ProfileStats* prof = nullptr);
+    bool verify_pending() const;
+    double last_rollback_ms() const { return rollback_ms_; }
+
     void reset();
     int32_t n_past() const { return state_.n_past(); }
     const EngineOptions& options() const { return opt_; }
@@ -115,7 +138,8 @@ public:
 
 private:
     struct Buffers;
-    struct Group;  // one fused projection group (jobs + device descriptors + epilogue ranges)
+    struct Group;
+    struct Verify;  // WP-1.5 rollback inputs of the pending verify batch  // one fused projection group (jobs + device descriptors + epilogue ranges)
 
     void forward_chunk(const int32_t* tokens, int T, int32_t pos0, int n_out, float* logits_out, const OracleHook* hook);
 
@@ -144,6 +168,11 @@ private:
     void combine_rows(int T, const float* blk, int64_t r0, int64_t r1);  // fused hc_combine slice
     void ple_block(int T, const LayerWeights& lw);
     void gdn_layer(int T, int il, bool fuse_combine);
+    // gates + conv4 (+ state update) + L2 norm + recurrence of T tokens (batched form). qkv: rows of
+    // the q|k|v conv channels (ldq floats apart), ba: beta|alpha rows (ldba apart). S_out == nullptr
+    // updates the active GDN state in place; otherwise the result goes to S_out (verify ping-pong).
+    void gdn_core(int T, int g, const LayerWeights& lw, const float* qkv, int64_t ldq, const float* ba, int64_t ldba,
+                  float* S_out);
     void qsa_layer(int T, int32_t pos0, int il, const OracleHook* hook, bool fuse_combine);
     void qsa_index_select(int T, int32_t pos0, int qsa_layer, int n_pool);  // scores + exact Top-K -> kv_rows
     void qsa_sparse_fa(int T, int qsa_layer);                               // GQA-8 compact-row Q8_0 FA
@@ -164,6 +193,9 @@ private:
     std::unique_ptr<Buffers> b_;
     std::array<moe::ExpertSet, cfg::N_LAYERS> experts_{};  // routed PTQ1_0 experts per layer
     std::unique_ptr<moe::RoutedMoe> moe_;                  // WP-1.3b Xbyak routed-expert MoE
+    std::unique_ptr<Verify> v_;     // WP-1.5 (max_verify > 0)
+    bool decode_numerics_ = false;  // inside verify(): B = 1 kernel numerics for every row
+    double rollback_ms_ = 0;
     ForwardTimings timings_;
     int32_t cur_pos0_ = 0;          // position of the current chunk's first token
     ProfileStats* prof_ = nullptr;  // active profiler of the current forward() (or nullptr)

@@ -98,6 +98,9 @@ add_library(tritfabric_core STATIC
     src/xbyak/q4k_q6k_jit.cpp
     src/xbyak/trunk_jit.cpp
     src/trunk_gemm.cpp
+    # WP-1.5 prefix snapshot (state_cache.cpp), n-gram speculative decoding, standalone BPE tokenizer
+    src/speculative.cpp
+    src/tokenizer.cpp
 )
 target_link_libraries(tritfabric_core PUBLIC tritfabric_compile_opts)
 if (WIN32)
@@ -181,6 +184,48 @@ target_compile_definitions(bench_decode_profile PRIVATE "TRITFABRIC_MODEL_GGUF=\
 add_test(NAME bench_decode_profile_smoke
     COMMAND bench_decode_profile --model "${TRITFABRIC_MODEL_GGUF}" --ctx 2048 --steps 4 --reps 1 --warmup 1)
 set_tests_properties(bench_decode_profile_smoke PROPERTIES TIMEOUT 1800 LABELS bench)
+
+# WP-1.5 standalone CLI (tokenizer + prefill + snapshot + B = 1 / n-gram speculative greedy decode)
+add_executable(tritfabric
+    src/main.cpp
+)
+target_link_libraries(tritfabric PRIVATE tritfabric_core)
+if (WIN32)
+    target_link_libraries(tritfabric PRIVATE psapi)
+endif()
+target_compile_definitions(tritfabric PRIVATE "TRITFABRIC_MODEL_GGUF=\"${TRITFABRIC_MODEL_GGUF}\"")
+
+# WP-1.5 tokenizer parity, prefix snapshot round trip and B = 4 n-gram speculative losslessness
+set(TRITFABRIC_PROMPTS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../runs/m2b-prompts"
+    CACHE PATH "Prompt texts (runs/m2b-prompts) matching the oracle manifests")
+set(TRITFABRIC_SNAPSHOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../runs/snapshots"
+    CACHE PATH "Where the WP-1.5 tests write TFSS snapshots")
+add_executable(test_snapshot_and_spec
+    tests/test_snapshot_and_spec.cpp
+)
+target_link_libraries(test_snapshot_and_spec PRIVATE tritfabric_core)
+if (WIN32)
+    target_link_libraries(test_snapshot_and_spec PRIVATE psapi)
+endif()
+target_compile_definitions(test_snapshot_and_spec PRIVATE
+    "TRITFABRIC_MODEL_GGUF=\"${TRITFABRIC_MODEL_GGUF}\""
+    "TRITFABRIC_ORACLE_ROOT=\"${TRITFABRIC_ORACLE_ROOT}\""
+    "TRITFABRIC_PROMPTS_DIR=\"${TRITFABRIC_PROMPTS_DIR}\""
+    "TRITFABRIC_SNAPSHOT_DIR=\"${TRITFABRIC_SNAPSHOT_DIR}\""
+)
+add_test(NAME tokenizer_parity COMMAND test_snapshot_and_spec --only tokenizer)
+add_test(NAME snapshot_and_spec COMMAND test_snapshot_and_spec)
+set_tests_properties(tokenizer_parity PROPERTIES TIMEOUT 600)
+set_tests_properties(snapshot_and_spec PROPERTIES TIMEOUT 7200 LABELS long)
+# CLI smoke: prefill + snapshot save + speculative decode, then snapshot load + B = 1 decode
+add_test(NAME cli_spec_snapshot_save
+    COMMAND tritfabric --model "${TRITFABRIC_MODEL_GGUF}" --prompt-file "${TRITFABRIC_PROMPTS_DIR}/short.txt"
+            --n-ctx 512 --n-gen 16 --spec-ngram 3 --no-stop --snapshot-save "${TRITFABRIC_SNAPSHOT_DIR}/cli_short.tfss")
+add_test(NAME cli_snapshot_load
+    COMMAND tritfabric --model "${TRITFABRIC_MODEL_GGUF}" --snapshot-load "${TRITFABRIC_SNAPSHOT_DIR}/cli_short.tfss"
+            --n-ctx 512 --n-gen 16 --no-stop --profile)
+set_tests_properties(cli_spec_snapshot_save cli_snapshot_load PROPERTIES TIMEOUT 900)
+set_tests_properties(cli_snapshot_load PROPERTIES DEPENDS cli_spec_snapshot_save)
 
 # WP-0.2b / WP-0.3 oracle + expert-hotness extraction tool (links the external llama.cpp oracle build)
 if (TRITFABRIC_BUILD_ORACLE_TOOLS)

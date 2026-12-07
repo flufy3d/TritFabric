@@ -275,6 +275,31 @@ struct Qwen4Engine::Group {
     bool post_epi = false;  // epilogues run after the dispatch (device slices, mixed-type pairs)
 };
 
+// WP-1.5: everything accept() needs to rebuild the recurrent state after n_keep < B tokens of a
+// verify batch — the pre-batch conv4 / PLE histories and the per-token inputs of the recurrences
+// (the pre-batch GDN states themselves stay in the shadow bank).
+struct Qwen4Engine::Verify {
+    int Bmax = 0;
+    Workspace mem;
+    float* qkv = nullptr;    // [N_GDN][Bmax][CONV_CH]  q|k|v conv inputs
+    float* ba = nullptr;     // [N_GDN][Bmax][2 * GDN_HV] beta|alpha logits
+    float* conv0 = nullptr;  // [N_GDN][3 * CONV_CH]   conv4 histories before the batch
+    float* ple0 = nullptr;   // [9 * HCD]              PLE conv history before the batch
+    float* pnorm = nullptr;  // [Bmax][HCD]            PLE conv inputs
+    int32_t pos0 = 0;
+    int T = 0;               // pending batch size (0 = none)
+
+    void carve(Carver& c) {
+        const size_t B = static_cast<size_t>(Bmax);
+        const size_t G = static_cast<size_t>(cfg::N_GDN_LAYERS);
+        qkv = c.take<float>(G * B * CONV_CH);
+        ba = c.take<float>(G * B * 2 * GDN_HV);
+        conv0 = c.take<float>(G * StateCache::kGdnConvFloats);
+        ple0 = c.take<float>(StateCache::kPleHistFloats);
+        pnorm = c.take<float>(B * HCD);
+    }
+};
+
 // ---------------------------------------------------------------------------
 // Engine lifecycle
 // ---------------------------------------------------------------------------
@@ -285,10 +310,13 @@ Qwen4Engine::Qwen4Engine(const Qwen4Model& model, const EngineOptions& opt)
       pool_(ThreadPoolOptions{opt.n_threads, 2000, opt.pin_threads}),
       state_(opt.max_ctx),
       b_(std::make_unique<Buffers>()) {
-    if (opt.max_chunk < 1 || opt.max_logit_rows < 1) throw std::invalid_argument("Qwen4Engine: bad options");
+    if (opt.max_chunk < 1 || opt.max_logit_rows < 1 || opt.max_verify < 0)
+        throw std::invalid_argument("Qwen4Engine: bad options");
+    if (opt.max_verify > opt.max_chunk) throw std::invalid_argument("Qwen4Engine: max_verify exceeds max_chunk");
+    opt_.max_logit_rows = std::max(opt_.max_logit_rows, opt_.max_verify);
     Buffers& b = *b_;
     b.Tmax = opt.max_chunk;
-    b.n_rows_out = std::max(1, opt.max_logit_rows);
+    b.n_rows_out = std::max(1, opt_.max_logit_rows);
     b.max_pools = opt.max_ctx / KPOOL;
     b.n_pool_pad_max = kpool_pad(b.max_pools);
     b.n_threads = pool_.n_threads();
@@ -307,6 +335,20 @@ Qwen4Engine::Qwen4Engine(const Qwen4Model& model, const EngineOptions& opt)
         experts_[static_cast<size_t>(il)] = moe::expert_set(*lw.ffn_gate_exps, *lw.ffn_up_exps, *lw.ffn_down_exps);
     }
     moe_ = std::make_unique<moe::RoutedMoe>(b.Tmax, b.n_threads);
+
+    if (opt.max_verify > 0) {
+        v_ = std::make_unique<Verify>();
+        v_->Bmax = opt.max_verify;
+        Carver vm;
+        v_->carve(vm);
+        v_->mem = Workspace(vm.off + 4 * kCacheLine);
+        v_->mem.prefault();
+        Carver vr;
+        vr.base = v_->mem.base();
+        v_->carve(vr);
+        v_->mem.alloc_bytes(vr.off);
+        state_.enable_gdn_shadow();
+    }
 
     // M5 seam: a device backend plans its row share of every trunk / lm_head matrix once
     if (opt.accel && !opt.accel->is_null()) {
@@ -341,7 +383,12 @@ Qwen4Engine::Qwen4Engine(const Qwen4Model& model, const EngineOptions& opt)
 
 Qwen4Engine::~Qwen4Engine() = default;
 
-void Qwen4Engine::reset() { state_.clear(); }
+void Qwen4Engine::reset() {
+    state_.clear();
+    if (v_) v_->T = 0;
+}
+
+bool Qwen4Engine::verify_pending() const { return v_ && v_->T != 0; }
 
 const accel::RowSplit& Qwen4Engine::split_of(const TensorView& w) const {
     static thread_local accel::RowSplit full;
@@ -383,7 +430,8 @@ void Qwen4Engine::emit(const OracleHook* hook, const char* name, const void* dat
 
 trunk::Acts Qwen4Engine::prepare(const float* x, int64_t ldx, int64_t n_in, int T, unsigned need) {
     // the ubatch of every group is the current chunk (T rows, starting at its first token)
-    return trunk::prepare(&pool_, x, ldx, n_in, T, T, 0, need, b_->act);
+    // decode numerics (verify): every row is its own B = 1 ubatch (n_total = 1)
+    return trunk::prepare(&pool_, x, ldx, n_in, T, decode_numerics_ ? 1 : T, 0, need, b_->act);
 }
 
 void Qwen4Engine::add_matrix(Group& g, const TensorView& w, const trunk::Acts& a, float* y, int64_t ldy, int epi_tag) {
@@ -509,6 +557,7 @@ std::span<const float> Qwen4Engine::forward(std::span<const int32_t> tokens, int
         throw std::invalid_argument("Qwen4Engine::forward: pos0 " + std::to_string(pos0) + " != n_past " +
                                     std::to_string(state_.n_past()));
     if (pos0 + n > opt_.max_ctx) throw std::length_error("Qwen4Engine::forward: context overflow");
+    if (verify_pending()) throw std::logic_error("Qwen4Engine::forward: a verify batch is pending (call accept first)");
     if (compute_all_logits && n > opt_.max_logit_rows)
         throw std::length_error("Qwen4Engine::forward: more logit rows than max_logit_rows");
     for (int i = 0; i < n; ++i)
@@ -801,6 +850,10 @@ void Qwen4Engine::ple_block(int T, const LayerWeights& lw) {
         float* pn = b.pnorm + static_cast<size_t>(t) * HCD;
         for (int s = 0; s < HC; ++s) kern::rms_norm_mul(gated + s * E, nc + s * E, pn + s * E, E, EPS);
     });
+    if (decode_numerics_) {  // verify: PLE history before the batch + the conv inputs (rollback)
+        std::memcpy(v_->ple0, state_.ple_hist(), static_cast<size_t>(StateCache::kPleHistFloats) * sizeof(float));
+        std::memcpy(v_->pnorm, b.pnorm, static_cast<size_t>(T) * HCD * sizeof(float));
+    }
     kern::ple_dilated_conv_silu(b.pnorm, T, state_.ple_hist(), lw.ple_conv1d->as<uint16_t>(), b.pconv, HCD, &pool_);
     par_tokens(T, [&](int t) {
         float* r = b.res + static_cast<size_t>(t) * HCD;
@@ -831,7 +884,8 @@ void Qwen4Engine::gdn_layer(int T, int il, bool fuse_combine) {
     }
 
     const bool out_q8k = trunk::act_need(lw.ssm_out->type) == trunk::kNeedQ8K;
-    const bool decode = T == 1 && out_q8k;
+    // verify batches (decode_numerics_) always take the batched path: it writes the shadow bank
+    const bool decode = T == 1 && out_q8k && !decode_numerics_;
     {
         TF_PROF(prof_, gdn_recurrence);
         if (prof_)  // f32 state and conv history: read + written once per chunk
@@ -855,43 +909,22 @@ void Qwen4Engine::gdn_layer(int T, int il, bool fuse_combine) {
             d.eps = EPS;
             kern::gdn_decode(pool_, d);
         } else {
-            const float* dt = lw.ssm_dt_bias->as<float>();
-            const float* A = lw.ssm_a->as<float>();
-            for (int t = 0; t < T; ++t) {
-                const float* ba = b.ba + static_cast<size_t>(t) * 2 * GDN_HV;
-                for (int h = 0; h < GDN_HV; ++h) {
-                    b.g_beta[t * GDN_HV + h] = kern::sigmoid_scalar(ba[h]);
-                    const float alpha_biased = ba[GDN_HV + h] + dt[h];
-                    b.g_gate[t * GDN_HV + h] = kern::softplus_scalar(alpha_biased) * A[h];
-                    b.g_eg[t * GDN_HV + h] = std::exp(b.g_gate[t * GDN_HV + h]);  // per token, as the head kernel
+            float* s_out = nullptr;
+            if (decode_numerics_) {
+                // verify: keep the pre-batch state in the active bank (the batch writes the shadow
+                // bank) and save the conv history + per-token inputs for a partial rollback
+                Verify& v = *v_;
+                std::memcpy(v.conv0 + static_cast<size_t>(g) * StateCache::kGdnConvFloats, state_.gdn_conv(g),
+                            static_cast<size_t>(StateCache::kGdnConvFloats) * sizeof(float));
+                for (int t = 0; t < T; ++t) {
+                    const size_t r = static_cast<size_t>(g) * v.Bmax + static_cast<size_t>(t);
+                    std::memcpy(v.qkv + r * CONV_CH, b.qkvz + static_cast<size_t>(t) * QKVZ, CONV_CH * sizeof(float));
+                    std::memcpy(v.ba + r * 2 * GDN_HV, b.ba + static_cast<size_t>(t) * 2 * GDN_HV,
+                                2 * GDN_HV * sizeof(float));
                 }
+                s_out = state_.gdn_state_shadow(g);
             }
-
-            kern::gdn_conv4_silu(b.qkvz, QKVZ, T, state_.gdn_conv(g), lw.ssm_conv1d->as<float>(), b.conv_out, CONV_CH,
-                                 &pool_);
-
-            par_tokens(T, [&](int t) {
-                float* c = b.conv_out + static_cast<size_t>(t) * CONV_CH;
-                for (int h = 0; h < GDN_HK; ++h) {
-                    kern::gdn_l2norm(c + h * GDN_D, GDN_D, EPS);
-                    kern::gdn_l2norm(c + GDN_QK + h * GDN_D, GDN_D, EPS);
-                }
-            });
-
-            // row-major over token tiles: each state row is loaded once per 32 tokens (items: 16-row
-            // blocks of a head, dynamically claimed)
-            float* S = state_.gdn_state(g);
-            constexpr int kRowBlk = 16;
-            constexpr int kBlks = GDN_D / kRowBlk;
-            run_dynamic(pool_, GDN_HV * kBlks, [&](int it, int) {
-                const int h = it / kBlks;
-                const int j0 = (it % kBlks) * kRowBlk;
-                const int hk = h % GDN_HK;  // ggml broadcast: iq1 = iv1 % neq1
-                kern::gdn_recurrence_rows(S + static_cast<size_t>(h) * GDN_D * GDN_D, b.conv_out + hk * GDN_D,
-                                          b.conv_out + GDN_QK + hk * GDN_D, CONV_CH, b.conv_out + 2 * GDN_QK + h * GDN_D,
-                                          CONV_CH, b.g_eg + h, b.g_beta + h, GDN_HV, b.core + h * GDN_D, GDN_INNER, T, j0,
-                                          j0 + kRowBlk);
-            });
+            gdn_core(T, g, lw, b.qkvz, QKVZ, b.ba, 2 * GDN_HV, s_out);
 
             const float* nw = lw.ssm_norm->as<float>();
             par_tokens(T, [&](int t) {
@@ -924,6 +957,120 @@ void Qwen4Engine::gdn_layer(int T, int il, bool fuse_combine) {
         if (prof_) prof_->add_bytes(group_bytes(grp));
         run_group(grp, [&](int, int64_t r0, int64_t r1, int) { combine_rows(T, b.blk, r0, r1); });
     }
+}
+
+void Qwen4Engine::gdn_core(int T, int g, const LayerWeights& lw, const float* qkv, int64_t ldq, const float* ba_rows,
+                           int64_t ldba, float* S_out) {
+    Buffers& b = *b_;
+    const float* dt = lw.ssm_dt_bias->as<float>();
+    const float* A = lw.ssm_a->as<float>();
+    for (int t = 0; t < T; ++t) {
+        const float* ba = ba_rows + static_cast<size_t>(t) * ldba;
+        for (int h = 0; h < GDN_HV; ++h) {
+            b.g_beta[t * GDN_HV + h] = kern::sigmoid_scalar(ba[h]);
+            const float alpha_biased = ba[GDN_HV + h] + dt[h];
+            b.g_gate[t * GDN_HV + h] = kern::softplus_scalar(alpha_biased) * A[h];
+            b.g_eg[t * GDN_HV + h] = std::exp(b.g_gate[t * GDN_HV + h]);  // per token, as the head kernel
+        }
+    }
+
+    kern::gdn_conv4_silu(qkv, ldq, T, state_.gdn_conv(g), lw.ssm_conv1d->as<float>(), b.conv_out, CONV_CH, &pool_);
+
+    par_tokens(T, [&](int t) {
+        float* c = b.conv_out + static_cast<size_t>(t) * CONV_CH;
+        for (int h = 0; h < GDN_HK; ++h) {
+            kern::gdn_l2norm(c + h * GDN_D, GDN_D, EPS);
+            kern::gdn_l2norm(c + GDN_QK + h * GDN_D, GDN_D, EPS);
+        }
+    });
+
+    // row-major over token tiles: each state row is loaded once per 32 tokens (items: 16-row
+    // blocks of a head, dynamically claimed). With S_out the block is first copied there from the
+    // active bank (cache-hot), so the out-of-place update moves the same DRAM bytes as in place.
+    float* S = state_.gdn_state(g);
+    float* D = S_out ? S_out : S;
+    constexpr int kRowBlk = 16;
+    constexpr int kBlks = GDN_D / kRowBlk;
+    constexpr size_t kHeadFloats = static_cast<size_t>(GDN_D) * GDN_D;
+    run_dynamic(pool_, GDN_HV * kBlks, [&](int it, int) {
+        const int h = it / kBlks;
+        const int j0 = (it % kBlks) * kRowBlk;
+        const int hk = h % GDN_HK;  // ggml broadcast: iq1 = iv1 % neq1
+        float* Dh = D + static_cast<size_t>(h) * kHeadFloats;
+        if (S_out)
+            std::memcpy(Dh + static_cast<size_t>(j0) * GDN_D, S + static_cast<size_t>(h) * kHeadFloats + static_cast<size_t>(j0) * GDN_D,
+                        static_cast<size_t>(kRowBlk) * GDN_D * sizeof(float));
+        kern::gdn_recurrence_rows(Dh, b.conv_out + hk * GDN_D, b.conv_out + GDN_QK + hk * GDN_D, CONV_CH,
+                                  b.conv_out + 2 * GDN_QK + h * GDN_D, CONV_CH, b.g_eg + h, b.g_beta + h, GDN_HV,
+                                  b.core + h * GDN_D, GDN_INNER, T, j0, j0 + kRowBlk);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// WP-1.5 speculative verification + exact rollback
+// ---------------------------------------------------------------------------
+
+std::span<const float> Qwen4Engine::verify(std::span<const int32_t> tokens, ProfileStats* prof) {
+    if (!v_) throw std::logic_error("Qwen4Engine::verify: engine built with max_verify = 0");
+    if (v_->T != 0) throw std::logic_error("Qwen4Engine::verify: the previous batch was not accepted");
+    const int T = static_cast<int>(tokens.size());
+    if (T < 1 || T > v_->Bmax)
+        throw std::length_error("Qwen4Engine::verify: batch of " + std::to_string(T) + " tokens (max_verify " +
+                                std::to_string(v_->Bmax) + ")");
+    const int32_t pos0 = state_.n_past();
+    struct Restore {
+        bool& f;
+        ~Restore() { f = false; }
+    } restore{decode_numerics_};
+    decode_numerics_ = true;
+    const std::span<const float> lg = forward(tokens, pos0, true, nullptr, prof);
+    decode_numerics_ = false;
+    state_.swap_gdn_banks();  // the batch result is in the (former) shadow bank
+    v_->pos0 = pos0;
+    v_->T = T;
+    return lg;
+}
+
+void Qwen4Engine::accept(int n_keep, ProfileStats* prof) {
+    if (!v_ || v_->T == 0) throw std::logic_error("Qwen4Engine::accept: no pending verify batch");
+    Verify& v = *v_;
+    if (n_keep < 1 || n_keep > v.T)
+        throw std::invalid_argument("Qwen4Engine::accept: n_keep " + std::to_string(n_keep) + " outside [1, " +
+                                    std::to_string(v.T) + "]");
+    rollback_ms_ = 0;
+    if (n_keep == v.T) {  // full acceptance: the batch state already is the B = 1 state
+        v.T = 0;
+        return;
+    }
+    const double t0 = now_ms();
+    prof_ = prof;
+    const Qwen4Weights& W = model_.w;
+    {
+        TF_PROF(prof_, gdn_recurrence);
+        state_.swap_gdn_banks();  // back to the untouched pre-batch GDN states
+        for (int il = 0; il < cfg::N_LAYERS; ++il) {
+            const LayerWeights& lw = W.layers[static_cast<size_t>(il)];
+            if (lw.kind != LayerKind::GDN) continue;
+            const int g = cfg::gdn_index(il);
+            std::memcpy(state_.gdn_conv(g), v.conv0 + static_cast<size_t>(g) * StateCache::kGdnConvFloats,
+                        static_cast<size_t>(StateCache::kGdnConvFloats) * sizeof(float));
+            const size_t r = static_cast<size_t>(g) * v.Bmax;
+            gdn_core(n_keep, g, lw, v.qkv + r * CONV_CH, CONV_CH, v.ba + r * 2 * GDN_HV, 2 * GDN_HV, nullptr);
+            if (prof_) prof_->add_bytes(2ull * (StateCache::kGdnStateFloats + StateCache::kGdnConvFloats) * sizeof(float));
+        }
+    }
+    {
+        TF_PROF(prof_, ple);
+        const LayerWeights& lw = W.layers[static_cast<size_t>(cfg::PLE_LAYER)];
+        std::memcpy(state_.ple_hist(), v.ple0, static_cast<size_t>(StateCache::kPleHistFloats) * sizeof(float));
+        kern::ple_dilated_conv_silu(v.pnorm, n_keep, state_.ple_hist(), lw.ple_conv1d->as<uint16_t>(), b_->pconv, HCD,
+                                    &pool_);
+    }
+    // KV, indexer and token-history cells past the kept tokens are dead (see state_cache.hpp)
+    state_.rewind_to(v.pos0 + n_keep);
+    v.T = 0;
+    prof_ = nullptr;
+    rollback_ms_ = now_ms() - t0;
 }
 
 // ---------------------------------------------------------------------------

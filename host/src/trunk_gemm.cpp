@@ -49,9 +49,13 @@ void run_rows_impl(const Job& j, int64_t r0, int64_t r1, const uint8_t* pf_next)
     for (int s = 0; s < j.n_sub; ++s) {
         const uint8_t* w = j.sub[s].w + static_cast<size_t>(r0) * rb;
         const uint8_t* nx = s + 1 < j.n_sub ? j.sub[s + 1].w + static_cast<size_t>(r0) * rb : pf_next;
-        if (a.n_total == 1)
+        if (a.n_total == 1 && a.T == 1) {
             xjit::trunk::gemv(j.type, w, j.n_in, r1 - r0, av.data, j.sub[s].y + r0, nx);
-        else
+        } else if (a.n_total == 1) {
+            // WP-1.5 decode numerics for T rows (speculative verify): B = 1 arithmetic for every
+            // token, the chunk's weights streamed from DRAM once for all of them
+            xjit::trunk::gemv_multi(j.type, w, j.n_in, r1 - r0, av.data, av.ld, a.T, j.sub[s].y + r0, j.ldy, nx);
+        } else
             xjit::trunk::gemm(j.type, w, j.n_in, r1 - r0, j.n_out_full, av.data, av.ld, a.T, a.n_total, a.t_off,
                               j.sub[s].y + r0, j.ldy, nullptr);
     }
@@ -220,7 +224,8 @@ void run(ThreadPool& pool, const Job* jobs, int n_jobs, EpiFn epi, void* epi_ctx
     uint64_t group_bytes = 0;
     for (int i = 0; i < n_jobs; ++i) group_bytes += job_bytes(jobs[i]);
     thread_local Chunk table[kMaxChunks];
-    const bool guided = T == 1 && g_dopt.mode == DispatchOptions::kGuided;
+    // B = 1 and decode-numerics batches (n_total == 1, WP-1.5 verify) are memory-bound streams
+    const bool guided = jobs[0].acts->n_total == 1 && g_dopt.mode == DispatchOptions::kGuided;
     const int total = guided ? build_guided(jobs, n_jobs, nth, group_bytes, table)
                              : build_uniform(jobs, n_jobs, T, nth, group_bytes, table);
     if (total == 0) return;

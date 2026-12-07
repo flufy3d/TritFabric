@@ -298,8 +298,13 @@ void RoutedMoe::batch(ThreadPool& pool, const ExpertSet& w, int T, const float* 
         }
         uint8_t* scr = b.scratch + static_cast<size_t>(tid) * b.scratch_stride;
         const size_t off = r0 * kGuNb * sizeof(BlockPTQ1_0);
-        xjit::gemm(w.gate_e(e) + off, kGuNb, kGuRows, ne, acts, og, scr);
-        xjit::gemm(w.up_e(e) + off, kGuNb, kGuRows, ne, acts, ou, scr);
+        if (ne == 1) {  // a lone token: the one-pass gemv (bit-identical to gemm, no L1 decode pass)
+            xjit::gemv(w.gate_e(e) + off, kGuNb, kGuRows, acts[0], og[0], w.up_e(e) + off);
+            xjit::gemv(w.up_e(e) + off, kGuNb, kGuRows, acts[0], ou[0]);
+        } else {
+            xjit::gemm(w.gate_e(e) + off, kGuNb, kGuRows, ne, acts, og, scr);
+            xjit::gemm(w.up_e(e) + off, kGuNb, kGuRows, ne, acts, ou, scr);
+        }
         for (int j = 0; j < ne; ++j) {
             const size_t s = static_cast<size_t>(slots[j]);
             kern::swiglu_vec(b.g + s * kFF + r0, b.u + s * kFF + r0, b.act + s * kFF + r0, kGuRows);
@@ -330,7 +335,11 @@ void RoutedMoe::batch(ThreadPool& pool, const ExpertSet& w, int T, const float* 
             od[j] = b.edown + s * kE + r0;
         }
         uint8_t* scr = b.scratch + static_cast<size_t>(tid) * b.scratch_stride;
-        xjit::gemm(w.down_e(e) + r0 * kDnNb * sizeof(BlockPTQ1_0), kDnNb, kDnRowsBatch, ne, acts, od, scr);
+        const uint8_t* wd = w.down_e(e) + r0 * kDnNb * sizeof(BlockPTQ1_0);
+        if (ne == 1)
+            xjit::gemv(wd, kDnNb, kDnRowsBatch, acts[0], od[0]);
+        else
+            xjit::gemm(wd, kDnNb, kDnRowsBatch, ne, acts, od, scr);
     });
 
     // ---- router-weighted sum per token

@@ -74,6 +74,7 @@ void pin_current_thread(uint64_t packed, GROUP_AFFINITY* prev) {
 
 ThreadPool::ThreadPool(const ThreadPoolOptions& opt) {
     n_threads_ = std::max(1, opt.n_threads);
+    n_active_ = n_threads_;
     set_spin_us(opt.spin_us);
 
     const std::vector<CoreMask> cores = enumerate_physical_cores();

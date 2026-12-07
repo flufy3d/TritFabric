@@ -502,6 +502,128 @@ void gemm(GgmlType type, const void* w, int64_t n_in, int64_t n_rows, int64_t n_
 }
 
 // ---------------------------------------------------------------------------------------------
+// Decode numerics for several tokens (WP-1.5)
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+
+// bf16_row_paired for two tokens sharing every weight load / conversion (same per-token chains)
+void bf16_row_paired2(const uint16_t* w, const float* a0, const float* a1, int64_t n, float* y0, float* y1) {
+    __m256 c[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
+    __m256 d[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
+    const __m256i z = _mm256_setzero_si256();
+    for (int64_t i = 0; i < n; i += 32) {
+        const __m256i w0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + i));
+        const __m256i w1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + i + 16));
+        const __m256 v[4] = {_mm256_castsi256_ps(_mm256_unpacklo_epi16(z, w0)), _mm256_castsi256_ps(_mm256_unpackhi_epi16(z, w0)),
+                             _mm256_castsi256_ps(_mm256_unpacklo_epi16(z, w1)), _mm256_castsi256_ps(_mm256_unpackhi_epi16(z, w1))};
+        for (int k = 0; k < 4; ++k) {
+            c[k] = _mm256_add_ps(_mm256_mul_ps(v[k], _mm256_loadu_ps(a0 + i + 8 * k)), c[k]);
+            d[k] = _mm256_add_ps(_mm256_mul_ps(v[k], _mm256_loadu_ps(a1 + i + 8 * k)), d[k]);
+        }
+    }
+    auto red = [](const __m256* x) {
+        const __m256 p = _mm256_add_ps(x[0], x[2]);
+        const __m256 q = _mm256_add_ps(x[1], x[3]);
+        const __m128 lo = _mm_add_ps(_mm256_castps256_ps128(p), _mm256_extractf128_ps(p, 1));
+        const __m128 hi = _mm_add_ps(_mm256_castps256_ps128(q), _mm256_extractf128_ps(q, 1));
+        __m128 g = _mm_add_ps(hi, lo);
+        g = _mm_add_ps(g, _mm_movehl_ps(g, g));
+        g = _mm_add_ss(g, _mm_movehdup_ps(g));
+        return _mm_cvtss_f32(g);
+    };
+    *y0 = red(c);
+    *y1 = red(d);
+}
+
+// kern::dot_f32_ggml (n % 32 == 0) for two tokens sharing every weight load
+void f32_row2(const float* w, const float* a0, const float* a1, int64_t n, float* y0, float* y1) {
+    __m256 c[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
+    __m256 d[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
+    for (int64_t i = 0; i < n; i += 32) {
+        for (int k = 0; k < 4; ++k) {
+            const __m256 wv = _mm256_loadu_ps(w + i + 8 * k);
+            c[k] = _mm256_fmadd_ps(wv, _mm256_loadu_ps(a0 + i + 8 * k), c[k]);
+            d[k] = _mm256_fmadd_ps(wv, _mm256_loadu_ps(a1 + i + 8 * k), d[k]);
+        }
+    }
+    auto red = [](__m256* x) {
+        x[0] = _mm256_add_ps(x[0], x[2]);
+        x[1] = _mm256_add_ps(x[1], x[3]);
+        x[0] = _mm256_add_ps(x[0], x[1]);
+        const __m128 t0 = _mm_add_ps(_mm256_castps256_ps128(x[0]), _mm256_extractf128_ps(x[0], 1));
+        const __m128 t1 = _mm_hadd_ps(t0, t0);
+        return _mm_cvtss_f32(_mm_hadd_ps(t1, t1));
+    };
+    *y0 = red(c);
+    *y1 = red(d);
+}
+
+}  // namespace
+
+void gemv_multi(GgmlType type, const void* w, int64_t n_in, int64_t n_rows, const void* act, size_t act_ld, int n_tok,
+                float* y, int64_t ldy, const void* pf_next) {
+    if (n_tok <= 0 || n_rows <= 0) return;
+    if (n_tok == 1) {
+        gemv(type, w, n_in, n_rows, act, y, pf_next);
+        return;
+    }
+    const size_t rb = row_bytes(type, n_in);
+    const auto* wb = static_cast<const uint8_t*>(w);
+    // software prefetch stream (the B >= 2 kernels have none): the bytes [b, b + n) of the range,
+    // continuing into pf_next past its end, requested into L2 one row group ahead of the compute
+    const size_t total = static_cast<size_t>(n_rows) * rb;
+    const auto prefetch = [&](size_t b, size_t n) {
+        for (size_t o = b & ~size_t{63}; o < b + n; o += 64) {
+            const char* p = o < total ? reinterpret_cast<const char*>(wb + o)
+                                      : (pf_next ? static_cast<const char*>(pf_next) + (o - total) : nullptr);
+            if (!p || (o >= total && o - total >= 4096)) break;
+            _mm_prefetch(p, _MM_HINT_T1);
+        }
+    };
+    if (type == GgmlType::Q4_K || type == GgmlType::Q6_K) {
+        // a 1-token ubatch: Q4_K gemv order, Q6_K vec_dot order (== gemv) for every token, in groups
+        // of 4 tiles while the next group streams in
+        constexpr int64_t kGroup = 4 * kQkTileRows;
+        const size_t gb = static_cast<size_t>(kGroup) * rb;
+        prefetch(0, std::min(gb, total));
+        for (int64_t r = 0; r < n_rows; r += kGroup) {
+            const int64_t nr = std::min(kGroup, n_rows - r);
+            prefetch(static_cast<size_t>(r + kGroup) * rb, gb);
+            gemm(type, wb + static_cast<size_t>(r) * rb, n_in, nr, nr, act, act_ld, n_tok, 1, 0, y + r, ldy, nullptr);
+        }
+        return;
+    }
+    if ((type != GgmlType::BF16 && type != GgmlType::F32) || n_in % 32 != 0) {
+        for (int t = 0; t < n_tok; ++t)
+            gemv(type, w, n_in, n_rows, static_cast<const uint8_t*>(act) + static_cast<size_t>(t) * act_ld, y + t * ldy);
+        return;
+    }
+    const auto* ab = static_cast<const uint8_t*>(act);
+    const bool bf16 = type == GgmlType::BF16;
+    const size_t ahead = std::max<size_t>(4096, rb);  // at least one row ahead
+    prefetch(0, std::min(ahead, total));
+    for (int64_t r = 0; r < n_rows; ++r) {
+        const uint8_t* row = wb + static_cast<size_t>(r) * rb;
+        prefetch(static_cast<size_t>(r) * rb + ahead, rb);
+        int t = 0;
+        for (; t + 1 < n_tok; t += 2) {
+            const auto* a0 = reinterpret_cast<const float*>(ab + static_cast<size_t>(t) * act_ld);
+            const auto* a1 = reinterpret_cast<const float*>(ab + static_cast<size_t>(t + 1) * act_ld);
+            if (bf16)
+                bf16_row_paired2(reinterpret_cast<const uint16_t*>(row), a0, a1, n_in, y + t * ldy + r, y + (t + 1) * ldy + r);
+            else
+                f32_row2(reinterpret_cast<const float*>(row), a0, a1, n_in, y + t * ldy + r, y + (t + 1) * ldy + r);
+        }
+        if (t < n_tok) {
+            const auto* a = reinterpret_cast<const float*>(ab + static_cast<size_t>(t) * act_ld);
+            y[t * ldy + r] = bf16 ? bf16_row_paired(reinterpret_cast<const uint16_t*>(row), a, n_in)
+                                  : kern::dot_f32_ggml(static_cast<int>(n_in), reinterpret_cast<const float*>(row), a);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Options / code dumps
 // ---------------------------------------------------------------------------------------------
 
