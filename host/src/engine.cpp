@@ -71,6 +71,25 @@ int kpool_pad(int n_pool) {  // llama_memory_hybrid_idx kpool_pad
     return std::max(64, p);
 }
 
+constexpr int kFaChunksPerThread = 4;  // decode FA row chunks per thread (dynamic scheduling granularity)
+constexpr int kFaVBlocks = 1;          // 32-wide output blocks per decode V-pass item
+
+// Dynamic work distribution: items are claimed in index order through one atomic counter,
+// so a core slowed down by foreign load simply claims fewer items (a static split would make
+// every phase wait for it). Item i's computation never depends on which thread runs it.
+template <class F>
+void run_dynamic(ThreadPool& pool, int n_items, F&& fn) {
+    if (n_items <= 0) return;
+    std::atomic<int> next{0};
+    pool.run([&](int tid, int) {
+        for (;;) {
+            const int it = next.fetch_add(1, std::memory_order_relaxed);
+            if (it >= n_items) break;
+            fn(it, tid);
+        }
+    });
+}
+
 // Two-pass carving: pass 1 (base == nullptr) only measures.
 struct Carver {
     uint8_t* base = nullptr;
@@ -104,8 +123,21 @@ struct Qwen4Engine::Buffers {
     // GDN
     float *qkvz, *ba, *g_beta, *g_gate, *conv_out, *core, *gnorm;
     // QSA
-    float *qfull, *kcur, *vcur, *qrot, *kqv, *attn_gate, *idx_q, *idx_k, *pooled_f32, *scores, *hook_mask;
-    int32_t *kv_rows, *kv_nrows, *sel_scratch;
+    float *qfull, *kcur, *vcur, *qrot, *kqv, *attn_gate, *idx_q, *idx_k, *scores, *hook_mask;
+    int32_t *kv_rows, *kv_nrows, *tok_nv;
+    // QSA exact Top-K: per-thread slice candidates, radix histograms, merge scratch
+    uint32_t *tk_key, *tk_hist, *tk_scratch;
+    int32_t *tk_pool, *tk_heap;
+    uint64_t* tk_bits;
+    int32_t* tk_cnt;
+    uint8_t* tk_bad;
+    uint32_t* tk_fallbacks;
+    float* idx_tile;  // per-thread dequantized pooled-key tile (batched scoring)
+    // GQA-8 sparse FA (decode split): scores / softmax factors per KV group, chunk maxima,
+    // quantized query groups, unnormalized outputs and softmax denominators
+    float *fa_s, *fa_ms, *fa_vs, *fa_mloc, *fa_thr, *fa_acc, *fa_ssum;
+    uint8_t* fa_nm;
+    kern::FaQGroup* fa_qg;
     // MoE
     float *router, *probs, *wts, *xrot, *eg, *eu, *act, *edown, *moe;
     int32_t *sel, *ecount, *eoff, *elist, *items;
@@ -154,12 +186,33 @@ struct Qwen4Engine::Buffers {
         attn_gate = c.take<float>(T * cfg::ATTN_O_IN);
         idx_q = c.take<float>(T * cfg::QSA_IDX_Q_OUT);
         idx_k = c.take<float>(T * IDX_D);
-        pooled_f32 = c.take<float>(static_cast<size_t>(max_pools) * IDX_D);
         scores = c.take<float>(T * static_cast<size_t>(n_pool_pad_max));
         hook_mask = c.take<float>(static_cast<size_t>(max_pools) * KPOOL);
         kv_rows = c.take<int32_t>(T * MAX_KV_ROWS);
         kv_nrows = c.take<int32_t>(T);
-        sel_scratch = c.take<int32_t>(static_cast<size_t>(n_threads) * n_pool_pad_max);
+        tok_nv = c.take<int32_t>(T);
+        const size_t NTH = static_cast<size_t>(n_threads);
+        const size_t MP = static_cast<size_t>(max_pools) + 16;
+        tk_key = c.take<uint32_t>(NTH * MP);
+        tk_pool = c.take<int32_t>(NTH * MP);
+        tk_scratch = c.take<uint32_t>(NTH * MP);
+        tk_hist = c.take<uint32_t>(NTH * kern::kQsaHistBins);
+        tk_heap = c.take<int32_t>(NTH * (TOPK_POOLS + 16));
+        tk_bits = c.take<uint64_t>(NTH * (MP / 64 + 2));
+        tk_cnt = c.take<int32_t>(NTH);
+        tk_bad = c.take<uint8_t>(NTH);
+        tk_fallbacks = c.take<uint32_t>(NTH);
+        idx_tile = c.take<float>(NTH * kern::kQsaScoreTile * IDX_D);
+        const size_t FR = static_cast<size_t>(MAX_KV_ROWS + 1) * kern::kFaGqa;
+        fa_s = c.take<float>(NKV * FR);
+        fa_ms = c.take<float>(NKV * FR);
+        fa_vs = c.take<float>(NKV * FR);
+        fa_nm = c.take<uint8_t>(static_cast<size_t>(NKV) * (MAX_KV_ROWS + 1));
+        fa_mloc = c.take<float>(static_cast<size_t>(NKV) * kFaChunksPerThread * NTH * kern::kFaGqa);
+        fa_thr = c.take<float>(NTH * kern::kFaThreadFloats);
+        fa_acc = c.take<float>(static_cast<size_t>(NKV) * kern::kFaGqa * HD);
+        fa_ssum = c.take<float>(static_cast<size_t>(NKV) * kern::kFaGqa);
+        fa_qg = c.take<kern::FaQGroup>(NKV);
 
         router = c.take<float>(T * NE);
         probs = c.take<float>(T * NE);
@@ -272,6 +325,7 @@ void Qwen4Engine::linear(const TensorView& w, const float* x, int64_t ldx, int T
 }
 
 void Qwen4Engine::linear_ref(const kern::WeightRef& w, const float* x, int64_t ldx, int T, float* y, int64_t ldy) {
+    if (prof_) prof_->add_bytes(static_cast<uint64_t>(w.n_out) * w.row_bytes);
     kern::KernelCtx ctx{&pool_, b_->act_scratch, b_->act_scratch_bytes};
     kern::matmul(w, x, ldx, T, y, ldy, ctx);
 }
@@ -281,9 +335,10 @@ void Qwen4Engine::linear_ref(const kern::WeightRef& w, const float* x, int64_t l
 // ---------------------------------------------------------------------------
 
 std::span<const float> Qwen4Engine::forward(std::span<const int32_t> tokens, int32_t pos0, bool compute_all_logits,
-                                            const OracleHook* hook) {
+                                            const OracleHook* hook, ProfileStats* prof) {
     const int n = static_cast<int>(tokens.size());
     if (n == 0) return {};
+    prof_ = nullptr;
     if (pos0 != state_.n_past())
         throw std::invalid_argument("Qwen4Engine::forward: pos0 " + std::to_string(pos0) + " != n_past " +
                                     std::to_string(state_.n_past()));
@@ -294,6 +349,8 @@ std::span<const float> Qwen4Engine::forward(std::span<const int32_t> tokens, int
         if (tokens[static_cast<size_t>(i)] < 0 || tokens[static_cast<size_t>(i)] >= NV)
             throw std::out_of_range("Qwen4Engine::forward: token id out of range");
 
+    prof_ = prof;
+    const int64_t q0 = prof ? qpc_now() : 0;
     const double t0 = now_ms();
     int done = 0;
     while (done < n) {
@@ -313,6 +370,12 @@ std::span<const float> Qwen4Engine::forward(std::span<const int32_t> tokens, int
     }
     timings_.total_ms = now_ms() - t0;
     timings_.n_tokens = n;
+    if (prof) {
+        prof->total_ticks += qpc_now() - q0;
+        prof->n_steps += 1;
+        prof->n_tokens += n;
+    }
+    prof_ = nullptr;
     return compute_all_logits ? std::span<const float>(b_->logits, static_cast<size_t>(n) * NV)
                               : std::span<const float>(b_->logits, static_cast<size_t>(NV));
 }
@@ -329,38 +392,52 @@ void Qwen4Engine::forward_chunk(const int32_t* tok, int T, int32_t pos0, int n_o
 
     // ---- token embedding: get_rows(token_embd Q4_K) -> dequantize_row_q4_K
     {
+        TF_PROF(prof_, ple);
         const auto* te = static_cast<const uint8_t*>(W.token_embd->data);
         const size_t rb = static_cast<size_t>(E / QK_K) * sizeof(BlockQ4_K);
         par_tokens(T, [&](int t) {
             kern::dequant_row_q4_K(reinterpret_cast<const BlockQ4_K*>(te + static_cast<size_t>(tok[t]) * rb),
                                    b.emb + static_cast<size_t>(t) * E, E);
         });
+        if (prof_) prof_->add_bytes(static_cast<uint64_t>(T) * rb);
     }
     emit(hook, "model.input_embed", b.emb, E, E, T, pos0);
 
     // ---- PLE n-gram rows (build_inp_ple): predecessors from the token history
-    par_tokens(T, [&](int t) {
-        const int32_t p = pos0 + t;
-        const int32_t prev1 = p >= 1 ? hist[p - 1] : -1;
-        const int32_t prev2 = p >= 2 ? hist[p - 2] : -1;
-        int32_t rows[cfg::PLE_N_HEADS];
-        kern::ple_hash_rows(tok[t], prev1, prev2, rows);
-        kern::ple_gather_rows(*W.per_layer_token_embd, rows, b.ple_emb + static_cast<size_t>(t) * E);
-    });
+    {
+        TF_PROF(prof_, ple);
+        par_tokens(T, [&](int t) {
+            const int32_t p = pos0 + t;
+            const int32_t prev1 = p >= 1 ? hist[p - 1] : -1;
+            const int32_t prev2 = p >= 2 ? hist[p - 2] : -1;
+            int32_t rows[cfg::PLE_N_HEADS];
+            kern::ple_hash_rows(tok[t], prev1, prev2, rows);
+            kern::ple_gather_rows(*W.per_layer_token_embd, rows, b.ple_emb + static_cast<size_t>(t) * E);
+        });
+        if (prof_)
+            prof_->add_bytes(static_cast<uint64_t>(T) * cfg::PLE_N_HEADS * (cfg::PLE_HEAD_DIM / QK5_0) * sizeof(BlockQ5_0));
+    }
     emit(hook, "ple_embd", b.ple_emb, E, E, T, pos0);
 
     // ---- hc_init: hc identical copies of the embedding
-    par_tokens(T, [&](int t) {
-        for (int s = 0; s < HC; ++s)
-            std::memcpy(b.res + static_cast<size_t>(t) * HCD + s * E, b.emb + static_cast<size_t>(t) * E, E * sizeof(float));
-    });
+    {
+        TF_PROF(prof_, hc_misc);
+        par_tokens(T, [&](int t) {
+            for (int s = 0; s < HC; ++s)
+                std::memcpy(b.res + static_cast<size_t>(t) * HCD + s * E, b.emb + static_cast<size_t>(t) * E,
+                            E * sizeof(float));
+        });
+    }
     emit(hook, "hc_init", b.res, HCD, HCD, T, pos0);
 
     for (int il = 0; il < cfg::N_LAYERS; ++il) {
         const LayerWeights& lw = W.layers[static_cast<size_t>(il)];
 
         if (lw.has_ple) {
-            ple_block(T, lw);
+            {
+                TF_PROF(prof_, ple);
+                ple_block(T, lw);
+            }
             if (hook) {
                 std::snprintf(name, sizeof(name), "ple_conv_out-%d", il);
                 emit(hook, name, b.pconv, HCD, HCD, T, pos0);
@@ -391,6 +468,7 @@ void Qwen4Engine::forward_chunk(const int32_t* tok, int T, int32_t pos0, int n_o
                 return;
             }
             const int src = T - n_out;
+            TF_PROF(prof_, hc_misc);
             std::memmove(b.res, b.res + static_cast<size_t>(src) * HCD, static_cast<size_t>(n_out) * HCD * sizeof(float));
             std::memmove(b.blk, b.blk + static_cast<size_t>(src) * E, static_cast<size_t>(n_out) * E * sizeof(float));
             std::memmove(b.inj_attn, b.inj_attn + static_cast<size_t>(src) * HC, static_cast<size_t>(n_out) * HC * sizeof(float));
@@ -441,29 +519,45 @@ void Qwen4Engine::hc_mix(int T, const TensorView& norm_w, const TensorView& down
     Buffers& b = *b_;
     const float* nw = norm_w.as<float>();
     // grouped RMSNorm over each stream, gamma [n_embd, hc]
-    par_tokens(T, [&](int t) {
-        const float* r = b.res + static_cast<size_t>(t) * HCD;
-        float* x = b.xn + static_cast<size_t>(t) * HCD;
-        for (int s = 0; s < HC; ++s) kern::rms_norm_mul(r + s * E, nw + s * E, x + s * E, E, EPS);
-    });
+    {
+        TF_PROF(prof_, hc_misc);
+        par_tokens(T, [&](int t) {
+            const float* r = b.res + static_cast<size_t>(t) * HCD;
+            float* x = b.xn + static_cast<size_t>(t) * HCD;
+            for (int s = 0; s < HC; ++s) kern::rms_norm_mul(r + s * E, nw + s * E, x + s * E, E, EPS);
+        });
+    }
     // one matmul for [hc_down | hc_inject], scaled by 1/hc before the split
-    linear(down_inject, b.xn, HCD, T, b.lo_inj, INJ);
-    par_tokens(T, [&](int t) {
-        float* li = b.lo_inj + static_cast<size_t>(t) * INJ;
-        for (int j = 0; j < INJ; ++j) li[j] = li[j] * (1.0f / static_cast<float>(HC));
-        kern::silu_vec(li, b.lo + static_cast<size_t>(t) * LR, LR);
-        for (int s = 0; s < HC; ++s) inject[t * HC + s] = li[LR + s];
-    });
-    linear(up, b.lo, LR, T, b.gate, HCD);
+    {
+        TF_PROF(prof_, hc_gemv);
+        linear(down_inject, b.xn, HCD, T, b.lo_inj, INJ);
+    }
+    {
+        TF_PROF(prof_, hc_misc);
+        par_tokens(T, [&](int t) {
+            float* li = b.lo_inj + static_cast<size_t>(t) * INJ;
+            for (int j = 0; j < INJ; ++j) li[j] = li[j] * (1.0f / static_cast<float>(HC));
+            kern::silu_vec(li, b.lo + static_cast<size_t>(t) * LR, LR);
+            for (int s = 0; s < HC; ++s) inject[t * HC + s] = li[LR + s];
+        });
+    }
+    {
+        TF_PROF(prof_, hc_gemv);
+        linear(up, b.lo, LR, T, b.gate, HCD);
+    }
     // fused dsv4_hc_pre_gated: mean over streams of xn * sigmoid(gate)
-    par_tokens(T, [&](int t) {
-        kern::hc_pre_gated(b.xn + static_cast<size_t>(t) * HCD, b.gate + static_cast<size_t>(t) * HCD,
-                           b.mixed + static_cast<size_t>(t) * E, E, HC, 1.0f / static_cast<float>(HC));
-    });
+    {
+        TF_PROF(prof_, hc_misc);
+        par_tokens(T, [&](int t) {
+            kern::hc_pre_gated(b.xn + static_cast<size_t>(t) * HCD, b.gate + static_cast<size_t>(t) * HCD,
+                               b.mixed + static_cast<size_t>(t) * E, E, HC, 1.0f / static_cast<float>(HC));
+        });
+    }
 }
 
 void Qwen4Engine::hc_combine(int T, const float* blk, const float* inject) {
     Buffers& b = *b_;
+    TF_PROF(prof_, hc_misc);
     par_tokens(T, [&](int t) {
         float post[HC];
         for (int s = 0; s < HC; ++s) post[s] = kern::sigmoid_scalar(inject[t * HC + s]) * 2.0f;
@@ -528,47 +622,59 @@ void Qwen4Engine::gdn_layer(int T, int il) {
     const LayerWeights& lw = model_.w.layers[static_cast<size_t>(il)];
     const int g = cfg::gdn_index(il);
 
-    linear(*lw.attn_qkv_gate, b.mixed, E, T, b.qkvz, QKVZ);
-    linear(*lw.ssm_beta_alpha, b.mixed, E, T, b.ba, 2 * GDN_HV);
-
-    const float* dt = lw.ssm_dt_bias->as<float>();
-    const float* A = lw.ssm_a->as<float>();
-    for (int t = 0; t < T; ++t) {
-        const float* ba = b.ba + static_cast<size_t>(t) * 2 * GDN_HV;
-        for (int h = 0; h < GDN_HV; ++h) {
-            b.g_beta[t * GDN_HV + h] = kern::sigmoid_scalar(ba[h]);
-            const float alpha_biased = ba[GDN_HV + h] + dt[h];
-            b.g_gate[t * GDN_HV + h] = kern::softplus_scalar(alpha_biased) * A[h];
-        }
+    {
+        TF_PROF(prof_, gdn_gemv);
+        linear(*lw.attn_qkv_gate, b.mixed, E, T, b.qkvz, QKVZ);
+        linear(*lw.ssm_beta_alpha, b.mixed, E, T, b.ba, 2 * GDN_HV);
     }
 
-    kern::gdn_conv4_silu(b.qkvz, QKVZ, T, state_.gdn_conv(g), lw.ssm_conv1d->as<float>(), b.conv_out, CONV_CH, &pool_);
-
-    par_tokens(T, [&](int t) {
-        float* c = b.conv_out + static_cast<size_t>(t) * CONV_CH;
-        for (int h = 0; h < GDN_HK; ++h) {
-            kern::gdn_l2norm(c + h * GDN_D, GDN_D, EPS);
-            kern::gdn_l2norm(c + GDN_QK + h * GDN_D, GDN_D, EPS);
+    {
+        TF_PROF(prof_, gdn_recurrence);
+        if (prof_)  // f32 state and conv history: read + written once per chunk
+            prof_->add_bytes(2ull * (StateCache::kGdnStateFloats + StateCache::kGdnConvFloats) * sizeof(float));
+        const float* dt = lw.ssm_dt_bias->as<float>();
+        const float* A = lw.ssm_a->as<float>();
+        for (int t = 0; t < T; ++t) {
+            const float* ba = b.ba + static_cast<size_t>(t) * 2 * GDN_HV;
+            for (int h = 0; h < GDN_HV; ++h) {
+                b.g_beta[t * GDN_HV + h] = kern::sigmoid_scalar(ba[h]);
+                const float alpha_biased = ba[GDN_HV + h] + dt[h];
+                b.g_gate[t * GDN_HV + h] = kern::softplus_scalar(alpha_biased) * A[h];
+            }
         }
-    });
 
-    float* S = state_.gdn_state(g);
-    pool_.parallel_for(GDN_HV, [&](int64_t hb, int64_t he, int) {
-        for (int64_t h = hb; h < he; ++h) {
-            const int64_t hk = h % GDN_HK;  // ggml broadcast: iq1 = iv1 % neq1
-            kern::gdn_recurrence_head(S + h * GDN_D * GDN_D, b.conv_out + hk * GDN_D, b.conv_out + GDN_QK + hk * GDN_D,
-                                      CONV_CH, b.conv_out + 2 * GDN_QK + h * GDN_D, CONV_CH, b.g_gate + h, b.g_beta + h,
-                                      GDN_HV, b.core + h * GDN_D, GDN_INNER, T);
-        }
-    });
+        kern::gdn_conv4_silu(b.qkvz, QKVZ, T, state_.gdn_conv(g), lw.ssm_conv1d->as<float>(), b.conv_out, CONV_CH,
+                             &pool_);
 
-    const float* nw = lw.ssm_norm->as<float>();
-    par_tokens(T, [&](int t) {
-        kern::gdn_gated_norm(b.core + static_cast<size_t>(t) * GDN_INNER,
-                             b.qkvz + static_cast<size_t>(t) * QKVZ + CONV_CH, nw,
-                             b.gnorm + static_cast<size_t>(t) * GDN_INNER, GDN_HV, GDN_D, EPS);
-    });
-    linear(*lw.ssm_out, b.gnorm, GDN_INNER, T, b.blk, E);
+        par_tokens(T, [&](int t) {
+            float* c = b.conv_out + static_cast<size_t>(t) * CONV_CH;
+            for (int h = 0; h < GDN_HK; ++h) {
+                kern::gdn_l2norm(c + h * GDN_D, GDN_D, EPS);
+                kern::gdn_l2norm(c + GDN_QK + h * GDN_D, GDN_D, EPS);
+            }
+        });
+
+        float* S = state_.gdn_state(g);
+        pool_.parallel_for(GDN_HV, [&](int64_t hb, int64_t he, int) {
+            for (int64_t h = hb; h < he; ++h) {
+                const int64_t hk = h % GDN_HK;  // ggml broadcast: iq1 = iv1 % neq1
+                kern::gdn_recurrence_head(S + h * GDN_D * GDN_D, b.conv_out + hk * GDN_D,
+                                          b.conv_out + GDN_QK + hk * GDN_D, CONV_CH, b.conv_out + 2 * GDN_QK + h * GDN_D,
+                                          CONV_CH, b.g_gate + h, b.g_beta + h, GDN_HV, b.core + h * GDN_D, GDN_INNER, T);
+            }
+        });
+
+        const float* nw = lw.ssm_norm->as<float>();
+        par_tokens(T, [&](int t) {
+            kern::gdn_gated_norm(b.core + static_cast<size_t>(t) * GDN_INNER,
+                                 b.qkvz + static_cast<size_t>(t) * QKVZ + CONV_CH, nw,
+                                 b.gnorm + static_cast<size_t>(t) * GDN_INNER, GDN_HV, GDN_D, EPS);
+        });
+    }
+    {
+        TF_PROF(prof_, gdn_gemv);
+        linear(*lw.ssm_out, b.gnorm, GDN_INNER, T, b.blk, E);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -582,64 +688,56 @@ void Qwen4Engine::qsa_layer(int T, int32_t pos0, int il, const OracleHook* hook)
     char name[64];
 
     // ---- indexer raw keys -> Q8_0 cache rows (cpy_k of [k_raw | 0])
-    linear(*lw.idx_k_proj, b.mixed, E, T, b.idx_k, IDX_D);
-    for (int t = 0; t < T; ++t) kern::quantize_row_q8_0(b.idx_k + static_cast<size_t>(t) * IDX_D, state_.idx_raw(L, pos0 + t), IDX_D);
-
-    // ---- pool the blocks this chunk completes: mean of the dequantized members,
-    //      RMSNorm(index_k_norm), RoPE at the first member, Q8_0 scatter
+    {
+        TF_PROF(prof_, qsa_proj);
+        linear(*lw.idx_k_proj, b.mixed, E, T, b.idx_k, IDX_D);
+    }
     const int n_pool = (pos0 + T) / KPOOL;
-    const int p_lo = pos0 / KPOOL;
-    const float* ikn = lw.idx_k_norm->as<float>();
-    for (int p = p_lo; p < n_pool; ++p) {
-        alignas(32) float r[IDX_D];
-        alignas(32) float pooled[IDX_D];
-        kern::dequant_row_q8_0(state_.idx_raw(L, p * KPOOL), pooled, IDX_D);
-        for (int k = 1; k < KPOOL; ++k) {
-            kern::dequant_row_q8_0(state_.idx_raw(L, p * KPOOL + k), r, IDX_D);
-            for (int i = 0; i < IDX_D; ++i) pooled[i] = pooled[i] + r[i];
+    {
+        TF_PROF(prof_, qsa_indexer);
+        for (int t = 0; t < T; ++t)
+            kern::quantize_row_q8_0(b.idx_k + static_cast<size_t>(t) * IDX_D, state_.idx_raw(L, pos0 + t), IDX_D);
+
+        // ---- pool the blocks this chunk completes: mean of the dequantized members,
+        //      RMSNorm(index_k_norm), RoPE at the first member, Q8_0 scatter
+        const int p_lo = pos0 / KPOOL;
+        const float* ikn = lw.idx_k_norm->as<float>();
+        for (int p = p_lo; p < n_pool; ++p) {
+            alignas(32) float r[IDX_D];
+            alignas(32) float pooled[IDX_D];
+            kern::dequant_row_q8_0(state_.idx_raw(L, p * KPOOL), pooled, IDX_D);
+            for (int k = 1; k < KPOOL; ++k) {
+                kern::dequant_row_q8_0(state_.idx_raw(L, p * KPOOL + k), r, IDX_D);
+                for (int i = 0; i < IDX_D; ++i) pooled[i] = pooled[i] + r[i];
+            }
+            for (int i = 0; i < IDX_D; ++i) pooled[i] = pooled[i] * (1.0f / static_cast<float>(KPOOL));
+            kern::rms_norm_mul(pooled, ikn, pooled, IDX_D, EPS);
+            kern::RopeCache rc;
+            kern::rope_cache_init(rc, p * KPOOL, N_ROT, cfg::ROPE_THETA);
+            kern::rope_apply(pooled, 1, IDX_D, N_ROT, rc);
+            kern::quantize_row_q8_0(pooled, state_.idx_pooled(L, p), IDX_D);
         }
-        for (int i = 0; i < IDX_D; ++i) pooled[i] = pooled[i] * (1.0f / static_cast<float>(KPOOL));
-        kern::rms_norm_mul(pooled, ikn, pooled, IDX_D, EPS);
-        kern::RopeCache rc;
-        kern::rope_cache_init(rc, p * KPOOL, N_ROT, cfg::ROPE_THETA);
-        kern::rope_apply(pooled, 1, IDX_D, N_ROT, rc);
-        kern::quantize_row_q8_0(pooled, state_.idx_pooled(L, p), IDX_D);
     }
 
     // ---- indexer queries: RMSNorm(index_q_norm) per head, RoPE
-    linear(*lw.idx_q_proj, b.mixed, E, T, b.idx_q, IDX_H * IDX_D);
-    const float* iqn = lw.idx_q_norm->as<float>();
-    par_tokens(T, [&](int t) {
-        float* q = b.idx_q + static_cast<size_t>(t) * IDX_H * IDX_D;
-        for (int h = 0; h < IDX_H; ++h) kern::rms_norm_mul(q + h * IDX_D, iqn, q + h * IDX_D, IDX_D, EPS);
-        kern::RopeCache rc;
-        kern::rope_cache_init(rc, pos0 + t, N_ROT, cfg::ROPE_THETA);
-        kern::rope_apply(q, IDX_H, IDX_D, N_ROT, rc);
-    });
-
-    // ---- gather every pooled key (dequantized once per chunk)
-    if (n_pool > 0) {
-        pool_.parallel_for(n_pool, [&](int64_t pb, int64_t pe, int) {
-            for (int64_t p = pb; p < pe; ++p)
-                kern::dequant_row_q8_0(state_.idx_pooled(L, static_cast<int>(p)), b.pooled_f32 + p * IDX_D, IDX_D);
+    {
+        TF_PROF(prof_, qsa_proj);
+        linear(*lw.idx_q_proj, b.mixed, E, T, b.idx_q, IDX_H * IDX_D);
+    }
+    {
+        TF_PROF(prof_, qsa_indexer);
+        const float* iqn = lw.idx_q_norm->as<float>();
+        par_tokens(T, [&](int t) {
+            float* q = b.idx_q + static_cast<size_t>(t) * IDX_H * IDX_D;
+            for (int h = 0; h < IDX_H; ++h) kern::rms_norm_mul(q + h * IDX_D, iqn, q + h * IDX_D, IDX_D, EPS);
+            kern::RopeCache rc;
+            kern::rope_cache_init(rc, pos0 + t, N_ROT, cfg::ROPE_THETA);
+            kern::rope_apply(q, IDX_H, IDX_D, N_ROT, rc);
         });
     }
-    const int n_pool_pad = kpool_pad(n_pool);
-    const int n_top = std::min(n_pool_pad, TOPK_POOLS);
-    const float w_idx = 1.0f / std::sqrt(static_cast<float>(IDX_D));
 
-    // ---- per token: lightning-indexer scores, top-k blocks + tail -> compact kv_rows
-    pool_.parallel_for(T, [&](int64_t tb, int64_t te, int tid) {
-        int32_t* scratch = b.sel_scratch + static_cast<size_t>(tid) * b.n_pool_pad_max;
-        for (int64_t t = tb; t < te; ++t) {
-            const int pos = pos0 + static_cast<int>(t);
-            const int nv = std::min(n_pool, (pos + 1) / KPOOL);
-            float* sc = b.scores + static_cast<size_t>(t) * b.n_pool_pad_max;
-            kern::qsa_score_pools(b.idx_q + t * IDX_H * IDX_D, IDX_H, IDX_D, b.pooled_f32, nv, w_idx, sc);
-            for (int p = nv; p < n_pool_pad; ++p) sc[p] = -INFINITY;
-            b.kv_nrows[t] = kern::qsa_select_rows(sc, n_pool_pad, n_top, pos, KPOOL, scratch, b.kv_rows + t * MAX_KV_ROWS);
-        }
-    });
+    // ---- lightning-indexer scores (zero-copy Q8_0 pooled keys) + exact Top-K -> compact kv_rows
+    qsa_index_select(T, pos0, L, n_pool);
     if (hook) {
         const int t = T - 1;
         const int n_kv = pos0 + T;
@@ -651,64 +749,285 @@ void Qwen4Engine::qsa_layer(int T, int32_t pos0, int il, const OracleHook* hook)
     }
 
     // ---- q (+ output gate, interleaved per head), k, v
-    linear(*lw.attn_q, b.mixed, E, T, b.qfull, cfg::ATTN_Q_OUT);
-    linear(*lw.attn_k, b.mixed, E, T, b.kcur, cfg::ATTN_KV_OUT);
-    linear(*lw.attn_v, b.mixed, E, T, b.vcur, cfg::ATTN_KV_OUT);
-    const float* qn = lw.attn_q_norm->as<float>();
-    const float* kn = lw.attn_k_norm->as<float>();
-    par_tokens(T, [&](int t) {
-        const int pos = pos0 + t;
-        const float* qf = b.qfull + static_cast<size_t>(t) * cfg::ATTN_Q_OUT;
-        float* q = b.qrot + static_cast<size_t>(t) * cfg::ATTN_O_IN;
-        float* g = b.attn_gate + static_cast<size_t>(t) * cfg::ATTN_O_IN;
-        float* k = b.kcur + static_cast<size_t>(t) * cfg::ATTN_KV_OUT;
-        float* v = b.vcur + static_cast<size_t>(t) * cfg::ATTN_KV_OUT;
-        for (int h = 0; h < NH; ++h) {
-            kern::rms_norm_mul(qf + h * 2 * HD, qn, q + h * HD, HD, EPS);
-            std::memcpy(g + h * HD, qf + h * 2 * HD + HD, HD * sizeof(float));
-        }
-        for (int h = 0; h < NKV; ++h) kern::rms_norm_mul(k + h * HD, kn, k + h * HD, HD, EPS);
-        kern::RopeCache rc;
-        kern::rope_cache_init(rc, pos, N_ROT, cfg::ROPE_THETA);
-        kern::rope_apply(q, NH, HD, N_ROT, rc);
-        kern::rope_apply(k, NKV, HD, N_ROT, rc);
-        // attn_rot for the Q8_0 cache: q, k rotated by H_256; v by H_64
-        kern::fwht_rows(q, cfg::ATTN_O_IN, K_ROT);
-        kern::fwht_rows(k, cfg::ATTN_KV_OUT, K_ROT);
-        kern::fwht_rows(v, cfg::ATTN_KV_OUT, V_ROT);
-        for (int h = 0; h < NKV; ++h) {
-            kern::quantize_row_q8_0(k + h * HD, state_.k_cell(L, pos) + h * StateCache::kKvBlocksPerHead, HD);
-            kern::quantize_row_q8_0(v + h * HD, state_.v_cell(L, pos) + h * StateCache::kKvBlocksPerHead, HD);
-        }
-    });
+    {
+        TF_PROF(prof_, qsa_proj);
+        linear(*lw.attn_q, b.mixed, E, T, b.qfull, cfg::ATTN_Q_OUT);
+        linear(*lw.attn_k, b.mixed, E, T, b.kcur, cfg::ATTN_KV_OUT);
+        linear(*lw.attn_v, b.mixed, E, T, b.vcur, cfg::ATTN_KV_OUT);
+        const float* qn = lw.attn_q_norm->as<float>();
+        const float* kn = lw.attn_k_norm->as<float>();
+        par_tokens(T, [&](int t) {
+            const int pos = pos0 + t;
+            const float* qf = b.qfull + static_cast<size_t>(t) * cfg::ATTN_Q_OUT;
+            float* q = b.qrot + static_cast<size_t>(t) * cfg::ATTN_O_IN;
+            float* g = b.attn_gate + static_cast<size_t>(t) * cfg::ATTN_O_IN;
+            float* k = b.kcur + static_cast<size_t>(t) * cfg::ATTN_KV_OUT;
+            float* v = b.vcur + static_cast<size_t>(t) * cfg::ATTN_KV_OUT;
+            for (int h = 0; h < NH; ++h) {
+                kern::rms_norm_mul(qf + h * 2 * HD, qn, q + h * HD, HD, EPS);
+                std::memcpy(g + h * HD, qf + h * 2 * HD + HD, HD * sizeof(float));
+            }
+            for (int h = 0; h < NKV; ++h) kern::rms_norm_mul(k + h * HD, kn, k + h * HD, HD, EPS);
+            kern::RopeCache rc;
+            kern::rope_cache_init(rc, pos, N_ROT, cfg::ROPE_THETA);
+            kern::rope_apply(q, NH, HD, N_ROT, rc);
+            kern::rope_apply(k, NKV, HD, N_ROT, rc);
+            // attn_rot for the Q8_0 cache: q, k rotated by H_256; v by H_64
+            kern::fwht_rows(q, cfg::ATTN_O_IN, K_ROT);
+            kern::fwht_rows(k, cfg::ATTN_KV_OUT, K_ROT);
+            kern::fwht_rows(v, cfg::ATTN_KV_OUT, V_ROT);
+            for (int h = 0; h < NKV; ++h) {
+                kern::quantize_row_q8_0(k + h * HD, state_.k_cell(L, pos) + h * StateCache::kKvBlocksPerHead, HD);
+                kern::quantize_row_q8_0(v + h * HD, state_.v_cell(L, pos) + h * StateCache::kKvBlocksPerHead, HD);
+            }
+        });
+    }
 
-    // ---- sparse GQA flash attention over the compact rows
-    const float kq_scale = 1.0f / std::sqrt(static_cast<float>(HD));
-    pool_.parallel_for(static_cast<int64_t>(T) * NH, [&](int64_t ib, int64_t ie, int) {
-        for (int64_t i = ib; i < ie; ++i) {
-            const int64_t t = i / NH;
-            const int h = static_cast<int>(i % NH);
-            const int kvh = h / cfg::N_GQA;
-            kern::fa_q8_sparse_head(b.qrot + t * cfg::ATTN_O_IN + h * HD,
-                                    state_.k_cell(L, 0) + kvh * StateCache::kKvBlocksPerHead,
-                                    state_.v_cell(L, 0) + kvh * StateCache::kKvBlocksPerHead,
-                                    StateCache::kKvBlocksPerCell, b.kv_rows + t * MAX_KV_ROWS, b.kv_nrows[t], kq_scale,
-                                    b.kqv + t * cfg::ATTN_O_IN + h * HD, HD);
-        }
-    });
+    // ---- GQA-8 sparse flash attention over the compact rows
+    qsa_sparse_fa(T, L);
     if (hook) {
         std::snprintf(name, sizeof(name), "kqv_out-%d", il);
         emit(hook, name, b.kqv, cfg::ATTN_O_IN, cfg::ATTN_O_IN, T, pos0);  // rotated V basis, like the oracle
     }
 
     // ---- undo the V rotation, sigmoid output gate, wo
-    par_tokens(T, [&](int t) {
-        float* o = b.kqv + static_cast<size_t>(t) * cfg::ATTN_O_IN;
-        kern::fwht_rows(o, cfg::ATTN_O_IN, V_ROT);
-        const float* g = b.attn_gate + static_cast<size_t>(t) * cfg::ATTN_O_IN;
-        for (int i = 0; i < cfg::ATTN_O_IN; ++i) o[i] = o[i] * kern::sigmoid_scalar(g[i]);
-    });
-    linear(*lw.attn_output, b.kqv, cfg::ATTN_O_IN, T, b.blk, E);
+    {
+        TF_PROF(prof_, qsa_proj);
+        par_tokens(T, [&](int t) {
+            float* o = b.kqv + static_cast<size_t>(t) * cfg::ATTN_O_IN;
+            kern::fwht_rows(o, cfg::ATTN_O_IN, V_ROT);
+            const float* g = b.attn_gate + static_cast<size_t>(t) * cfg::ATTN_O_IN;
+            for (int i = 0; i < cfg::ATTN_O_IN; ++i) o[i] = o[i] * kern::sigmoid_scalar(g[i]);
+        });
+        linear(*lw.attn_output, b.kqv, cfg::ATTN_O_IN, T, b.blk, E);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// QSA indexer scoring + exact Top-K (WP-1.3a)
+// ---------------------------------------------------------------------------
+//
+// Decode (T < n_threads): per token, all cores score the valid pools straight from the Q8_0
+// pooled-key cache (dynamic chunks), then each thread extracts the local Top-K candidates of
+// one contiguous slice and the caller merges the slices (kern::qsa_topk_merge). Prefill
+// (T >= n_threads): each thread owns whole tokens, scoring them with tile-shared dequantization
+// and running the same exact selection over a single slice. Both paths emit the identical row
+// set as the oracle's partial_sort, which is replayed exactly (kern::qsa_topk_replay) whenever
+// a tie straddles the boundary or a score is NaN.
+
+void Qwen4Engine::qsa_index_select(int T, int32_t pos0, int L, int n_pool) {
+    Buffers& b = *b_;
+    const int n_pool_pad = kpool_pad(n_pool);
+    const int n_top = std::min(n_pool_pad, TOPK_POOLS);
+    const float w_idx = 1.0f / std::sqrt(static_cast<float>(IDX_D));
+    const BlockQ8_0* pooled = state_.idx_pooled(L, 0);
+    const int nth = pool_.n_threads();
+    const size_t ld = static_cast<size_t>(b.n_pool_pad_max);
+    const size_t MP = static_cast<size_t>(b.max_pools) + 16;
+    for (int t = 0; t < T; ++t) b.tok_nv[t] = std::min(n_pool, (pos0 + t + 1) / KPOOL);
+    for (int i = 0; i < nth; ++i) b.tk_fallbacks[i] = 0;
+
+    // Selection of token t once the slices are known. merge(): the candidate merge of the fast
+    // path (returns -1 when a tie straddles the boundary). Otherwise the oracle's partial_sort
+    // is replayed exactly (kern::qsa_topk_replay), which also covers NaN scores.
+    auto finish = [&](int t, int tid, bool bad, auto&& merge) {
+        const int nv = b.tok_nv[t];
+        const int pos = pos0 + t;
+        const float* sc = b.scores + static_cast<size_t>(t) * ld;
+        int32_t* rows = b.kv_rows + static_cast<size_t>(t) * MAX_KV_ROWS;
+        if (nv <= n_top) return bad ? kern::qsa_rows_valid(sc, nv, pos, KPOOL, rows) : kern::qsa_rows_all(nv, pos, KPOOL, rows);
+        if (!bad) {
+            const int n = merge();
+            if (n >= 0) return n;
+        }
+        b.tk_fallbacks[tid] += 1;
+        return kern::qsa_topk_replay(sc, nv, n_top, pos, KPOOL, bad, b.tk_heap + static_cast<size_t>(tid) * (TOPK_POOLS + 16),
+                                     b.tk_bits + static_cast<size_t>(tid) * (MP / 64 + 2), rows);
+    };
+
+    if (T >= nth) {
+        {
+            TF_PROF(prof_, qsa_indexer);
+            pool_.parallel_for(T, [&](int64_t tb, int64_t te, int tid) {
+                if (tb < te)
+                    kern::qsa_score_pools_q8_batch(b.idx_q + tb * IDX_H * IDX_D, IDX_H * IDX_D, static_cast<int>(te - tb),
+                                                   b.tok_nv + tb, pooled, w_idx, b.scores + static_cast<size_t>(tb) * ld, ld,
+                                                   b.idx_tile + static_cast<size_t>(tid) * kern::kQsaScoreTile * IDX_D);
+            });
+        }
+        TF_PROF(prof_, qsa_topk);
+        pool_.parallel_for(T, [&](int64_t tb, int64_t te, int tid) {
+            uint32_t* key = b.tk_key + tid * MP;
+            int32_t* pp = b.tk_pool + tid * MP;
+            uint32_t* hist = b.tk_hist + static_cast<size_t>(tid) * kern::kQsaHistBins;
+            for (int64_t ti = tb; ti < te; ++ti) {
+                const int t = static_cast<int>(ti);
+                const int nv = b.tok_nv[t];
+                bool bad = false;
+                const int cnt = kern::qsa_topk_slice(b.scores + static_cast<size_t>(t) * ld, 0, nv, n_top, hist, key, pp, &bad);
+                b.kv_nrows[t] = finish(t, tid, bad, [&] {
+                    const uint32_t* kk = key;
+                    const int32_t* kp = pp;
+                    return kern::qsa_topk_merge(&kk, &kp, &cnt, 1, n_top, pos0 + t, KPOOL, hist, b.tk_scratch + tid * MP,
+                                                b.kv_rows + static_cast<size_t>(t) * MAX_KV_ROWS);
+                });
+            }
+        });
+    } else {
+        for (int t = 0; t < T; ++t) {
+            const int nv = b.tok_nv[t];
+            const int pos = pos0 + t;
+            float* sc = b.scores + static_cast<size_t>(t) * ld;
+            const float* qt = b.idx_q + static_cast<size_t>(t) * IDX_H * IDX_D;
+            if (nv > 0) {
+                TF_PROF(prof_, qsa_indexer);
+                const int chunk = std::max(64, (nv + 4 * nth - 1) / (4 * nth));  // ~4 dynamic chunks per thread
+                run_dynamic(pool_, (nv + chunk - 1) / chunk, [&](int c, int) {
+                    kern::qsa_score_pools_q8(qt, pooled, c * chunk, std::min(nv, (c + 1) * chunk), w_idx, sc);
+                });
+            }
+            TF_PROF(prof_, qsa_topk);
+            constexpr int kMaxSlices = 64;
+            const int ns = std::min(nth, kMaxSlices);  // one contiguous slice per active thread
+            if (nv > 0)
+                pool_.parallel_for(
+                    nv,
+                    [&](int64_t pb, int64_t pe, int tid) {
+                        bool bad = false;
+                        b.tk_cnt[tid] = kern::qsa_topk_slice(sc, static_cast<int>(pb), static_cast<int>(pe), n_top,
+                                                             b.tk_hist + static_cast<size_t>(tid) * kern::kQsaHistBins,
+                                                             b.tk_key + tid * MP, b.tk_pool + tid * MP, &bad);
+                        b.tk_bad[tid] = bad ? 1 : 0;
+                    },
+                    ns);
+            bool bad = false;
+            for (int i = 0; nv > 0 && i < ns; ++i) bad = bad || b.tk_bad[i] != 0;
+            b.kv_nrows[t] = finish(t, 0, bad, [&] {
+                const uint32_t* keys[kMaxSlices];
+                const int32_t* pools[kMaxSlices];
+                for (int i = 0; i < ns; ++i) {
+                    keys[i] = b.tk_key + i * MP;
+                    pools[i] = b.tk_pool + i * MP;
+                }
+                return kern::qsa_topk_merge(keys, pools, b.tk_cnt, ns, n_top, pos, KPOOL, b.tk_hist, b.tk_scratch,
+                                            b.kv_rows + static_cast<size_t>(t) * MAX_KV_ROWS);
+            });
+        }
+    }
+    if (prof_) {
+        uint64_t scored = 0;
+        for (int t = 0; t < T; ++t) scored += static_cast<uint64_t>(b.tok_nv[t]);
+        // pooled keys are streamed once per token on the decode path, once per chunk when batched
+        const uint64_t streamed = T >= nth ? static_cast<uint64_t>(n_pool) : scored;
+        prof_->bytes[static_cast<int>(ProfOp::qsa_indexer)] += streamed * StateCache::kIdxBlocks * sizeof(BlockQ8_0);
+        prof_->qsa_pools_scored += scored;
+        prof_->qsa_selects += static_cast<uint64_t>(T);
+        for (int i = 0; i < nth; ++i) prof_->qsa_topk_fallbacks += b.tk_fallbacks[i];
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GQA-8 compact-row Q8_0 sparse flash attention (WP-1.3a)
+// ---------------------------------------------------------------------------
+//
+// T >= 3: one (token, KV group) per work item, each running the row-tiled single-thread
+// kernel. Decode (T <= 2): per token three exact phases, all dynamically scheduled:
+//   A  K pass over CA row chunks per KV group (8 heads per K row load) + chunk running max;
+//   B  online-softmax factors over the same chunks, chunk c seeded with the exact max fold
+//      of chunks < c (the oracle's running max at that row);
+//   C  2 items replaying the S recurrence + 16 V items (KV group x 32-wide output block),
+//      each output element keeping its own sequential scale/FMA chain;
+// then the 2 x 8 x 256 outputs are normalized. Every head runs the oracle's one_chunk
+// sequence bit for bit.
+
+void Qwen4Engine::qsa_sparse_fa(int T, int L) {
+    Buffers& b = *b_;
+    TF_PROF(prof_, qsa_fa);
+    const float kq_scale = 1.0f / std::sqrt(static_cast<float>(HD));
+    const BlockQ8_0* k0 = state_.k_cell(L, 0);
+    const BlockQ8_0* v0 = state_.v_cell(L, 0);
+    constexpr size_t CS = StateCache::kKvBlocksPerCell;
+    constexpr int GB = StateCache::kKvBlocksPerHead;  // blocks per KV head inside a cell
+    constexpr int GQ = kern::kFaGqa * HD;              // floats of one KV group's 8 query heads
+    constexpr int G8 = kern::kFaGqa;
+    const int nth = pool_.n_threads();
+
+    if (2 * T >= nth) {
+        run_dynamic(pool_, T * NKV, [&](int i, int tid) {
+            const int t = i / NKV;
+            const int g = i % NKV;
+            kern::fa_q8_sparse_gqa8(b.qrot + static_cast<size_t>(t) * cfg::ATTN_O_IN + g * GQ, k0 + g * GB, v0 + g * GB, CS,
+                                    b.kv_rows + static_cast<size_t>(t) * MAX_KV_ROWS, b.kv_nrows[t], kq_scale,
+                                    b.kqv + static_cast<size_t>(t) * cfg::ATTN_O_IN + g * GQ,
+                                    b.fa_thr + static_cast<size_t>(tid) * kern::kFaThreadFloats);
+        });
+    } else {
+        const int CA = kFaChunksPerThread * std::max(1, (nth + 1) / 2);  // row chunks per KV group
+        const size_t FR = static_cast<size_t>(MAX_KV_ROWS + 1) * G8;
+        const size_t NR = static_cast<size_t>(MAX_KV_ROWS + 1);
+        for (int t = 0; t < T; ++t) {
+            const int n = b.kv_nrows[t];
+            const int32_t* rows = b.kv_rows + static_cast<size_t>(t) * MAX_KV_ROWS;
+            const float* q = b.qrot + static_cast<size_t>(t) * cfg::ATTN_O_IN;
+            float* out = b.kqv + static_cast<size_t>(t) * cfg::ATTN_O_IN;
+            for (int g = 0; g < NKV; ++g) kern::fa_prepare_q(q + g * GQ, b.fa_qg[g]);
+            auto chunk = [n, CA](int c, int& r0, int& r1) {
+                r0 = static_cast<int>(static_cast<int64_t>(n) * c / CA);
+                r1 = static_cast<int>(static_cast<int64_t>(n) * (c + 1) / CA);
+            };
+            // phase A
+            run_dynamic(pool_, NKV * CA, [&](int i, int) {
+                const int g = i / CA;
+                const int c = i % CA;
+                int r0, r1;
+                chunk(c, r0, r1);
+                float* s = b.fa_s + g * FR + static_cast<size_t>(r0) * G8;
+                kern::fa_kdots_gqa8(k0 + g * GB, CS, rows + r0, r1 - r0, b.fa_qg[g], kq_scale, s, v0 + g * GB);
+                float* m = b.fa_mloc + (static_cast<size_t>(g) * CA + c) * G8;
+                for (int h = 0; h < G8; ++h) m[h] = -INFINITY;
+                kern::fa_rowmax_gqa8(s, r1 - r0, m);
+            });
+            // phase B
+            run_dynamic(pool_, NKV * CA, [&](int i, int) {
+                const int g = i / CA;
+                const int c = i % CA;
+                int r0, r1;
+                chunk(c, r0, r1);
+                alignas(32) float m8[G8];
+                for (int h = 0; h < G8; ++h) m8[h] = -INFINITY;
+                kern::fa_rowmax_gqa8(b.fa_mloc + static_cast<size_t>(g) * CA * G8, c, m8);
+                const size_t o = g * FR + static_cast<size_t>(r0) * G8;
+                kern::fa_softmax_gqa8(b.fa_s + o, r1 - r0, m8, b.fa_ms + o, b.fa_vs + o, b.fa_nm + g * NR + r0);
+            });
+            // phase C: items [0, NKV) replay S, the rest accumulate kFaVBlocks output blocks each
+            constexpr int VI = kern::kFaBlocks / kFaVBlocks;  // V items per KV group
+            run_dynamic(pool_, NKV + NKV * VI, [&](int i, int tid) {
+                if (i < NKV) {
+                    float* s8 = b.fa_ssum + static_cast<size_t>(i) * G8;
+                    for (int h = 0; h < G8; ++h) s8[h] = 0.0f;
+                    kern::fa_ssum_gqa8(b.fa_ms + i * FR, b.fa_vs + i * FR, n, s8);
+                    return;
+                }
+                const int g = (i - NKV) / VI;
+                const int bb0 = ((i - NKV) % VI) * kFaVBlocks;
+                float* acc = b.fa_acc + static_cast<size_t>(g) * GQ;
+                for (int h = 0; h < G8; ++h) std::memset(acc + h * HD + bb0 * QK8_0, 0, sizeof(float) * kFaVBlocks * QK8_0);
+                kern::fa_vaccum_gqa8(v0 + g * GB, CS, rows, n, b.fa_ms + g * FR, b.fa_vs + g * FR, b.fa_nm + g * NR, bb0,
+                                     bb0 + kFaVBlocks, acc, nullptr,
+                                     b.fa_thr + static_cast<size_t>(tid) * kern::kFaThreadFloats + G8 * HD);
+            });
+            for (int g = 0; g < NKV; ++g)
+                kern::fa_finish_gqa8(b.fa_acc + static_cast<size_t>(g) * GQ, b.fa_ssum + static_cast<size_t>(g) * G8, 0,
+                                     kern::kFaBlocks, out + g * GQ, HD);
+        }
+    }
+    if (prof_) {
+        uint64_t rows = 0;
+        for (int t = 0; t < T; ++t) rows += static_cast<uint64_t>(b.kv_nrows[t]);
+        prof_->qsa_rows += rows;
+        // every kept cell: K and V rows (272 B each) of both KV heads, each read once
+        prof_->add_bytes(rows * 2ull * NKV * StateCache::kKvBlocksPerHead * sizeof(BlockQ8_0));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -721,6 +1040,8 @@ void Qwen4Engine::ffn_layer(int T, int il, const OracleHook* hook) {
     char name[64];
 
     // ---- router: softmax over 256 logits, argsort top-8, normalize (clamp 2^-14)
+    {
+    TF_PROF(prof_, router);
     linear(*lw.ffn_gate_inp, b.mixed, E, T, b.router, NE);
     par_tokens(T, [&](int t) {
         const float* lg = b.router + static_cast<size_t>(t) * NE;
@@ -741,6 +1062,7 @@ void Qwen4Engine::ffn_layer(int T, int il, const OracleHook* hook) {
         fs = std::max(std::min(fs, INFINITY), 6.103515625e-5f);
         for (int k = 0; k < NEU; ++k) w[k] = w[k] / fs;
     });
+    }
     if (hook) {
         std::snprintf(name, sizeof(name), "ffn_moe_topk-%d", il);
         emit(hook, name, b.sel, NEU, NEU, T, cur_pos0_, HookDType::I32);
@@ -748,6 +1070,8 @@ void Qwen4Engine::ffn_layer(int T, int il, const OracleHook* hook) {
         emit(hook, name, b.wts, NEU, NEU, T, cur_pos0_);
     }
 
+    {
+    TF_PROF(prof_, moe_ptq1);
     // ---- expert input: implicit Hadamard (FWHT-512 blocks) then Q8_0
     par_tokens(T, [&](int t) {
         float* xr = b.xrot + static_cast<size_t>(t) * E;
@@ -765,6 +1089,17 @@ void Qwen4Engine::ffn_layer(int T, int il, const OracleHook* hook) {
         int32_t fill[NE];
         std::memcpy(fill, b.eoff, NE * sizeof(int32_t));
         for (int i = 0; i < T * NEU; ++i) b.elist[fill[b.sel[i]]++] = i;  // i = t*8 + k
+    }
+    if (prof_) {  // every routed expert's gate, up and down slices are streamed once per chunk
+        const kern::WeightRef g0 = kern::expert_ref(*lw.ffn_gate_exps, 0);
+        const kern::WeightRef u0 = kern::expert_ref(*lw.ffn_up_exps, 0);
+        const kern::WeightRef d0 = kern::expert_ref(*lw.ffn_down_exps, 0);
+        const uint64_t per_expert = static_cast<uint64_t>(g0.n_out) * g0.row_bytes +
+                                    static_cast<uint64_t>(u0.n_out) * u0.row_bytes +
+                                    static_cast<uint64_t>(d0.n_out) * d0.row_bytes;
+        uint64_t used = 0;
+        for (int e = 0; e < NE; ++e) used += b.ecount[e] > 0 ? 1u : 0u;
+        prof_->add_bytes(used * per_expert);
     }
 
     auto run_items = [&](int n_items, auto&& work) {
@@ -846,6 +1181,7 @@ void Qwen4Engine::ffn_layer(int T, int il, const OracleHook* hook) {
             }
         }
     });
+    }
     if (hook) {
         std::snprintf(name, sizeof(name), "ffn_moe_out-%d", il);
         emit(hook, name, b.moe, E, E, T, cur_pos0_);
@@ -853,9 +1189,14 @@ void Qwen4Engine::ffn_layer(int T, int il, const OracleHook* hook) {
 
     // ---- shared expert (SiLU-gated, sigmoid shared gate)
     {
+    TF_PROF(prof_, moe_shexp);
+    {
         const kern::WeightRef wu = kern::weight_ref(*lw.ffn_up_shexp);
         const kern::WeightRef wg = kern::weight_ref(*lw.ffn_gate_shexp);
         if (wu.type == wg.type) {
+            if (prof_)
+                prof_->add_bytes(static_cast<uint64_t>(wu.n_out) * wu.row_bytes +
+                                 static_cast<uint64_t>(wg.n_out) * wg.row_bytes);
             const void* xq = kern::quantize_acts(wu.type, b.mixed, E, E, T, b.act_scratch, &pool_);
             kern::matmul_preq(wu, xq, T, b.su, cfg::FFN_SHEXP, &pool_);
             kern::matmul_preq(wg, xq, T, b.sg, cfg::FFN_SHEXP, &pool_);
@@ -880,6 +1221,7 @@ void Qwen4Engine::ffn_layer(int T, int il, const OracleHook* hook) {
             o[i] = m[i] + sh;
         }
     });
+    }
     if (hook) {
         std::snprintf(name, sizeof(name), "ffn_out-%d", il);
         emit(hook, name, b.blk, E, E, T, cur_pos0_);
@@ -894,21 +1236,39 @@ void Qwen4Engine::output_head(const float* res_rows, int n_rows, float* logits) 
     Buffers& b = *b_;
     const Qwen4Weights& W = model_.w;
     const float* nw = W.output_hc_norm->as<float>();
-    for (int r = 0; r < n_rows; ++r)
-        for (int s = 0; s < HC; ++s)
-            kern::rms_norm_mul(res_rows + static_cast<size_t>(r) * HCD + s * E, nw + s * E,
-                               b.hxn + static_cast<size_t>(r) * HCD + s * E, E, EPS);
-    linear(*W.output_hc_down, b.hxn, HCD, n_rows, b.hlo, LR);
-    for (int r = 0; r < n_rows; ++r) {
-        float* lo = b.hlo + static_cast<size_t>(r) * LR;
-        for (int j = 0; j < LR; ++j) lo[j] = lo[j] * (1.0f / static_cast<float>(HC));
-        kern::silu_vec(lo, lo, LR);
+    {
+        TF_PROF(prof_, hc_misc);
+        for (int r = 0; r < n_rows; ++r)
+            for (int s = 0; s < HC; ++s)
+                kern::rms_norm_mul(res_rows + static_cast<size_t>(r) * HCD + s * E, nw + s * E,
+                                   b.hxn + static_cast<size_t>(r) * HCD + s * E, E, EPS);
     }
-    linear(*W.output_hc_up, b.hlo, LR, n_rows, b.hgate, HCD);
-    for (int r = 0; r < n_rows; ++r)
-        kern::hc_pre_gated(b.hxn + static_cast<size_t>(r) * HCD, b.hgate + static_cast<size_t>(r) * HCD,
-                           b.hres_norm + static_cast<size_t>(r) * E, E, HC, 1.0f / static_cast<float>(HC));
-    linear(*W.output, b.hres_norm, E, n_rows, logits, NV);
+    {
+        TF_PROF(prof_, hc_gemv);
+        linear(*W.output_hc_down, b.hxn, HCD, n_rows, b.hlo, LR);
+    }
+    {
+        TF_PROF(prof_, hc_misc);
+        for (int r = 0; r < n_rows; ++r) {
+            float* lo = b.hlo + static_cast<size_t>(r) * LR;
+            for (int j = 0; j < LR; ++j) lo[j] = lo[j] * (1.0f / static_cast<float>(HC));
+            kern::silu_vec(lo, lo, LR);
+        }
+    }
+    {
+        TF_PROF(prof_, hc_gemv);
+        linear(*W.output_hc_up, b.hlo, LR, n_rows, b.hgate, HCD);
+    }
+    {
+        TF_PROF(prof_, hc_misc);
+        for (int r = 0; r < n_rows; ++r)
+            kern::hc_pre_gated(b.hxn + static_cast<size_t>(r) * HCD, b.hgate + static_cast<size_t>(r) * HCD,
+                               b.hres_norm + static_cast<size_t>(r) * E, E, HC, 1.0f / static_cast<float>(HC));
+    }
+    {
+        TF_PROF(prof_, lm_head);
+        linear(*W.output, b.hres_norm, E, n_rows, logits, NV);
+    }
 }
 
 }  // namespace tritfabric

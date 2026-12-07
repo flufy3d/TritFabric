@@ -72,6 +72,14 @@ public:
     size_t bytes() const { return arena_.used(); }
     size_t kv_bytes() const { return kv_bytes_; }
 
+    // Recurrent-state snapshot (GDN state + conv history + PLE history), the part of the
+    // state that is overwritten in place every token. KV / indexer cells are append-only,
+    // so rewinding n_past after restoring this snapshot replays from an identical state.
+    static constexpr size_t kRecurrentFloats =
+        static_cast<size_t>(cfg::N_GDN_LAYERS) * (kGdnStateFloats + kGdnConvFloats) + kPleHistFloats;
+    void save_recurrent(float* dst) const;
+    void load_recurrent(const float* src);
+
 private:
     size_t kv_off(int layer, int cell) const {
         return (static_cast<size_t>(layer) * max_ctx_ + static_cast<size_t>(cell)) * kKvBlocksPerCell;

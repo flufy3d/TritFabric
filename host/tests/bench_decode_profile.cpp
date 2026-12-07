@@ -1,0 +1,431 @@
+// WP-1.3a decode benchmark: per-op QPC breakdown of single-token decode at long context
+// on the real AitherZeal-35B-v2-PTQ1_0-MoTE weights.
+//
+// For every context length n_kv:
+//   1. reset the engine and prefill a short real prompt (n_pre tokens) so the GDN / conv /
+//      PLE recurrent state is a genuine model state;
+//   2. fill the 10 QSA layers' Q8_0 K/V cache, raw indexer keys and pooled indexer keys
+//      for cells [n_pre, n_kv) with normalized random activations (unit-variance
+//      Irwin-Hall samples, quantized with the engine's own Q8_0 quantizer) and random
+//      token history, then set n_past = n_kv;
+//   3. snapshot the recurrent state, run an unmeasured warm-up, then `reps` repetitions
+//      of `steps` greedy decode steps, each repetition restored to the identical state
+//      (so every repetition replays the same tokens, experts and kv_rows);
+//   4. report median ms/token, tok/s, bytes/token and the full per-op breakdown
+//      (total_step - sum(buckets) = unaccounted gap).
+//
+// Statistics: every decode step is profiled separately, so each bucket is reported as the
+// median over all reps x steps samples (robust against bursts of foreign load on the
+// pinned cores), next to the per-repetition medians of the step time. The unaccounted gap
+// is computed per step (total_step - sum of that step's buckets) before taking its median.
+// By default the process runs at HIGH_PRIORITY_CLASS (--priority normal to disable).
+//
+// Usage: bench_decode_profile [--model PATH] [--ctx 2048,8192,16384,32768,65536] [--steps 32]
+//                             [--reps 3] [--warmup 8] [--threads 6] [--seed N] [--csv FILE]
+//                             [--priority high|normal]
+#include <windows.h>
+#include <psapi.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+#include "tritfabric/config.hpp"
+#include "tritfabric/engine.hpp"
+#include "tritfabric/profiler.hpp"
+
+#ifndef TRITFABRIC_MODEL_GGUF
+#define TRITFABRIC_MODEL_GGUF "E:/Projects/TritFabric/models/qwen4-ternary/AitherZeal-35B-v2-PTQ1_0-MoTE.gguf"
+#endif
+
+using namespace tritfabric;
+
+namespace {
+
+struct Options {
+    std::filesystem::path model = TRITFABRIC_MODEL_GGUF;
+    std::vector<int> ctx = {2048, 8192, 16384, 32768, 65536};
+    int steps = 32;
+    int reps = 3;
+    int warmup = 8;
+    int threads = 6;
+    uint64_t seed = 0x5eed2026u;
+    std::string csv;
+    bool high_priority = true;
+};
+
+constexpr int kPre = 16;  // real prefill length (multiple of the pool size 4)
+
+// xoshiro256** (deterministic, per work item)
+struct Rng {
+    uint64_t s[4];
+    explicit Rng(uint64_t seed) {
+        uint64_t z = seed;
+        for (auto& v : s) {  // splitmix64
+            z += 0x9e3779b97f4a7c15ull;
+            uint64_t x = z;
+            x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+            x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+            v = x ^ (x >> 31);
+        }
+    }
+    static uint64_t rotl(uint64_t x, int k) { return (x << k) | (x >> (64 - k)); }
+    uint64_t next() {
+        const uint64_t r = rotl(s[1] * 5, 7) * 9;
+        const uint64_t t = s[1] << 17;
+        s[2] ^= s[0];
+        s[3] ^= s[1];
+        s[1] ^= s[2];
+        s[0] ^= s[3];
+        s[2] ^= t;
+        s[3] = rotl(s[3], 45);
+        return r;
+    }
+    // unit-variance Irwin-Hall(4) sample from one 64-bit draw
+    float gauss() {
+        const uint64_t r = next();
+        const float u = static_cast<float>(r & 0xffff) + static_cast<float>((r >> 16) & 0xffff) +
+                        static_cast<float>((r >> 32) & 0xffff) + static_cast<float>(r >> 48);
+        return (u * (1.0f / 65536.0f) - 2.0f) * 1.7320508f;
+    }
+};
+
+double now_ms() { return qpc_to_ms(qpc_now()); }
+
+double peak_ws_mib() {
+    PROCESS_MEMORY_COUNTERS_EX pmc{};
+    GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc));
+    return static_cast<double>(pmc.PeakWorkingSetSize) / (1024.0 * 1024.0);
+}
+
+double median(std::vector<double> v) {
+    if (v.empty()) return 0.0;
+    std::sort(v.begin(), v.end());
+    const size_t n = v.size();
+    return n % 2 ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
+}
+
+int argmax(std::span<const float> v) {
+    return static_cast<int>(std::max_element(v.begin(), v.end()) - v.begin());
+}
+
+// Synthetic long-context fill of every QSA layer for cells [c0, c1).
+void synthetic_fill(Qwen4Engine& eng, int c0, int c1, uint64_t seed) {
+    StateCache& st = eng.state();
+    constexpr int kChunk = 1024;
+    const int n_chunks = (c1 - c0 + kChunk - 1) / kChunk;
+    const int64_t items = static_cast<int64_t>(cfg::N_QSA_LAYERS) * n_chunks;
+    eng.pool().parallel_for(items, [&](int64_t ib, int64_t ie, int) {
+        alignas(32) float buf[cfg::HEAD_DIM];
+        for (int64_t it = ib; it < ie; ++it) {
+            const int L = static_cast<int>(it / n_chunks);
+            const int ch = static_cast<int>(it % n_chunks);
+            const int a = c0 + ch * kChunk;
+            const int b = std::min(c1, a + kChunk);
+            Rng rng(seed ^ (static_cast<uint64_t>(L) << 40) ^ (static_cast<uint64_t>(ch) * 0x9e3779b97f4a7c15ull));
+            for (int c = a; c < b; ++c) {
+                for (int h = 0; h < cfg::N_KV_HEADS; ++h) {
+                    for (float& x : buf) x = rng.gauss();
+                    kern::quantize_row_q8_0(buf, st.k_cell(L, c) + h * StateCache::kKvBlocksPerHead, cfg::HEAD_DIM);
+                    for (float& x : buf) x = rng.gauss();
+                    kern::quantize_row_q8_0(buf, st.v_cell(L, c) + h * StateCache::kKvBlocksPerHead, cfg::HEAD_DIM);
+                }
+                for (int i = 0; i < cfg::QSA_IDX_DIM; ++i) buf[i] = rng.gauss();
+                kern::quantize_row_q8_0(buf, st.idx_raw(L, c), cfg::QSA_IDX_DIM);
+                if (c % cfg::QSA_COMPRESS == 0) {  // pooled key of the block starting at c
+                    for (int i = 0; i < cfg::QSA_IDX_DIM; ++i) buf[i] = rng.gauss();
+                    kern::quantize_row_q8_0(buf, st.idx_pooled(L, c / cfg::QSA_COMPRESS), cfg::QSA_IDX_DIM);
+                }
+            }
+        }
+    });
+    Rng rng(seed ^ 0xabcdefull);
+    int32_t* hist = st.tokens();
+    for (int c = c0; c < c1; ++c) hist[c] = static_cast<int32_t>(rng.next() % 200000u) + 1000;
+}
+
+struct RepResult {
+    std::vector<double> step_ms;          // wall time of each forward() (QPC, caller side)
+    std::vector<ProfileStats> step_prof;  // per-step profile
+    std::vector<int32_t> tokens;
+};
+
+struct CtxResult {
+    int n_kv = 0;
+    std::vector<RepResult> reps;
+    double fill_ms = 0;
+    bool replay_identical = true;
+
+    template <class F>
+    std::vector<double> samples(F&& f) const {  // one value per profiled step, all reps
+        std::vector<double> v;
+        for (const auto& rr : reps)
+            for (const auto& p : rr.step_prof) v.push_back(f(p));
+        return v;
+    }
+    double op_ms(int i) const {
+        return median(samples([i](const ProfileStats& p) { return qpc_to_ms(p.ticks[i]); }));
+    }
+    double total_ms() const {
+        return median(samples([](const ProfileStats& p) { return p.total_ms(); }));
+    }
+    double gap_ms() const {
+        return median(samples([](const ProfileStats& p) { return p.gap_ms(); }));
+    }
+    double step_ms() const {  // median over every decode step of every repetition
+        std::vector<double> v;
+        for (const auto& rr : reps) v.insert(v.end(), rr.step_ms.begin(), rr.step_ms.end());
+        return median(v);
+    }
+    double bytes(int i) const {  // replays are identical, so bytes/step is deterministic
+        return median(samples([i](const ProfileStats& p) { return static_cast<double>(p.bytes[i]); }));
+    }
+    double total_bytes() const {
+        return median(samples([](const ProfileStats& p) { return static_cast<double>(p.total_bytes()); }));
+    }
+};
+
+double sum_of_op_medians(const CtxResult& r) {
+    double s = 0;
+    for (int i = 0; i < kProfOps; ++i) s += r.op_ms(i);
+    return s;
+}
+
+double idx_topk_ms(const CtxResult& r) {
+    return median(r.samples([](const ProfileStats& p) {
+        return qpc_to_ms(p.ticks[static_cast<int>(ProfOp::qsa_indexer)] + p.ticks[static_cast<int>(ProfOp::qsa_topk)]);
+    }));
+}
+
+void print_ctx(const CtxResult& r, int steps) {
+    std::vector<double> rep_med;
+    for (const auto& rr : r.reps) rep_med.push_back(median(rr.step_ms));
+    const double ms = r.step_ms();
+    const double tot = r.total_ms();
+    const double bytes = r.total_bytes();
+    uint64_t rows = 0, pools = 0, fb = 0, sel = 0, n = 0;
+    for (const auto& rr : r.reps)
+        for (const auto& p : rr.step_prof) {
+            rows += p.qsa_rows;
+            pools += p.qsa_pools_scored;
+            fb += p.qsa_topk_fallbacks;
+            sel += p.qsa_selects;
+            n += static_cast<uint64_t>(p.n_steps);
+        }
+    std::printf("\n=== n_kv %d (pools %d): %zu reps x %d steps, fill %.0f ms, replay %s ===\n", r.n_kv,
+                r.n_kv / cfg::QSA_COMPRESS, r.reps.size(), steps, r.fill_ms, r.replay_identical ? "identical" : "DIFFERS");
+    std::printf("  decode median %.2f ms/tok (%.2f tok/s)  [rep medians:", ms, 1000.0 / ms);
+    for (double x : rep_med) std::printf(" %.2f", x);
+    std::printf("]  bytes/tok %.1f MB (%.2f GB/s effective)\n", bytes / 1e6, bytes / (ms * 1e6));
+    std::printf("  kv_rows/layer %.1f  pools scored/layer %.0f  topk fallbacks %llu/%llu\n",
+                static_cast<double>(rows) / static_cast<double>(n * cfg::N_QSA_LAYERS),
+                static_cast<double>(pools) / static_cast<double>(n * cfg::N_QSA_LAYERS),
+                static_cast<unsigned long long>(fb), static_cast<unsigned long long>(sel));
+    std::printf("  %-16s %9s %7s %10s %8s %9s\n", "op (median)", "ms/tok", "%", "MB/tok", "GB/s", "calls/tok");
+    const ProfileStats& p0 = r.reps.front().step_prof.front();
+    for (int i = 0; i < kProfOps; ++i) {
+        const double m = r.op_ms(i);
+        const double mb = r.bytes(i) / 1e6;
+        std::printf("  %-16s %9.3f %6.1f%% %10.2f %8.2f %9.1f\n", kProfOpNames[i], m, 100.0 * m / tot, mb,
+                    m > 0 ? mb / m : 0.0, static_cast<double>(p0.calls[i]));
+    }
+    std::printf("  %-16s %9.3f\n", "sum(medians)", sum_of_op_medians(r));
+    std::printf("  %-16s %9.3f\n", "total_step", tot);
+    std::printf("  %-16s %9.3f (%.2f%%, median of per-step total - sum)\n", "unaccounted_gap", r.gap_ms(),
+                100.0 * r.gap_ms() / tot);
+    std::printf("  qsa_indexer+qsa_topk %.3f ms   qsa_fa %.3f ms   peak working set %.0f MiB\n", idx_topk_ms(r),
+                r.op_ms(static_cast<int>(ProfOp::qsa_fa)), peak_ws_mib());
+    std::fflush(stdout);
+}
+
+void print_summary(const std::vector<CtxResult>& all, const Options& o) {
+    std::printf("\n==== WP-1.3a decode profile summary (median over %d reps x %d steps, %d threads, QPC %.3f MHz) ====\n",
+                o.reps, o.steps, o.threads, static_cast<double>(qpc_freq()) / 1e6);
+    std::printf("  %-18s", "ms/token");
+    for (const auto& r : all) std::printf(" %10d", r.n_kv);
+    std::printf("\n");
+    auto row = [&](const char* name, auto&& f) {
+        std::printf("  %-18s", name);
+        for (const auto& r : all) std::printf(" %10.3f", f(r));
+        std::printf("\n");
+    };
+    for (int i = 0; i < kProfOps; ++i) row(kProfOpNames[i], [i](const CtxResult& r) { return r.op_ms(i); });
+    row("sum(medians)", sum_of_op_medians);
+    row("total_step", [](const CtxResult& r) { return r.total_ms(); });
+    row("unaccounted_gap", [](const CtxResult& r) { return r.gap_ms(); });
+    row("idx+topk", idx_topk_ms);
+    row("median ms/tok", [](const CtxResult& r) { return r.step_ms(); });
+    row("tok/s", [](const CtxResult& r) { return 1000.0 / r.step_ms(); });
+    row("MB/tok", [](const CtxResult& r) { return r.total_bytes() / 1e6; });
+    row("qsa MB/tok (idx)", [](const CtxResult& r) { return r.bytes(static_cast<int>(ProfOp::qsa_indexer)) / 1e6; });
+    row("qsa MB/tok (fa)", [](const CtxResult& r) { return r.bytes(static_cast<int>(ProfOp::qsa_fa)) / 1e6; });
+    std::fflush(stdout);
+}
+
+void write_csv(const std::vector<CtxResult>& all, const std::string& path) {
+    FILE* f = std::fopen(path.c_str(), "w");
+    if (!f) {
+        std::fprintf(stderr, "cannot write %s\n", path.c_str());
+        return;
+    }
+    std::fprintf(f, "n_kv,rep,step,token,wall_ms,total_step_ms");
+    for (int i = 0; i < kProfOps; ++i) std::fprintf(f, ",%s_ms", kProfOpNames[i]);
+    std::fprintf(f, ",gap_ms,bytes,qsa_rows,topk_fallbacks\n");
+    for (const auto& r : all)
+        for (size_t k = 0; k < r.reps.size(); ++k) {
+            const auto& rr = r.reps[k];
+            for (size_t s = 0; s < rr.step_ms.size(); ++s) {
+                const ProfileStats& p = rr.step_prof[s];
+                std::fprintf(f, "%d,%zu,%zu,%d,%.4f,%.4f", r.n_kv, k, s, rr.tokens[s], rr.step_ms[s], p.total_ms());
+                for (int i = 0; i < kProfOps; ++i) std::fprintf(f, ",%.4f", qpc_to_ms(p.ticks[i]));
+                std::fprintf(f, ",%.4f,%llu,%llu,%llu\n", p.gap_ms(), static_cast<unsigned long long>(p.total_bytes()),
+                             static_cast<unsigned long long>(p.qsa_rows),
+                             static_cast<unsigned long long>(p.qsa_topk_fallbacks));
+            }
+        }
+    std::fclose(f);
+}
+
+bool parse_args(int argc, char** argv, Options& o) {
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        auto next = [&]() -> const char* { return i + 1 < argc ? argv[++i] : nullptr; };
+        const char* v = nullptr;
+        if (a == "--model" && (v = next())) {
+            o.model = v;
+        } else if (a == "--ctx" && (v = next())) {
+            o.ctx.clear();
+            std::string s = v;
+            size_t p = 0;
+            while (p < s.size()) {
+                const size_t q = s.find(',', p);
+                o.ctx.push_back(std::atoi(s.substr(p, q == std::string::npos ? std::string::npos : q - p).c_str()));
+                if (q == std::string::npos) break;
+                p = q + 1;
+            }
+        } else if (a == "--steps" && (v = next())) {
+            o.steps = std::atoi(v);
+        } else if (a == "--reps" && (v = next())) {
+            o.reps = std::atoi(v);
+        } else if (a == "--warmup" && (v = next())) {
+            o.warmup = std::atoi(v);
+        } else if (a == "--threads" && (v = next())) {
+            o.threads = std::atoi(v);
+        } else if (a == "--seed" && (v = next())) {
+            o.seed = std::strtoull(v, nullptr, 0);
+        } else if (a == "--csv" && (v = next())) {
+            o.csv = v;
+        } else if (a == "--priority" && (v = next())) {
+            const std::string p = v;
+            if (p != "high" && p != "normal") return false;
+            o.high_priority = p == "high";
+        } else {
+            std::fprintf(stderr, "bad argument %s\n", a.c_str());
+            return false;
+        }
+    }
+    for (int c : o.ctx)
+        if (c < 4 * kPre || c % 4 != 0) {
+            std::fprintf(stderr, "--ctx values must be multiples of 4 and >= %d\n", 4 * kPre);
+            return false;
+        }
+    return o.steps > 0 && o.reps > 0 && !o.ctx.empty();
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    Options opt;
+    if (!parse_args(argc, argv, opt)) {
+        std::fprintf(stderr,
+                     "usage: bench_decode_profile [--model PATH] [--ctx 2048,8192,...] [--steps 32] [--reps 3]"
+                     " [--warmup 8] [--threads 6] [--seed N] [--csv FILE] [--priority high|normal]\n");
+        return 2;
+    }
+    std::setvbuf(stdout, nullptr, _IOLBF, 1 << 16);
+    if (opt.high_priority && !SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS))
+        std::fprintf(stderr, "warning: SetPriorityClass(HIGH_PRIORITY_CLASS) failed\n");
+    try {
+        const double tl = now_ms();
+        Qwen4Model model(opt.model);
+        std::printf("model %s: %u tensors bound in %.0f ms\n", opt.model.string().c_str(), model.w.n_bound, now_ms() - tl);
+
+        const int max_kv = *std::max_element(opt.ctx.begin(), opt.ctx.end());
+        EngineOptions eo;
+        eo.max_ctx = ((max_kv + std::max(opt.steps, opt.warmup) + 8 + 3) / 4) * 4;
+        eo.max_chunk = kPre;
+        eo.max_logit_rows = 1;
+        eo.n_threads = opt.threads;
+        Qwen4Engine eng(model, eo);
+        std::printf("engine: max_ctx %d, threads %d, workspace %.1f MiB, state %.1f MiB (KV %.1f MiB), QPC %.3f MHz,"
+                    " priority %s\n",
+                    eo.max_ctx, eo.n_threads, static_cast<double>(eng.workspace_bytes()) / 1048576.0,
+                    static_cast<double>(eng.state_bytes()) / 1048576.0,
+                    static_cast<double>(eng.state().kv_bytes()) / 1048576.0, static_cast<double>(qpc_freq()) / 1e6,
+                    opt.high_priority ? "high" : "normal");
+
+        std::vector<int32_t> prompt(kPre);
+        {
+            Rng r(opt.seed ^ 0x1234u);
+            for (auto& t : prompt) t = static_cast<int32_t>(r.next() % 150000u) + 1000;
+        }
+        std::vector<float> snap(StateCache::kRecurrentFloats);
+        std::vector<CtxResult> all;
+
+        for (int n_kv : opt.ctx) {
+            CtxResult cr;
+            cr.n_kv = n_kv;
+            eng.reset();
+            std::span<const float> lg = eng.forward(prompt, 0);
+            const int32_t tok0 = static_cast<int32_t>(argmax(lg));
+            const double tf = now_ms();
+            synthetic_fill(eng, kPre, n_kv, opt.seed + static_cast<uint64_t>(n_kv));
+            eng.state().set_n_past(n_kv);
+            cr.fill_ms = now_ms() - tf;
+            eng.state().save_recurrent(snap.data());
+
+            auto run = [&](int steps, RepResult* rr) {
+                eng.state().load_recurrent(snap.data());
+                eng.state().set_n_past(n_kv);
+                int32_t tok = tok0;
+                for (int s = 0; s < steps; ++s) {
+                    ProfileStats ps;
+                    const double t0 = now_ms();
+                    std::span<const float> l =
+                        eng.forward(std::span<const int32_t>(&tok, 1), n_kv + s, false, nullptr, rr ? &ps : nullptr);
+                    const double dt = now_ms() - t0;
+                    tok = static_cast<int32_t>(argmax(l));
+                    if (rr) {
+                        rr->step_ms.push_back(dt);
+                        rr->step_prof.push_back(ps);
+                        rr->tokens.push_back(tok);
+                    }
+                }
+            };
+            if (opt.warmup > 0) run(opt.warmup, nullptr);
+            for (int r = 0; r < opt.reps; ++r) {
+                RepResult rr;
+                run(opt.steps, &rr);
+                if (!cr.reps.empty() && rr.tokens != cr.reps.front().tokens) cr.replay_identical = false;
+                cr.reps.push_back(std::move(rr));
+            }
+            print_ctx(cr, opt.steps);
+            all.push_back(std::move(cr));
+        }
+        print_summary(all, opt);
+        if (!opt.csv.empty()) write_csv(all, opt.csv);
+        bool ok = true;
+        for (const auto& r : all) ok = ok && r.replay_identical;
+        std::printf("%s\n", ok ? "BENCH OK" : "BENCH WARNING: repetitions did not replay identically");
+        return ok ? 0 : 1;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "error: %s\n", e.what());
+        return 1;
+    }
+}

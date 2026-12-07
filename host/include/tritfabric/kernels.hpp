@@ -166,6 +166,11 @@ void ple_gather_rows(const TensorView& table, const int32_t* rows16, float* emb)
 void ple_dilated_conv_silu(const float* x, int T, float* hist, const uint16_t* w, float* y, int C, ThreadPool* pool);
 
 // ---- QSA sparse attention (qsa_sparse_fa.cpp) -----------------------------------------
+//
+// Reference (oracle-literal) kernels. They stay the definition of correctness: the unit test
+// compares every optimized path against them bit for bit, and qsa_select_rows is the exact
+// fallback whenever a tie straddles the Top-K boundary.
+//
 // score[p] = sum_h max(q_h . k_p, 0) * w for p < nv (lightning indexer, ggml_vec_dot_f32 order).
 void qsa_score_pools(const float* q, int n_heads, int head_dim, const float* pooled, int nv, float w, float* score);
 // Top-n_top pools by score (std::partial_sort, oracle tie order) among n_pool_pad scores
@@ -177,5 +182,98 @@ int qsa_select_rows(const float* score, int n_pool_pad, int n_top, int pos, int 
 // k_head/v_head: block pointers of cell 0 for this KV head, cell stride in blocks.
 void fa_q8_sparse_head(const float* q, const BlockQ8_0* k_head, const BlockQ8_0* v_head, size_t cell_stride_blocks,
                        const int32_t* rows, int n_rows, float scale, float* out, int head_dim);
+
+// ---- WP-1.3a optimized QSA indexer (bit-identical to the reference) ----------------------
+// Fixed Qwen4 indexer geometry: 4 heads x 128, pooled keys Q8_0 (4 blocks = 136 B per pool).
+inline constexpr int kQsaIdxHeads = 4;
+inline constexpr int kQsaIdxDim = 128;
+inline constexpr int kQsaIdxBlocks = kQsaIdxDim / QK8_0;  // 4
+inline constexpr int kQsaScoreTile = 32;                  // pools dequantized per tile (batched path)
+inline constexpr int kQsaHistBins = 2048;                 // radix-select histogram (uint32 counters)
+
+// Zero-copy scoring of pools [p0, p1): reads the Q8_0 pooled keys in place (pool p at
+// pooled + 4p) and writes score[p]; identical to qsa_score_pools on the dequantized keys.
+void qsa_score_pools_q8(const float* q, const BlockQ8_0* pooled, int p0, int p1, float w, float* score);
+// Batched variant for n_tok queries (q + t*ldq): token t scores pools [0, nv[t]) into
+// score + t*ld_score. Each 32-pool tile is dequantized once into `tile` (kQsaScoreTile*128
+// floats) and reused by every token.
+void qsa_score_pools_q8_batch(const float* q, int64_t ldq, int n_tok, const int* nv, const BlockQ8_0* pooled, float w,
+                              float* score, int64_t ld_score, float* tile);
+
+// Exact parallel Top-K over valid pools [0, nv) (nv > k), in two steps:
+//   1. per slice [p0, p1) of the pool range: every pool whose score is >= the slice's k-th
+//      largest score becomes a candidate (all ties at that threshold included), written in
+//      ascending pool order to cand_key/cand_pool (capacity p1 - p0); returns the count.
+//      *bad is set if a score is not a non-negative number (NaN / negative): the caller
+//      must then use the reference path.
+//   2. merge the slices (in ascending slice order): the global k-th largest score v and the
+//      exact counts of scores > v and == v are recovered from the candidates alone. If
+//      exactly k pools score >= v, the selection is unique — any tie-breaking rule, the
+//      oracle's std::partial_sort included, picks the same set — and the kept rows (4 per
+//      pool, ascending, then the incomplete tail ending at pos) are written to rows_out.
+//      Otherwise a tie straddles the boundary and -1 is returned: the caller replays the
+//      oracle's partial_sort (qsa_select_rows) to reproduce its tie order exactly.
+// hist: kQsaHistBins uint32; scratch: >= total candidate count uint32.
+int qsa_topk_slice(const float* score, int p0, int p1, int k, uint32_t* hist, uint32_t* cand_key, int32_t* cand_pool,
+                   bool* bad);
+int qsa_topk_merge(const uint32_t* const* cand_key, const int32_t* const* cand_pool, const int* cand_cnt, int n_slices,
+                   int k, int pos, int kpool, uint32_t* hist, uint32_t* scratch, int32_t* rows_out);
+// All nv pools kept (nv <= k), ascending, plus the tail; returns the row count.
+int qsa_rows_all(int nv, int pos, int kpool, int32_t* rows_out);
+// nv <= k with invalid scores: the pools whose score is > -inf (top_k_mask), plus the tail.
+int qsa_rows_valid(const float* score, int nv, int pos, int kpool, int32_t* rows_out);
+// Exact replay of the oracle's std::partial_sort selection for nv > k (any scores, ties and
+// NaN included): MSVC make_heap + the partial_sort replace-top step via std::pop_heap, with a
+// vectorized skip test (scalar_scan = true when any score is NaN), no sort_heap, bitmap emission.
+// heap: k + 1 int32; bits: (nv + 63) / 64 uint64. Returns the row count.
+int qsa_topk_replay(const float* score, int nv, int k, int pos, int kpool, bool scalar_scan, int32_t* heap,
+                    uint64_t* bits, int32_t* rows_out);
+
+// ---- WP-1.3a GQA-8 compact-row Q8_0 sparse flash attention (bit-identical) ----------------
+// One KV head serves 8 query heads: every selected K row (272 B) and V row (272 B) is
+// loaded once and used by all 8 heads. Each head still executes exactly the oracle's
+// one_chunk sequence (Q8_0 dot, scale, online softmax in ascending row order with scalar
+// expf, vec_scale / vec_mad FMA on the dequantized V), so the result is bit-identical to
+// fa_q8_sparse_head. The decode path splits that sequence along exact boundaries:
+//   K pass   rows split across threads (independent dot products);
+//   softmax  rows split across threads, each chunk seeded with the exact running max of
+//            the preceding chunks (the max fold is associative, unlike a log-sum-exp merge);
+//   V pass   output blocks split across threads (each output element keeps its own
+//            sequential FMA chain), the S recurrence replayed sequentially by each thread.
+inline constexpr int kFaGqa = 8;          // query heads per KV head
+inline constexpr int kFaHeadDim = 256;
+inline constexpr int kFaBlocks = kFaHeadDim / QK8_0;  // 8
+inline constexpr int kFaTileRows = 16;    // V rows dequantized per tile
+// per-thread scratch floats: acc [8][256] + V tile [16][256] + s/ms/vs [16][8] + mask
+inline constexpr size_t kFaThreadFloats =
+    static_cast<size_t>(kFaGqa) * kFaHeadDim + static_cast<size_t>(kFaTileRows) * kFaHeadDim + 3 * kFaTileRows * kFaGqa + 32;
+
+struct alignas(64) FaQGroup {
+    BlockQ8_0 qq[kFaGqa][kFaBlocks];          // the 8 query heads quantized to Q8_0 (vec_dot_type of K)
+    alignas(32) float dq[kFaBlocks][kFaGqa];  // their block scales as f32, [block][head]
+};
+void fa_prepare_q(const float* q, FaQGroup& g);  // q: 8 heads x 256 contiguous
+// s[i*8 + h] = (K[rows[i]] . Q_h) * scale + 0   for i < n   (ggml_vec_dot_q8_0_q8_0 order).
+// v_prefetch (optional): the matching V head, whose selected rows are prefetched into L2.
+void fa_kdots_gqa8(const BlockQ8_0* k_head, size_t cell_stride_blocks, const int32_t* rows, int n, const FaQGroup& g,
+                   float scale, float* s, const BlockQ8_0* v_prefetch = nullptr);
+// m8 = fold of the oracle's max update (s > M ? s : M) over rows [0, n) of s (8 heads per row)
+void fa_rowmax_gqa8(const float* s, int n, float* m8);
+// Online-softmax factors for rows [0, n), continuing from the running max m8 (updated):
+//   new max: ms = expf(Mold - s), vs = 1 ; else ms = 1, vs = expf(s - M) ; nm bit h = new max
+void fa_softmax_gqa8(const float* s, int n, float* m8, float* ms, float* vs, uint8_t* nm);
+// acc[h][32b..32b+32) for blocks b in [b0, b1): replay rows [0, n) (scale on new max, FMA
+// with vs on the dequantized V row); s8 (8 heads, may be nullptr) replays S = S*ms + vs.
+// tile: kFaTileRows*256 floats.
+void fa_vaccum_gqa8(const BlockQ8_0* v_head, size_t cell_stride_blocks, const int32_t* rows, int n, const float* ms,
+                    const float* vs, const uint8_t* nm, int b0, int b1, float* acc, float* s8, float* tile);
+// s8 (in/out, 8 heads): S = S*ms + vs over rows [0, n) (the oracle's softmax denominator)
+void fa_ssum_gqa8(const float* ms, const float* vs, int n, float* s8);
+// out[h*ld + j] = acc[h][j] * (S_h == 0 ? 0 : 1/S_h) for j in blocks [b0, b1)
+void fa_finish_gqa8(const float* acc, const float* s8, int b0, int b1, float* out, int64_t ld);
+// Complete single-thread attention of one token for one KV group (8 heads), row-tiled.
+// scratch: kFaThreadFloats floats (64-byte aligned).
+void fa_q8_sparse_gqa8(const float* q, const BlockQ8_0* k_head, const BlockQ8_0* v_head, size_t cell_stride_blocks,
+                       const int32_t* rows, int n_rows, float scale, float* out, float* scratch);
 
 }  // namespace tritfabric::kern

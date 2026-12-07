@@ -129,6 +129,32 @@ add_test(NAME layer_oracle_ctx8k
 set_tests_properties(layer_oracle_short PROPERTIES TIMEOUT 1800)
 set_tests_properties(layer_oracle_ctx4k layer_oracle_ctx8k PROPERTIES TIMEOUT 7200 LABELS long)
 
+# WP-1.3a kernel parity: optimized QSA scoring / exact Top-K / GQA-8 FA == reference kernels, bit for bit
+add_executable(test_qsa_kernels
+    tests/test_qsa_kernels.cpp
+)
+target_link_libraries(test_qsa_kernels PRIVATE tritfabric_core)
+add_test(NAME qsa_kernels COMMAND test_qsa_kernels)
+
+# WP-1.3a kernel micro-benchmark (cold-DRAM 64k indexer / Top-K / FA phase timings; no model)
+add_executable(bench_qsa_kernels
+    tests/bench_qsa_kernels.cpp
+)
+target_link_libraries(bench_qsa_kernels PRIVATE tritfabric_core)
+
+# WP-1.3a decode benchmark: per-op QPC profile at synthetic long context on the real weights
+add_executable(bench_decode_profile
+    tests/bench_decode_profile.cpp
+)
+target_link_libraries(bench_decode_profile PRIVATE tritfabric_core)
+if (WIN32)
+    target_link_libraries(bench_decode_profile PRIVATE psapi)
+endif()
+target_compile_definitions(bench_decode_profile PRIVATE "TRITFABRIC_MODEL_GGUF=\"${TRITFABRIC_MODEL_GGUF}\"")
+add_test(NAME bench_decode_profile_smoke
+    COMMAND bench_decode_profile --model "${TRITFABRIC_MODEL_GGUF}" --ctx 2048 --steps 4 --reps 1 --warmup 1)
+set_tests_properties(bench_decode_profile_smoke PROPERTIES TIMEOUT 1800 LABELS bench)
+
 # WP-0.2b / WP-0.3 oracle + expert-hotness extraction tool (links the external llama.cpp oracle build)
 if (TRITFABRIC_BUILD_ORACLE_TOOLS)
     add_executable(oracle_dumper

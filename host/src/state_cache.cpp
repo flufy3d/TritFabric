@@ -48,6 +48,22 @@ StateCache::StateCache(int max_ctx) : max_ctx_(max_ctx) {
     n_past_ = 0;
 }
 
+void StateCache::save_recurrent(float* dst) const {
+    const size_t ns = static_cast<size_t>(cfg::N_GDN_LAYERS) * kGdnStateFloats;
+    const size_t nc = static_cast<size_t>(cfg::N_GDN_LAYERS) * kGdnConvFloats;
+    std::memcpy(dst, gdn_state_, ns * sizeof(float));
+    std::memcpy(dst + ns, gdn_conv_, nc * sizeof(float));
+    std::memcpy(dst + ns + nc, ple_hist_, static_cast<size_t>(kPleHistFloats) * sizeof(float));
+}
+
+void StateCache::load_recurrent(const float* src) {
+    const size_t ns = static_cast<size_t>(cfg::N_GDN_LAYERS) * kGdnStateFloats;
+    const size_t nc = static_cast<size_t>(cfg::N_GDN_LAYERS) * kGdnConvFloats;
+    std::memcpy(gdn_state_, src, ns * sizeof(float));
+    std::memcpy(gdn_conv_, src + ns, nc * sizeof(float));
+    std::memcpy(ple_hist_, src + ns + nc, static_cast<size_t>(kPleHistFloats) * sizeof(float));
+}
+
 void StateCache::clear() {
     std::memset(gdn_state_, 0, static_cast<size_t>(cfg::N_GDN_LAYERS) * kGdnStateFloats * sizeof(float));
     std::memset(gdn_conv_, 0, static_cast<size_t>(cfg::N_GDN_LAYERS) * kGdnConvFloats * sizeof(float));

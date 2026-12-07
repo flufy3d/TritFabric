@@ -11,7 +11,8 @@
 // Seams for later work packages:
 //   * every weight GEMV/GEMM goes through Qwen4Engine::linear() — the single point
 //     where WP-1.3 Xbyak kernels and the M5 50/50 host/FPGA row split plug in;
-//   * OracleHook exposes every intermediate tensor (zero cost when nullptr).
+//   * OracleHook exposes every intermediate tensor (zero cost when nullptr);
+//   * ProfileStats (profiler.hpp) times every op bucket with QPC (zero cost when nullptr).
 #pragma once
 
 #include <cstdint>
@@ -22,6 +23,7 @@
 #include "tritfabric/config.hpp"
 #include "tritfabric/gguf_loader.hpp"
 #include "tritfabric/kernels.hpp"
+#include "tritfabric/profiler.hpp"
 #include "tritfabric/state_cache.hpp"
 #include "tritfabric/thread_pool.hpp"
 #include "tritfabric/workspace.hpp"
@@ -82,8 +84,9 @@ public:
     // Returns the logits of the last token (N_VOCAB floats), or of every token
     // (tokens.size() * N_VOCAB) when compute_all_logits and tokens.size() <= max_logit_rows.
     // The hook (if any) sees every intermediate of every internal chunk.
+    // prof (if any) accumulates per-op QPC ticks and bytes over this call (see profiler.hpp).
     std::span<const float> forward(std::span<const int32_t> tokens, int32_t pos0, bool compute_all_logits = false,
-                                   const OracleHook* hook = nullptr);
+                                   const OracleHook* hook = nullptr, ProfileStats* prof = nullptr);
 
     void reset();
     int32_t n_past() const { return state_.n_past(); }
@@ -92,6 +95,9 @@ public:
     size_t workspace_bytes() const { return ws_.capacity(); }
     size_t state_bytes() const { return state_.bytes(); }
     ThreadPool& pool() { return pool_; }
+    // Direct state access for benchmarks and snapshot tooling (synthetic long-context fills).
+    StateCache& state() { return state_; }
+    const StateCache& state() const { return state_; }
 
 private:
     struct Buffers;
@@ -107,6 +113,8 @@ private:
     void ple_block(int T, const LayerWeights& lw);
     void gdn_layer(int T, int il);
     void qsa_layer(int T, int32_t pos0, int il, const OracleHook* hook);
+    void qsa_index_select(int T, int32_t pos0, int qsa_layer, int n_pool);  // scores + exact Top-K -> kv_rows
+    void qsa_sparse_fa(int T, int qsa_layer);                               // GQA-8 compact-row Q8_0 FA
     void ffn_layer(int T, int il, const OracleHook* hook);
     void output_head(const float* res_rows, int n_rows, float* logits);
 
@@ -123,7 +131,8 @@ private:
     Workspace ws_;
     std::unique_ptr<Buffers> b_;
     ForwardTimings timings_;
-    int32_t cur_pos0_ = 0;  // position of the current chunk's first token
+    int32_t cur_pos0_ = 0;          // position of the current chunk's first token
+    ProfileStats* prof_ = nullptr;  // active profiler of the current forward() (or nullptr)
 };
 
 }  // namespace tritfabric
