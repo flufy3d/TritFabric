@@ -243,3 +243,20 @@ if (TRITFABRIC_BUILD_ORACLE_TOOLS)
         "${TRITFABRIC_LLAMA_BUILD_DIR}/ggml/src/ggml-base.lib"
     )
 endif()
+
+# WP-1.4 PGO: the profile is trained on tritfabric_core + bench_decode_profile + tritfabric only.
+# Every other executable's `main` shares its name with the two profiled `main` records but not
+# their CFG hash, so clang reports "1 function has mismatched data" once per such TU. Silence
+# exactly that diagnostic on the untrained test/tool TUs; the core library, the bench and the CLI
+# keep it, so a genuinely stale profile still breaks the zero-warning build.
+if (TRITFABRIC_PGO_USE AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    set(_tf_pgo_untrained
+        test_toolchain_smoke test_gguf_and_pool test_layer_oracle test_qsa_kernels test_ptq1_xbyak
+        test_trunk_xbyak bench_qsa_kernels test_snapshot_and_spec)
+    if (TRITFABRIC_BUILD_ORACLE_TOOLS)
+        list(APPEND _tf_pgo_untrained oracle_dumper)
+    endif()
+    foreach(_t IN LISTS _tf_pgo_untrained)
+        target_compile_options(${_t} PRIVATE -Wno-profile-instr-out-of-date)
+    endforeach()
+endif()
