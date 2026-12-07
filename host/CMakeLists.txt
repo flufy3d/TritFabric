@@ -229,6 +229,57 @@ add_test(NAME cli_snapshot_load
 set_tests_properties(cli_spec_snapshot_save cli_snapshot_load PROPERTIES TIMEOUT 900)
 set_tests_properties(cli_snapshot_load PROPERTIES DEPENDS cli_spec_snapshot_save)
 
+# WP-2.1 frozen FPGA 1768 ABI: 72-byte DDR4 packers, 4.50 GiB DDR4 map, golden vectors
+set(TRITFABRIC_GOLDEN_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../runs/fpga-golden"
+    CACHE PATH "WP-2.1 DDR4 map + golden vector output (runs/fpga-golden)")
+add_library(tritfabric_fpga STATIC
+    src/fpga_packer.cpp
+)
+target_link_libraries(tritfabric_fpga PUBLIC tritfabric_core)
+
+add_executable(fpga_pack_weights
+    tools/fpga_pack_weights.cpp
+)
+target_link_libraries(fpga_pack_weights PRIVATE tritfabric_fpga)
+target_compile_definitions(fpga_pack_weights PRIVATE
+    "TRITFABRIC_MODEL_GGUF=\"${TRITFABRIC_MODEL_GGUF}\""
+    "TRITFABRIC_ORACLE_ROOT=\"${TRITFABRIC_ORACLE_ROOT}\""
+    "TRITFABRIC_GOLDEN_DIR=\"${TRITFABRIC_GOLDEN_DIR}\""
+)
+
+add_executable(fpga_export_golden
+    tools/fpga_export_golden.cpp
+)
+target_link_libraries(fpga_export_golden PRIVATE tritfabric_fpga)
+if (WIN32)
+    target_link_libraries(fpga_export_golden PRIVATE psapi)
+endif()
+target_compile_definitions(fpga_export_golden PRIVATE
+    "TRITFABRIC_MODEL_GGUF=\"${TRITFABRIC_MODEL_GGUF}\""
+    "TRITFABRIC_ORACLE_ROOT=\"${TRITFABRIC_ORACLE_ROOT}\""
+    "TRITFABRIC_GOLDEN_DIR=\"${TRITFABRIC_GOLDEN_DIR}\""
+)
+
+add_executable(test_fpga_packer
+    tests/test_fpga_packer.cpp
+)
+target_link_libraries(test_fpga_packer PRIVATE tritfabric_fpga)
+target_compile_definitions(test_fpga_packer PRIVATE
+    "TRITFABRIC_SV_PKG=\"${CMAKE_CURRENT_SOURCE_DIR}/../fpga/rtl/tf_abi_pkg.sv\""
+    "TRITFABRIC_MODEL_GGUF=\"${TRITFABRIC_MODEL_GGUF}\""
+    "TRITFABRIC_ORACLE_ROOT=\"${TRITFABRIC_ORACLE_ROOT}\""
+    "TRITFABRIC_GOLDEN_DIR=\"${TRITFABRIC_GOLDEN_DIR}\""
+)
+# map + full pack/unpack verification, golden export, then the packer test (replays the vectors)
+add_test(NAME fpga_pack_weights
+    COMMAND fpga_pack_weights --model "${TRITFABRIC_MODEL_GGUF}" --verify)
+add_test(NAME fpga_export_golden
+    COMMAND fpga_export_golden --model "${TRITFABRIC_MODEL_GGUF}")
+add_test(NAME fpga_packer COMMAND test_fpga_packer --model "${TRITFABRIC_MODEL_GGUF}")
+set_tests_properties(fpga_pack_weights fpga_export_golden fpga_packer PROPERTIES TIMEOUT 3600)
+set_tests_properties(fpga_export_golden PROPERTIES DEPENDS fpga_pack_weights)
+set_tests_properties(fpga_packer PROPERTIES DEPENDS "fpga_pack_weights;fpga_export_golden")
+
 # WP-0.2b / WP-0.3 oracle + expert-hotness extraction tool (links the external llama.cpp oracle build)
 if (TRITFABRIC_BUILD_ORACLE_TOOLS)
     add_executable(oracle_dumper
@@ -267,7 +318,8 @@ endif()
 if (TRITFABRIC_PGO_USE AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
     set(_tf_pgo_untrained
         test_toolchain_smoke test_gguf_and_pool test_layer_oracle test_qsa_kernels test_ptq1_xbyak
-        test_trunk_xbyak bench_qsa_kernels test_snapshot_and_spec)
+        test_trunk_xbyak bench_qsa_kernels test_snapshot_and_spec fpga_pack_weights fpga_export_golden
+        test_fpga_packer)
     if (TRITFABRIC_BUILD_ORACLE_TOOLS)
         list(APPEND _tf_pgo_untrained oracle_dumper)
     endif()
