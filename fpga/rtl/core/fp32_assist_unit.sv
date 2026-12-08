@@ -6,10 +6,11 @@
 // products to Arria 10 27x27 DSP blocks and the rest to ALMs; Questa simulates the same RTL.
 //
 //   tf_fx_round_f32  wide fixed-point magnitude * 2^f0 (+ sticky) -> binary32, RNE   (lat 2)
-//   tf_fp32_add      a +/- b                                                         (lat 4)
-//   tf_fp32_fma      a * b + c, single rounding (also mul: c = -0)                     (lat 5)
-//   tf_fp32_div      a / b (restoring, 1 quotient bit per stage, 1 result / cycle)     (lat 30)
-//   tf_silu_mul      h = ggml_v_silu(g) * u  (ggml_v_expf FMA polynomial, exact)       (lat 84)
+//   tf_fx_round_f32_p4  the same in 4 stages (wide accumulators, FP32 units)          (lat 4)
+//   tf_fp32_add      a +/- b                                              (lat FP_LAT_ADD = 8)
+//   tf_fp32_fma      a * b + c, single rounding (also mul: c = -0)        (lat FP_LAT_FMA = 10)
+//   tf_fp32_div      a / b (restoring, 1 quotient bit per stage)          (lat FP_LAT_DIV = 33)
+//   tf_silu_mul      h = ggml_v_silu(g) * u  (ggml_v_expf FMA polynomial, exact)
 //   tf_q8_0_quant    4-lane stream -> quantize_row_q8_0 blocks (AVX2 path, exact)
 //   tf_topk_filter   NL running Top-32 lists of (value, index), value desc, ties -> lower index
 //   fp32_assist_unit fused-FFN assist datapath: SwiGLU stream -> FWHT input (+ Top-K host)
@@ -105,7 +106,182 @@ module tf_fx_round_f32 #(
 endmodule
 
 // -------------------------------------------------------------------------------------------
-// r = a + b (sub = 0) or a - b (sub = 1), RNE. Latency 4.
+// tf_fx_round_f32_p4: tf_fx_round_f32 in 4 register stages for the wide accumulators
+// (W = 136 / 384, WP-2.2b timing closure); bit-identical function, latency 4.
+//   1  per 32-bit segment: any-one flag and leading-one position
+//   2  leading segment -> L, exponent, rounding position (= stage A of tf_fx_round_f32)
+//   3  ext = {mag, 25'b0} >> s split into a 32-bit-granular 56-bit window select and the OR
+//      of the whole ext segments below it (sticky part 1)
+//   4  window >> (s % 32) -> significand + guard, masked OR of the partial segment (sticky
+//      part 2), round, pack (= stage B)
+// -------------------------------------------------------------------------------------------
+module tf_fx_round_f32_p4 #(
+  parameter int W  = 384,
+  parameter int EW = 14
+) (
+  input  wire logic                 clk,
+  input  wire logic                 rst_n,
+  input  wire logic                 in_valid,
+  input  wire logic [W-1:0]         mag,
+  input  wire logic                 sign,
+  input  wire logic signed [EW-1:0] f0,
+  input  wire logic                 sticky_in,
+  input  wire logic                 force_en,
+  input  wire logic [31:0]          force_val,
+  output logic                      out_valid,
+  output logic [31:0]               res
+);
+  localparam int NS = (W + 31) / 32;            // magnitude segments
+  localparam int XW = W + 25;                   // ext = {mag, 25'b0}
+  localparam int NX = (XW + 31) / 32;           // ext segments
+  localparam int SW = $clog2(NS);
+  localparam int HW = $clog2(NX + 1);
+
+  // ---- stage 1: segment summaries ------------------------------------------------------
+  logic [32*NS-1:0] magp;
+  logic [NS-1:0]    snz;
+  logic [4:0]       shi [NS];
+  always_comb begin
+    magp = (32*NS)'(mag);
+    for (int j = 0; j < NS; j++) begin
+      snz[j] = |magp[32*j +: 32];
+      shi[j] = 5'd0;
+      for (int i = 0; i < 32; i++) if (magp[32*j + i]) shi[j] = 5'(i);
+    end
+  end
+  logic                 v1, sign1, st1, force1;
+  logic [31:0]          fval1;
+  logic [W-1:0]         mag1;
+  logic signed [EW-1:0] f01;
+  logic [NS-1:0]        snz1;
+  logic [4:0]           shi1 [NS];
+  always_ff @(posedge clk) begin
+    v1     <= in_valid;
+    mag1   <= mag;
+    sign1  <= sign;
+    st1    <= sticky_in;
+    force1 <= force_en;
+    fval1  <= force_val;
+    f01    <= f0;
+    snz1   <= snz;
+    shi1   <= shi;
+    if (!rst_n) v1 <= 1'b0;
+  end
+
+  // ---- stage 2: leading one, exponent, rounding position ------------------------------
+  logic signed [17:0] L, En, lsb;
+  always_comb begin
+    logic [SW:0] jm;
+    logic        nz;
+    jm = '0;
+    nz = 1'b0;
+    for (int j = 0; j < NS; j++) if (snz1[j]) begin jm = (SW+1)'(j); nz = 1'b1; end
+    L  = nz ? 18'($signed({1'b0, jm, shi1[jm]})) : -18'sd1;
+    En = 18'(f01) + L + 18'sd127;
+    if (En >= 18'sd1) lsb = L - 18'sd23;
+    else lsb = -18'sd149 - 18'(f01);
+  end
+  logic               v2, sign2, st2, zero2, force2;
+  logic [31:0]        fval2;
+  logic [W-1:0]       mag2;
+  logic signed [17:0] E2, lsb2;
+  always_ff @(posedge clk) begin
+    v2     <= v1;
+    mag2   <= mag1;
+    sign2  <= sign1;
+    st2    <= st1;
+    zero2  <= (snz1 == '0);
+    force2 <= force1;
+    fval2  <= fval1;
+    E2     <= (En >= 18'sd1) ? En : 18'sd0;
+    lsb2   <= lsb;
+    if (!rst_n) v2 <= 1'b0;
+  end
+
+  // ---- stage 3: coarse window select + whole-segment sticky -----------------------------
+  logic [32*(NX+2)-1:0] extp;
+  logic [HW-1:0]        sh_hi;
+  logic [4:0]           sh_lo;
+  logic [55:0]          win;
+  logic                 st_full;
+  always_comb begin
+    logic signed [17:0] s;
+    s = lsb2 + 18'sd24;                          // >= 0 (0 only for mag == 0)
+    if (s > 18'(XW)) s = 18'(XW);
+    sh_hi = HW'(s >>> 5);
+    sh_lo = s[4:0];
+    extp  = (32*(NX+2))'({mag2, 25'd0});
+    win   = '0;
+    for (int h = 0; h <= NX; h++) if (sh_hi == HW'(h)) win = extp[32*h +: 56];
+    st_full = 1'b0;
+    for (int m = 0; m < NX; m++) if (HW'(m) < sh_hi && (|extp[32*m +: 32])) st_full = 1'b1;
+  end
+  logic               v3, sign3, st3, zero3, force3;
+  logic [31:0]        fval3;
+  logic signed [17:0] E3;
+  logic [7:0]         E3p;                      // E3 + 1 (low byte), for the mantissa carry-out
+  logic               ez3, ov0_3, ov1_3;        // E3 == 0, E3 >= 255, E3 + 1 >= 255
+  logic [55:0]        win3;
+  logic [4:0]         lo3;
+  always_ff @(posedge clk) begin
+    v3     <= v2;
+    sign3  <= sign2;
+    st3    <= st2 | st_full;
+    zero3  <= zero2;
+    force3 <= force2;
+    fval3  <= fval2;
+    E3     <= E2;
+    E3p    <= 8'(E2 + 18'sd1);
+    ez3    <= (E2 == 18'sd0);
+    ov0_3  <= (E2 >= 18'sd255);
+    ov1_3  <= (E2 >= 18'sd254);
+    win3   <= win;
+    lo3    <= sh_lo;
+    if (!rst_n) v3 <= 1'b0;
+  end
+
+  // ---- stage 4: fine shift, round, pack --------------------------------------------------
+  // (WP-2.2b timing: mant + 1 is computed next to the round decision and selected by it; the
+  // exponent candidates and their overflow tests come registered from stage 3. Same result as
+  // m25 = mant + round, Eo = E3 == 0 ? m25[23] : E3 + m25[24].)
+  logic [55:0]        shd;
+  logic [23:0]        mant;
+  logic               guard, st, rnd;
+  logic [24:0]        mp1, m25;
+  logic [7:0]         Eo;
+  logic               ovf;
+  logic [31:0]        pk;
+  always_comb begin
+    shd   = win3 >> lo3;
+    mant  = shd[24:1];
+    guard = shd[0];
+    st    = st3;
+    for (int i = 0; i < 31; i++) if ((5'(i) < lo3) && win3[i]) st = 1'b1;
+    rnd = guard & (st | mant[0]);
+    mp1 = {1'b0, mant} + 25'd1;
+    m25 = rnd ? mp1 : {1'b0, mant};
+    if (ez3) begin
+      Eo  = {7'd0, m25[23]};
+      ovf = 1'b0;
+    end else begin
+      Eo  = m25[24] ? E3p : E3[7:0];
+      ovf = m25[24] ? ov1_3 : ov0_3;
+    end
+    if (zero3) pk = {sign3, 31'd0};
+    else if (ovf) pk = {sign3, 8'hFF, 23'd0};
+    else if (m25[24]) pk = {sign3, Eo, m25[23:1]};
+    else pk = {sign3, Eo, m25[22:0]};
+  end
+  always_ff @(posedge clk) begin
+    out_valid <= v3;
+    res       <= force3 ? fval3 : pk;
+    if (!rst_n) out_valid <= 1'b0;
+  end
+endmodule
+
+// -------------------------------------------------------------------------------------------
+// r = a + b (sub = 0) or a - b (sub = 1), RNE. Latency FP_LAT_ADD = 8 (WP-2.2b: input register,
+// order / align split, 4-stage normalize / round).
 // -------------------------------------------------------------------------------------------
 module tf_fp32_add (
   input  wire logic        clk,
@@ -118,53 +294,74 @@ module tf_fp32_add (
   output logic [31:0]      r
 );
   import tf_core_pkg::*;
-  // ---- S1: unpack, specials, order, align ---------------------------------------------------
+  // ---- S0: input register ---------------------------------------------------------------------
+  logic        i_v, i_sub;
+  logic [31:0] i_a, i_b;
+  always_ff @(posedge clk) begin
+    i_v   <= in_valid;
+    i_a   <= a;
+    i_b   <= b;
+    i_sub <= sub;
+    if (!rst_n) i_v <= 1'b0;
+  end
+
+  // ---- S1a: unpack, specials, order ------------------------------------------------------------
   logic        sa, sb;
   logic [7:0]  ea, eb;
   logic [23:0] ma, mb;
   logic        a_nan, b_nan, a_inf, b_inf;
   logic        a_ge;
-  logic        s_top, s_oth;
-  logic [7:0]  e_top, e_oth;
-  logic [23:0] m_top, m_oth;
-  logic [8:0]  d;
-  logic [26:0] o_ext, o_sh;
-  logic        o_st;
   logic        f_en;
   logic [31:0] f_val;
   always_comb begin
-    sa = a[31];
-    sb = b[31] ^ sub;
-    ea = f32_exp1(a);
-    eb = f32_exp1(b);
-    ma = f32_sig(a);
-    mb = f32_sig(b);
-    a_nan = (a[30:23] == 8'hFF) && (a[22:0] != 23'd0);
-    b_nan = (b[30:23] == 8'hFF) && (b[22:0] != 23'd0);
-    a_inf = (a[30:23] == 8'hFF) && (a[22:0] == 23'd0);
-    b_inf = (b[30:23] == 8'hFF) && (b[22:0] == 23'd0);
+    sa = i_a[31];
+    sb = i_b[31] ^ i_sub;
+    ea = f32_exp1(i_a);
+    eb = f32_exp1(i_b);
+    ma = f32_sig(i_a);
+    mb = f32_sig(i_b);
+    a_nan = (i_a[30:23] == 8'hFF) && (i_a[22:0] != 23'd0);
+    b_nan = (i_b[30:23] == 8'hFF) && (i_b[22:0] != 23'd0);
+    a_inf = (i_a[30:23] == 8'hFF) && (i_a[22:0] == 23'd0);
+    b_inf = (i_b[30:23] == 8'hFF) && (i_b[22:0] == 23'd0);
     f_en  = a_nan | b_nan | a_inf | b_inf;
-    if (a_nan) f_val = a | 32'h0040_0000;
-    else if (b_nan) f_val = b | 32'h0040_0000;
+    if (a_nan) f_val = i_a | 32'h0040_0000;
+    else if (b_nan) f_val = i_b | 32'h0040_0000;
     else if (a_inf && b_inf && (sa != sb)) f_val = 32'hFFC0_0000;
-    else if (a_inf) f_val = a;
+    else if (a_inf) f_val = i_a;
     else f_val = {sb, 8'hFF, 23'd0};
-    a_ge  = {ea, ma} >= {eb, mb};
-    s_top = a_ge ? sa : sb;
-    s_oth = a_ge ? sb : sa;
-    e_top = a_ge ? ea : eb;
-    e_oth = a_ge ? eb : ea;
-    m_top = a_ge ? ma : mb;
-    m_oth = a_ge ? mb : ma;
-    d     = {1'b0, e_top} - {1'b0, e_oth};
-    o_ext = {m_oth, 3'b000};
-    if (d >= 9'd27) begin
+    a_ge = {ea, ma} >= {eb, mb};
+  end
+  logic        o_v, o_stop, o_soth, o_fen;
+  logic [31:0] o_fval;
+  logic [7:0]  o_etop;
+  logic [23:0] o_mtop, o_moth;
+  logic [8:0]  o_d;
+  always_ff @(posedge clk) begin
+    o_v    <= i_v;
+    o_stop <= a_ge ? sa : sb;
+    o_soth <= a_ge ? sb : sa;
+    o_etop <= a_ge ? ea : eb;
+    o_mtop <= a_ge ? ma : mb;
+    o_moth <= a_ge ? mb : ma;
+    o_d    <= a_ge ? ({1'b0, ea} - {1'b0, eb}) : ({1'b0, eb} - {1'b0, ea});
+    o_fen  <= f_en;
+    o_fval <= f_val;
+    if (!rst_n) o_v <= 1'b0;
+  end
+
+  // ---- S1b: align the smaller operand (3 guard bits + sticky) ---------------------------------
+  logic [26:0] o_ext, o_sh;
+  logic        o_st;
+  always_comb begin
+    o_ext = {o_moth, 3'b000};
+    if (o_d >= 9'd27) begin
       o_sh = '0;
-      o_st = (m_oth != 24'd0);
+      o_st = (o_moth != 24'd0);
     end else begin
-      o_sh = o_ext >> d;
+      o_sh = o_ext >> o_d;
       o_st = 1'b0;
-      for (int i = 0; i < 27; i++) if ((9'(i) < d) && o_ext[i]) o_st = 1'b1;
+      for (int i = 0; i < 27; i++) if ((9'(i) < o_d) && o_ext[i]) o_st = 1'b1;
     end
   end
 
@@ -173,15 +370,15 @@ module tf_fp32_add (
   logic [27:0] s1_T, s1_O;
   logic signed [13:0] s1_f0;
   always_ff @(posedge clk) begin
-    s1_v    <= in_valid;
-    s1_stop <= s_top;
-    s1_sub  <= s_top ^ s_oth;
-    s1_T    <= {1'b0, m_top, 3'b000};
+    s1_v    <= o_v;
+    s1_stop <= o_stop;
+    s1_sub  <= o_stop ^ o_soth;
+    s1_T    <= {1'b0, o_mtop, 3'b000};
     s1_O    <= {1'b0, o_sh};
     s1_st   <= o_st;
-    s1_f0   <= 14'($signed({6'd0, e_top})) - 14'sd153;
-    s1_fen  <= f_en;
-    s1_fval <= f_val;
+    s1_f0   <= 14'($signed({6'd0, o_etop})) - 14'sd153;
+    s1_fen  <= o_fen;
+    s1_fval <= o_fval;
     if (!rst_n) s1_v <= 1'b0;
   end
 
@@ -210,7 +407,7 @@ module tf_fp32_add (
     if (!rst_n) s2_v <= 1'b0;
   end
 
-  tf_fx_round_f32 #(.W(28), .EW(14)) u_rnd (
+  tf_fx_round_f32_p4 #(.W(28), .EW(14)) u_rnd (
     .clk(clk), .rst_n(rst_n), .in_valid(s2_v), .mag(s2_R), .sign(s2_sign), .f0(s2_f0), .sticky_in(s2_st),
     .force_en(s2_fen), .force_val(s2_fval), .out_valid(out_valid), .res(r)
   );
@@ -231,31 +428,47 @@ module tf_fp32_fma (
   output logic [31:0]      r
 );
   import tf_core_pkg::*;
-  // ---- S1: unpack, specials, significand product --------------------------------------------
+  // Latency FP_LAT_FMA = 10 (WP-2.2b): S0 input + significand decode, S1 product / specials,
+  // S2a frame select, S2b align, S3a add / subtract, S3b magnitude, 4-stage normalize / round.
+  // ---- S0: inputs, significands ----------------------------------------------------------------
+  logic        i_v;
+  logic [31:0] i_a, i_b, i_c;
+  logic [23:0] i_ma, i_mb;
+  always_ff @(posedge clk) begin
+    i_v  <= in_valid;
+    i_a  <= a;
+    i_b  <= b;
+    i_c  <= c;
+    i_ma <= f32_sig(a);
+    i_mb <= f32_sig(b);
+    if (!rst_n) i_v <= 1'b0;
+  end
+
+  // ---- S1: specials, significand product -----------------------------------------------------
   logic        a_nan, b_nan, c_nan, a_inf, b_inf, c_inf, a_zero, b_zero, c_zero;
   logic        sp;
   logic        f_en;
   logic [31:0] f_val;
   always_comb begin
-    a_nan = (a[30:23] == 8'hFF) && (a[22:0] != 23'd0);
-    b_nan = (b[30:23] == 8'hFF) && (b[22:0] != 23'd0);
-    c_nan = (c[30:23] == 8'hFF) && (c[22:0] != 23'd0);
-    a_inf = (a[30:23] == 8'hFF) && (a[22:0] == 23'd0);
-    b_inf = (b[30:23] == 8'hFF) && (b[22:0] == 23'd0);
-    c_inf = (c[30:23] == 8'hFF) && (c[22:0] == 23'd0);
-    a_zero = (a[30:0] == 31'd0);
-    b_zero = (b[30:0] == 31'd0);
-    c_zero = (c[30:0] == 31'd0);
-    sp = a[31] ^ b[31];
+    a_nan = (i_a[30:23] == 8'hFF) && (i_a[22:0] != 23'd0);
+    b_nan = (i_b[30:23] == 8'hFF) && (i_b[22:0] != 23'd0);
+    c_nan = (i_c[30:23] == 8'hFF) && (i_c[22:0] != 23'd0);
+    a_inf = (i_a[30:23] == 8'hFF) && (i_a[22:0] == 23'd0);
+    b_inf = (i_b[30:23] == 8'hFF) && (i_b[22:0] == 23'd0);
+    c_inf = (i_c[30:23] == 8'hFF) && (i_c[22:0] == 23'd0);
+    a_zero = (i_a[30:0] == 31'd0);
+    b_zero = (i_b[30:0] == 31'd0);
+    c_zero = (i_c[30:0] == 31'd0);
+    sp = i_a[31] ^ i_b[31];
     f_en  = 1'b1;
     f_val = 32'd0;
-    if (a_nan) f_val = a | 32'h0040_0000;
-    else if (b_nan) f_val = b | 32'h0040_0000;
-    else if (c_nan) f_val = c | 32'h0040_0000;
+    if (a_nan) f_val = i_a | 32'h0040_0000;
+    else if (b_nan) f_val = i_b | 32'h0040_0000;
+    else if (c_nan) f_val = i_c | 32'h0040_0000;
     else if ((a_inf && b_zero) || (b_inf && a_zero)) f_val = 32'hFFC0_0000;
-    else if (a_inf || b_inf) f_val = (c_inf && (c[31] != sp)) ? 32'hFFC0_0000 : {sp, 8'hFF, 23'd0};
-    else if (c_inf) f_val = c;
-    else if (a_zero || b_zero) f_val = c_zero ? {sp & c[31], 31'd0} : c;
+    else if (a_inf || b_inf) f_val = (c_inf && (i_c[31] != sp)) ? 32'hFFC0_0000 : {sp, 8'hFF, 23'd0};
+    else if (c_inf) f_val = i_c;
+    else if (a_zero || b_zero) f_val = c_zero ? {sp & i_c[31], 31'd0} : i_c;
     else f_en = 1'b0;
   end
 
@@ -265,48 +478,62 @@ module tf_fp32_fma (
   logic [23:0] s1_C;
   logic signed [11:0] s1_ep, s1_ec;
   always_ff @(posedge clk) begin
-    s1_v    <= in_valid;
+    s1_v    <= i_v;
     s1_fen  <= f_en;
     s1_fval <= f_val;
     s1_sp   <= sp;
-    s1_sc   <= c[31];
+    s1_sc   <= i_c[31];
     s1_cz   <= c_zero;
-    s1_P    <= f32_sig(a) * f32_sig(b);
-    s1_C    <= f32_sig(c);
-    s1_ep   <= 12'($signed({4'd0, f32_exp1(a)})) + 12'($signed({4'd0, f32_exp1(b)})) - 12'sd300;
-    s1_ec   <= 12'($signed({4'd0, f32_exp1(c)})) - 12'sd150;
+    s1_P    <= i_ma * i_mb;
+    s1_C    <= f32_sig(i_c);
+    s1_ep   <= 12'($signed({4'd0, f32_exp1(i_a)})) + 12'($signed({4'd0, f32_exp1(i_b)})) - 12'sd300;
+    s1_ec   <= 12'($signed({4'd0, f32_exp1(i_c)})) - 12'sd150;
     if (!rst_n) s1_v <= 1'b0;
   end
 
-  // ---- S2: align into a 77-bit frame (top operand MSB slot at bit 75, bit 76 = carry) --------
-  logic               case_p;
-  logic signed [12:0] pos;
-  logic [47:0]        X;
-  logic [76:0]        T, O;
-  logic               ost;
-  logic signed [13:0] f0;
-  always_comb begin
-    case_p = s1_cz || ((s1_ep + 12'sd48) >= (s1_ec + 12'sd24));
+  // ---- S2a: frame select (top operand MSB slot at bit 75 of a 77-bit frame, bit 76 = carry) ----
+  logic        case_p;
+  logic        t_v, t_fen, t_stop, t_soth, t_sub;
+  logic [31:0] t_fval;
+  logic [76:0] t_T;
+  logic [47:0] t_X;
+  logic signed [12:0] t_pos;
+  logic signed [13:0] t_f0;
+  always_comb case_p = s1_cz || ((s1_ep + 12'sd48) >= (s1_ec + 12'sd24));
+  always_ff @(posedge clk) begin
     if (case_p) begin
-      T   = {1'b0, s1_P, 28'd0};
-      f0  = 14'(s1_ep) - 14'sd28;
-      pos = 13'(s1_ec) - 13'(s1_ep) + 13'sd28;
-      X   = {24'd0, s1_C};
+      t_T   <= {1'b0, s1_P, 28'd0};
+      t_f0  <= 14'(s1_ep) - 14'sd28;
+      t_pos <= 13'(s1_ec) - 13'(s1_ep) + 13'sd28;
+      t_X   <= {24'd0, s1_C};
     end else begin
-      T   = {1'b0, s1_C, 52'd0};
-      f0  = 14'(s1_ec) - 14'sd52;
-      pos = 13'(s1_ep) - 13'(s1_ec) + 13'sd52;
-      X   = s1_P;
+      t_T   <= {1'b0, s1_C, 52'd0};
+      t_f0  <= 14'(s1_ec) - 14'sd52;
+      t_pos <= 13'(s1_ep) - 13'(s1_ec) + 13'sd52;
+      t_X   <= s1_P;
     end
+    t_v    <= s1_v;
+    t_fen  <= s1_fen;
+    t_fval <= s1_fval;
+    t_stop <= case_p ? s1_sp : s1_sc;
+    t_soth <= case_p ? s1_sc : s1_sp;
+    t_sub  <= s1_sp ^ s1_sc;
+    if (!rst_n) t_v <= 1'b0;
+  end
+
+  // ---- S2b: align the other operand (sticky below the frame) --------------------------------
+  logic [76:0] O;
+  logic        ost;
+  always_comb begin
     ost = 1'b0;
-    if (pos >= 13'sd0) begin
-      O = {29'd0, X} << pos;
-    end else if (pos <= -13'sd48) begin
+    if (t_pos >= 13'sd0) begin
+      O = {29'd0, t_X} << t_pos;
+    end else if (t_pos <= -13'sd48) begin
       O = '0;
-      ost = (X != 48'd0);
+      ost = (t_X != 48'd0);
     end else begin
-      O = {29'd0, X >> (-pos)};
-      for (int i = 0; i < 48; i++) if ((13'(i) < -pos) && X[i]) ost = 1'b1;
+      O = {29'd0, t_X >> (-t_pos)};
+      for (int i = 0; i < 48; i++) if ((13'(i) < -t_pos) && t_X[i]) ost = 1'b1;
     end
   end
 
@@ -315,34 +542,50 @@ module tf_fp32_fma (
   logic [76:0] s2_T, s2_O;
   logic signed [13:0] s2_f0;
   always_ff @(posedge clk) begin
-    s2_v    <= s1_v;
-    s2_fen  <= s1_fen;
-    s2_fval <= s1_fval;
-    s2_T    <= T;
+    s2_v    <= t_v;
+    s2_fen  <= t_fen;
+    s2_fval <= t_fval;
+    s2_T    <= t_T;
     s2_O    <= O;
     s2_st   <= ost;
-    s2_f0   <= f0;
-    s2_stop <= case_p ? s1_sp : s1_sc;
-    s2_soth <= case_p ? s1_sc : s1_sp;
-    s2_sub  <= s1_sp ^ s1_sc;
+    s2_f0   <= t_f0;
+    s2_stop <= t_stop;
+    s2_soth <= t_soth;
+    s2_sub  <= t_sub;
     if (!rst_n) s2_v <= 1'b0;
   end
 
-  // ---- S3: add / subtract, magnitude ---------------------------------------------------------
-  logic [77:0] Rs;
+  // ---- S3a: add / subtract ---------------------------------------------------------------------
+  logic        r_v, r_fen, r_stop, r_soth, r_sub, r_st;
+  logic [31:0] r_fval;
+  logic [77:0] r_Rs;
+  logic signed [13:0] r_f0;
+  always_ff @(posedge clk) begin
+    if (s2_sub) r_Rs <= {1'b0, s2_T} - {1'b0, s2_O} - {77'd0, s2_st};
+    else r_Rs <= {1'b0, s2_T} + {1'b0, s2_O};
+    r_v    <= s2_v;
+    r_fen  <= s2_fen;
+    r_fval <= s2_fval;
+    r_stop <= s2_stop;
+    r_soth <= s2_soth;
+    r_sub  <= s2_sub;
+    r_st   <= s2_st;
+    r_f0   <= s2_f0;
+    if (!rst_n) r_v <= 1'b0;
+  end
+
+  // ---- S3b: magnitude and sign ---------------------------------------------------------------
   logic [76:0] mag;
   logic        rsign;
   always_comb begin
-    if (s2_sub) Rs = {1'b0, s2_T} - {1'b0, s2_O} - {77'd0, s2_st};
-    else Rs = {1'b0, s2_T} + {1'b0, s2_O};
-    if (Rs[77]) begin           // negative: only possible without sticky
-      mag   = 77'(-Rs);
-      rsign = s2_soth;
+    if (r_Rs[77]) begin         // negative: only possible without sticky
+      mag   = 77'(-r_Rs);
+      rsign = r_soth;
     end else begin
-      mag   = Rs[76:0];
-      rsign = s2_stop;
+      mag   = r_Rs[76:0];
+      rsign = r_stop;
     end
-    if (mag == 77'd0 && !s2_st) rsign = s2_sub ? 1'b0 : s2_stop;
+    if (r_Rs == 78'd0 && !r_st) rsign = r_sub ? 1'b0 : r_stop;
   end
 
   logic        s3_v, s3_fen, s3_sign, s3_st;
@@ -350,17 +593,17 @@ module tf_fp32_fma (
   logic [76:0] s3_mag;
   logic signed [13:0] s3_f0;
   always_ff @(posedge clk) begin
-    s3_v    <= s2_v;
-    s3_fen  <= s2_fen;
-    s3_fval <= s2_fval;
+    s3_v    <= r_v;
+    s3_fen  <= r_fen;
+    s3_fval <= r_fval;
     s3_mag  <= mag;
     s3_sign <= rsign;
-    s3_st   <= s2_st;
-    s3_f0   <= s2_f0;
+    s3_st   <= r_st;
+    s3_f0   <= r_f0;
     if (!rst_n) s3_v <= 1'b0;
   end
 
-  tf_fx_round_f32 #(.W(77), .EW(14)) u_rnd (
+  tf_fx_round_f32_p4 #(.W(77), .EW(14)) u_rnd (
     .clk(clk), .rst_n(rst_n), .in_valid(s3_v), .mag(s3_mag), .sign(s3_sign), .f0(s3_f0), .sticky_in(s3_st),
     .force_en(s3_fen), .force_val(s3_fval), .out_valid(out_valid), .res(r)
   );
@@ -379,15 +622,15 @@ module tf_fp32_div (
   output logic [31:0]      r
 );
   import tf_core_pkg::*;
+  // Latency FP_LAT_DIV = 33 (WP-2.2b): S0a specials + leading zeros, S0b normalize, 27 quotient
+  // stages, 4-stage normalize / round.
   localparam int QB = 27;
-  // ---- S0: specials, pre-normalize subnormal significands ------------------------------------
+  // ---- S0a: specials, significands, leading zeros (subnormals) ----------------------------------
   logic        a_nan, b_nan, a_inf, b_inf, a_zero, b_zero, s;
   logic        f_en;
   logic [31:0] f_val;
   logic [4:0]  lza, lzb;
   logic [23:0] sga, sgb;
-  logic [23:0] na, nb;
-  logic signed [11:0] f0;
   always_comb begin
     a_nan  = (a[30:23] == 8'hFF) && (a[22:0] != 23'd0);
     b_nan  = (b[30:23] == 8'hFF) && (b[22:0] != 23'd0);
@@ -410,11 +653,34 @@ module tf_fp32_div (
     lzb = 5'd0;
     for (int i = 0; i < 24; i++) if (sga[i]) lza = 5'(23 - i);
     for (int i = 0; i < 24; i++) if (sgb[i]) lzb = 5'(23 - i);
-    na = sga << lza;
-    nb = sgb << lzb;
+  end
+  logic        p_v, p_s, p_fen;
+  logic [31:0] p_fval;
+  logic [23:0] p_sga, p_sgb;
+  logic [4:0]  p_lza, p_lzb;
+  logic [7:0]  p_ea, p_eb;
+  always_ff @(posedge clk) begin
+    p_v    <= in_valid;
+    p_s    <= s;
+    p_fen  <= f_en;
+    p_fval <= f_val;
+    p_sga  <= sga;
+    p_sgb  <= sgb;
+    p_lza  <= lza;
+    p_lzb  <= lzb;
+    p_ea   <= f32_exp1(a);
+    p_eb   <= f32_exp1(b);
+    if (!rst_n) p_v <= 1'b0;
+  end
+  // ---- S0b: normalize, exponent -------------------------------------------------------------------
+  logic [23:0] na, nb;
+  logic signed [11:0] f0;
+  always_comb begin
+    na = p_sga << p_lza;
+    nb = p_sgb << p_lzb;
     // value = q * 2^((ea' - lza) - (eb' - lzb) - 26), q = floor(na * 2^26 / nb)
-    f0 = 12'($signed({4'd0, f32_exp1(a)})) - 12'($signed({7'd0, lza}))
-       - 12'($signed({4'd0, f32_exp1(b)})) + 12'($signed({7'd0, lzb})) - 12'sd26;
+    f0 = 12'($signed({4'd0, p_ea})) - 12'($signed({7'd0, p_lza}))
+       - 12'($signed({4'd0, p_eb})) + 12'($signed({7'd0, p_lzb})) - 12'sd26;
   end
 
   logic [24:0] st_r   [QB+1];
@@ -427,13 +693,13 @@ module tf_fp32_div (
   logic signed [11:0] st_f0 [QB+1];
 
   always_ff @(posedge clk) begin
-    st_v[0]   <= in_valid;
+    st_v[0]   <= p_v;
     st_r[0]   <= {1'b0, na};
     st_q[0]   <= '0;
     st_d[0]   <= nb;
-    st_s[0]   <= s;
-    st_fen[0] <= f_en;
-    st_fv[0]  <= f_val;
+    st_s[0]   <= p_s;
+    st_fen[0] <= p_fen;
+    st_fv[0]  <= p_fval;
     st_f0[0]  <= f0;
     if (!rst_n) st_v[0] <= 1'b0;
   end
@@ -459,7 +725,7 @@ module tf_fp32_div (
     end
   end
 
-  tf_fx_round_f32 #(.W(QB), .EW(12)) u_rnd (
+  tf_fx_round_f32_p4 #(.W(QB), .EW(12)) u_rnd (
     .clk(clk), .rst_n(rst_n), .in_valid(st_v[QB]), .mag(st_q[QB]), .sign(st_s[QB]), .f0(st_f0[QB]),
     .sticky_in(st_r[QB] != 25'd0), .force_en(st_fen[QB]), .force_val(st_fv[QB]),
     .out_valid(out_valid), .res(r)
@@ -528,7 +794,8 @@ module tf_silu_mul #(
   output logic [31:0]        h,
   output logic [TW-1:0]      out_tag
 );
-  localparam int LF = 5, LA = 4, LD = 30;
+  import tf_core_pkg::*;
+  localparam int LF = FP_LAT_FMA, LA = FP_LAT_ADD, LD = FP_LAT_DIV;
   localparam logic [31:0] R_MAGIC = 32'h4B40_0000;  // 0x1.8p23
   localparam logic [31:0] LOG2E   = 32'h3FB8_AA3B;  // 0x1.715476p+0
   localparam logic [31:0] LN2HI   = 32'h3F31_7200;  // 0x1.62e4p-1
@@ -659,9 +926,25 @@ module tf_q8_0_quant #(
   output logic [TW-1:0]       out_tag
 );
   import tf_core_pkg::*;
-  localparam int LD = 30, LF = 5;
+  localparam int LD = FP_LAT_DIV, LF = FP_LAT_FMA;
   localparam int NBLK = 8;                 // blocks in flight (>= LD/8 + 3)
   localparam logic [31:0] F127 = 32'h42FE_0000;
+
+  // ---- input register with the beat's max |x| (tree; WP-2.2b timing) --------------------------
+  logic          p_v;
+  logic [127:0]  p_x;
+  logic [TW-1:0] p_tag;
+  logic [30:0]   p_m;
+  always_ff @(posedge clk) begin
+    logic [30:0] m01, m23;
+    m01 = (in_x[30:0]  > in_x[62:32])  ? in_x[30:0]  : in_x[62:32];
+    m23 = (in_x[94:64] > in_x[126:96]) ? in_x[94:64] : in_x[126:96];
+    p_m   <= (m01 > m23) ? m01 : m23;
+    p_v   <= in_valid;
+    p_x   <= in_x;
+    p_tag <= in_tag;
+    if (!rst_n) p_v <= 1'b0;
+  end
 
   // ---- block assembly + max |x| ---------------------------------------------------------------
   logic [2:0]    beat;
@@ -670,9 +953,8 @@ module tf_q8_0_quant #(
   logic [TW-1:0] tag_c;
   logic [30:0]   m4;
   always_comb begin
-    m4 = amax;
-    if (beat == 3'd0) m4 = 31'd0;
-    for (int i = 0; i < 4; i++) if (in_x[32*i +: 31] > m4) m4 = in_x[32*i +: 31];
+    m4 = (beat == 3'd0) ? 31'd0 : amax;
+    if (p_m > m4) m4 = p_m;
   end
 
   logic          done_v;
@@ -681,16 +963,16 @@ module tf_q8_0_quant #(
   logic [TW-1:0] done_tag;
   always_ff @(posedge clk) begin
     done_v <= 1'b0;
-    if (in_valid) begin
-      blk[128*beat +: 128] <= in_x;
+    if (p_v) begin
+      blk[128*beat +: 128] <= p_x;
       amax <= m4;
-      if (beat == 3'd0) tag_c <= in_tag;
+      if (beat == 3'd0) tag_c <= p_tag;
       beat <= beat + 3'd1;
       if (beat == 3'd7) begin
         done_v   <= 1'b1;
-        done_blk <= {in_x, blk[895:0]};
+        done_blk <= {p_x, blk[895:0]};
         done_max <= m4;
-        done_tag <= (beat == 3'd0) ? in_tag : tag_c;
+        done_tag <= (beat == 3'd0) ? p_tag : tag_c;
       end
     end
     if (!rst_n) beat <= 3'd0;
@@ -717,13 +999,22 @@ module tf_q8_0_quant #(
   tf_fp32_div u_div (.clk(clk), .rst_n(rst_n), .in_valid(dv_in), .a(dv_a), .b(dv_b), .out_valid(dv_ov), .r(dv_r));
   logic dv_is_id;
   tf_delay_v #(LD) d_isid (.clk(clk), .rst_n(rst_n), .d(id_pend), .q(dv_is_id));
+  // fp16 scale: f32_to_f16_rne in 2 register stages (WP-2.2b timing)
+  logic  cvd_v;
+  h16a_t cvd_a;
+  always_ff @(posedge clk) begin
+    cvd_v <= dv_ov && !dv_is_id;
+    cvd_a <= f32_to_f16_rne_a(dv_r);
+    if (!rst_n) cvd_v <= 1'b0;
+  end
 
   // ---- block FIFO (in order) ---------------------------------------------------------------
-  logic [1023:0] bq_x   [NBLK];
-  logic [30:0]   bq_max [NBLK];
-  logic [TW-1:0] bq_tag [NBLK];
-  logic [15:0]   bq_d   [NBLK];
-  logic [31:0]   bq_id  [NBLK];
+  // (registers: asynchronous reads feed the multiplier beats directly)
+  (* ramstyle = "logic" *) logic [1023:0] bq_x   [NBLK];
+  (* ramstyle = "logic" *) logic [30:0]   bq_max [NBLK];
+  (* ramstyle = "logic" *) logic [TW-1:0] bq_tag [NBLK];
+  (* ramstyle = "logic" *) logic [15:0]   bq_d   [NBLK];
+  (* ramstyle = "logic" *) logic [31:0]   bq_id  [NBLK];
   logic [$clog2(NBLK)-1:0] bq_wp, bq_dp, bq_ip, bq_rp;
   logic [$clog2(NBLK):0]   bq_ready;      // blocks with id available
   logic          mul_busy;
@@ -740,8 +1031,8 @@ module tf_q8_0_quant #(
       bq_tag[bq_wp] <= done_tag;
       bq_wp <= bq_wp + 1'b1;
     end
-    if (dv_ov && !dv_is_id) begin
-      bq_d[bq_dp] <= f32_to_f16_rne(dv_r);
+    if (cvd_v) begin
+      bq_d[bq_dp] <= f32_to_f16_rne_b(cvd_a);
       bq_dp <= bq_dp + 1'b1;
     end
     if (dv_ov && dv_is_id) begin
@@ -791,18 +1082,28 @@ module tf_q8_0_quant #(
     d_hold <= bq_d[bq_rp];
     t_hold <= bq_tag[bq_rp];
   end
-  tf_delay #(16, LF) d_dd (.clk(clk), .d(d_hold), .q(d_o));
-  tf_delay #(TW, LF) d_tt (.clk(clk), .d(t_hold), .q(t_o));
+  // the int8 conversion takes 2 register stages (WP-2.2b timing): scale / tag one cycle later too
+  tf_delay #(16, LF + 1) d_dd (.clk(clk), .d(d_hold), .q(d_o));
+  tf_delay #(TW, LF + 1) d_tt (.clk(clk), .d(t_hold), .q(t_o));
+  logic       i8_v;
+  logic [2:0] i8_mb;
+  i8a_t       i8_a [4];
+  always_ff @(posedge clk) begin
+    i8_v  <= mprod_v;
+    i8_mb <= mb;
+    for (int i = 0; i < 4; i++) i8_a[i] <= f32_rne_int8_a(mprod[i]);
+    if (!rst_n) i8_v <= 1'b0;
+  end
 
   logic [255:0] qacc;
   always_ff @(posedge clk) begin
     out_valid <= 1'b0;
-    if (mprod_v) begin
-      for (int i = 0; i < 4; i++) qacc[32*mb + 8*i +: 8] <= f32_rne_int8(mprod[i]);
-      if (mb == 3'd7) begin
+    if (i8_v) begin
+      for (int i = 0; i < 4; i++) qacc[32*i8_mb + 8*i +: 8] <= f32_rne_int8_b(i8_a[i]);
+      if (i8_mb == 3'd7) begin
         out_valid <= 1'b1;
         out_qs    <= qacc;
-        for (int i = 0; i < 4; i++) out_qs[224 + 8*i +: 8] <= f32_rne_int8(mprod[i]);
+        for (int i = 0; i < 4; i++) out_qs[224 + 8*i +: 8] <= f32_rne_int8_b(i8_a[i]);
         out_d     <= d_o;
         out_tag   <= t_o;
       end
@@ -826,6 +1127,7 @@ module tf_topk_filter #(
   input  wire logic [$clog2(NL)-1:0]   ins_list,
   input  wire logic [31:0]             ins_val,
   input  wire logic [31:0]             ins_idx,
+  output logic                         ins_busy,   // an accepted insertion is not yet applied
   input  wire logic [$clog2(NL)-1:0]   rd_list,
   input  wire logic [$clog2(KM)-1:0]   rd_pos,
   output logic [31:0]                  rd_val,
@@ -833,48 +1135,97 @@ module tf_topk_filter #(
   output logic                         rd_ok
 );
   import tf_core_pkg::*;
-  logic [31:0] key [NL][KM];
-  logic [31:0] val [NL][KM];
-  logic [31:0] idx [NL][KM];
+  // registers (never inferred RAM: every entry is compared / shifted each cycle)
+  (* ramstyle = "logic" *) logic [31:0] key [NL][KM];
+  (* ramstyle = "logic" *) logic [31:0] val [NL][KM];
+  (* ramstyle = "logic" *) logic [31:0] idx [NL][KM];
   logic        ok  [NL][KM];
 
-  logic [31:0] nkey;
-  logic [KM-1:0] better, first;
+  // Insertion pipeline (WP-2.2b timing; one insertion per cycle, applied in order):
+  //   R0  request capture            R   order key
+  //   A   compares against the requested list            (combinational on R)
+  //   B   shift / insert at the first "better" position  (registered compare vector)
+  // A compares against the list as it will be after the insertion that is in B during the same
+  // cycle (same list): entries above B's insertion point are unchanged, the entry at the point
+  // is B's new pair, the entries below it are the old ones shifted by one.
+  localparam int LW = $clog2(NL);
+  logic          r0_v, r_v, b_v;
+  logic [LW-1:0] r0_list, r_list, b_list;
+  logic [31:0]   r0_val, r0_idx, r_val, r_idx, nkey, b_val, b_idx, b_key;
+  logic [KM-1:0] b_better;
+  always_ff @(posedge clk) begin
+    r0_v    <= ins_valid;
+    r0_list <= ins_list;
+    r0_val  <= ins_val;
+    r0_idx  <= ins_idx;
+    r_v     <= r0_v;
+    r_list  <= r0_list;
+    r_val   <= r0_val;
+    r_idx   <= r0_idx;
+    nkey    <= f32_order_key(r0_val);
+    if (!rst_n) begin
+      r0_v <= 1'b0;
+      r_v  <= 1'b0;
+    end
+  end
+  assign ins_busy = r0_v | r_v | b_v;
+
+  // A: compares against every list in parallel, then the requested list's vector is selected.
+  // "better" = larger order key, ties -> smaller index, written as one 64-bit compare (one carry
+  // chain; WP-2.2b timing): (nkey > key) || (nkey == key && r_idx < idx) <=> {nkey, ~r_idx} > {key, ~idx}
+  logic [KM-1:0] c_l [NL];
+  logic [KM-1:0] c, better_n, b_first;
+  logic          c_b, fwd;
   always_comb begin
-    nkey = f32_order_key(ins_val);
-    for (int i = 0; i < KM; i++)
-      better[i] = !ok[ins_list][i] || (nkey > key[ins_list][i]) ||
-                  ((nkey == key[ins_list][i]) && (ins_idx < idx[ins_list][i]));
-    first = better & ~{better[KM-2:0], 1'b0};   // insertion point (list is sorted)
+    for (int l = 0; l < NL; l++)
+      for (int i = 0; i < KM; i++)
+        c_l[l][i] = !ok[l][i] || ({nkey, ~r_idx} > {key[l][i], ~idx[l][i]});
+    c       = c_l[r_list];
+    c_b     = {nkey, ~r_idx} > {b_key, ~b_idx};
+    fwd     = b_v && (b_list == r_list);
+    b_first = b_better & ~{b_better[KM-2:0], 1'b0};      // B's insertion point (list is sorted)
+    better_n[0] = (fwd && b_better[0]) ? c_b : c[0];      // (b_better[0] set implies b_first[0])
+    for (int i = 1; i < KM; i++) begin
+      if (!fwd || !b_better[i]) better_n[i] = c[i];
+      else if (b_first[i]) better_n[i] = c_b;
+      else better_n[i] = c[i-1];
+    end
   end
 
   always_ff @(posedge clk) begin
-    if (ins_valid) begin
+    b_v      <= r_v;
+    b_list   <= r_list;
+    b_val    <= r_val;
+    b_idx    <= r_idx;
+    b_key    <= nkey;
+    b_better <= better_n;
+    if (b_v) begin
       // entries at / below the insertion point shift down by one, the new pair lands at it
       for (int i = KM - 1; i >= 1; i--) begin
-        if (better[i]) begin
-          if (first[i]) begin
-            key[ins_list][i] <= nkey;
-            val[ins_list][i] <= ins_val;
-            idx[ins_list][i] <= ins_idx;
-            ok[ins_list][i]  <= 1'b1;
+        if (b_better[i]) begin
+          if (b_first[i]) begin
+            key[b_list][i] <= b_key;
+            val[b_list][i] <= b_val;
+            idx[b_list][i] <= b_idx;
+            ok[b_list][i]  <= 1'b1;
           end else begin
-            key[ins_list][i] <= key[ins_list][i-1];
-            val[ins_list][i] <= val[ins_list][i-1];
-            idx[ins_list][i] <= idx[ins_list][i-1];
-            ok[ins_list][i]  <= ok[ins_list][i-1];
+            key[b_list][i] <= key[b_list][i-1];
+            val[b_list][i] <= val[b_list][i-1];
+            idx[b_list][i] <= idx[b_list][i-1];
+            ok[b_list][i]  <= ok[b_list][i-1];
           end
         end
       end
-      if (better[0]) begin             // first[0] == better[0]
-        key[ins_list][0] <= nkey;
-        val[ins_list][0] <= ins_val;
-        idx[ins_list][0] <= ins_idx;
-        ok[ins_list][0]  <= 1'b1;
+      if (b_better[0]) begin             // b_first[0] == b_better[0]
+        key[b_list][0] <= b_key;
+        val[b_list][0] <= b_val;
+        idx[b_list][0] <= b_idx;
+        ok[b_list][0]  <= 1'b1;
       end
     end
     if (clear || !rst_n)
       for (int l = 0; l < NL; l++) for (int i = 0; i < KM; i++) ok[l][i] <= 1'b0;
+    if (!rst_n) b_v <= 1'b0;
   end
 
   assign rd_val = val[rd_list][rd_pos];
@@ -960,10 +1311,16 @@ module fp32_assist_unit (
   );
 
   // ---- line packer: 4 consecutive Q8_0 blocks -> one activation line ------------------------
-  logic [767:0] pq;
-  logic [47:0]  pd;
+  // (the line scales follow in 2 stages: q80_line_scales split as in tf_act_loader; WP-2.2b)
+  logic [767:0]  pq;
+  logic [47:0]   pd;
+  logic          pk_v;
+  logic [1:0]    pk_bank;
+  logic [8:0]    pk_addr;
+  logic [1023:0] pk_qs;
+  logic [63:0]   pk_d16;
   always_ff @(posedge clk) begin
-    lw_valid <= 1'b0;
+    pk_v <= 1'b0;
     if (qb_v) begin
       // block index within the token = vector index / 8
       logic [6:0] bidx;
@@ -973,12 +1330,52 @@ module fp32_assist_unit (
         2'd1: begin pq[511:256] <= qb_qs; pd[31:16] <= qb_d; end
         2'd2: begin pq[767:512] <= qb_qs; pd[47:32] <= qb_d; end
         default: begin
-          lw_valid <= 1'b1;
-          lw_bank  <= qb_tag[11:10];
-          lw_addr  <= line_base + 9'(qb_tag[15:12]) * lines_per_tok + 9'(bidx[6:2]);
-          lw_data  <= {7'd0, q80_line_scales({qb_d, pd}), qb_qs, pq};
+          pk_v    <= 1'b1;
+          pk_bank <= qb_tag[11:10];
+          pk_addr <= line_base + 9'(qb_tag[15:12]) * lines_per_tok + 9'(bidx[6:2]);
+          pk_qs   <= {qb_qs, pq};
+          pk_d16  <= {qb_d, pd};
         end
       endcase
+    end
+    if (!rst_n) pk_v <= 1'b0;
+  end
+  logic          la_v;
+  logic [1:0]    la_bank;
+  logic [8:0]    la_addr;
+  logic [1023:0] la_qs;
+  logic [4:0]    la_lo;
+  logic [4:0]    la_sh [4];
+  logic [10:0]   la_sig [4];
+  logic          la_sgn [4];
+  always_ff @(posedge clk) begin
+    logic [4:0] ex [4];
+    logic [4:0] l01, l23, lo;
+    for (int s = 0; s < 4; s++) ex[s] = f16_exp1(pk_d16[16*s +: 16]);
+    l01 = (ex[1] < ex[0]) ? ex[1] : ex[0];
+    l23 = (ex[3] < ex[2]) ? ex[3] : ex[2];
+    lo  = (l23 < l01) ? l23 : l01;
+    for (int s = 0; s < 4; s++) begin
+      la_sh[s]  <= ex[s] - lo;
+      la_sig[s] <= f16_sig(pk_d16[16*s +: 16]);
+      la_sgn[s] <= pk_d16[16*s + 15];
+    end
+    la_lo   <= lo;
+    la_v    <= pk_v;
+    la_bank <= pk_bank;
+    la_addr <= pk_addr;
+    la_qs   <= pk_qs;
+    if (!rst_n) la_v <= 1'b0;
+  end
+  always_ff @(posedge clk) begin
+    lw_valid <= la_v;
+    lw_bank  <= la_bank;
+    lw_addr  <= la_addr;
+    lw_data  <= {7'd0, la_lo, 164'd0, la_qs};
+    for (int s = 0; s < 4; s++) begin
+      logic [40:0] a;
+      a = 41'(la_sig[s]) << la_sh[s];
+      lw_data[1024 + 41*s +: 41] <= la_sgn[s] ? -a : a;
     end
     if (!rst_n) lw_valid <= 1'b0;
   end

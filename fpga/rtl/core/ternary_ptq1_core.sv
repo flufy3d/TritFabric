@@ -93,8 +93,13 @@ module ternary_ptq1_core #(
       goff8 = 7'(g_off(i) / 8);
     end
   end
-  wire [31:0] need = bund_base + 32'(gw) + 32'(gsp);
-  wire        can_issue = run && ($signed(avail - need) >= 0);
+  // Issue test (WP-2.2b timing): room = avail - bund_base is registered (kept consistent with
+  // bund_base; avail one cycle stale = conservative), so the test is a short compare against the
+  // group's last word: avail - (bund_base + gw + gsp) >= 0  <=>  room >= 0 and room >= gw + gsp.
+  logic signed [31:0] room;
+  logic [31:0]        bund_next;  // bund_base + 25
+  wire  [5:0]         g_need = 6'(gw) + 6'(gsp);
+  wire        can_issue = run && !room[31] && (room[30:0] >= 31'(g_need));
   wire [3:0]  gcol = (rps == 3'd4) ? {2'b00, g[3:2]} : (rps == 3'd2) ? {1'b0, g[3:1]} : g;
   wire [1:0]  gslot = (rps == 3'd4) ? g[1:0] : (rps == 3'd2) ? {1'b0, g[0]} : 2'd0;
   wire        g_last_grp = (g == 4'd15);
@@ -108,21 +113,26 @@ module ternary_ptq1_core #(
       tt        <= 4'd0;
       n_tiles   <= 4'((n_tok + 7'd3) >> 2);
       bund_base <= ring_base;
+      bund_next <= ring_base + 32'd25;
       rel       <= ring_base;
+      room      <= $signed(avail - ring_base);
     end else if (can_issue) begin
       g <= g + 4'd1;
       if (g_last_grp) begin
         if (t_last) begin
           tt <= 4'd0;
           bn <= bn + 16'd1;
-          bund_base <= bund_base + 32'd25;
-          rel <= bund_base + 32'd25;               // whole bundle consumed by all tiles
+          bund_base <= bund_next;
+          bund_next <= bund_next + 32'd25;
+          rel <= bund_next;                        // whole bundle consumed by all tiles
           if (bn == n_bundles - 16'd1) run <= 1'b0;
         end else begin
           tt <= tt + 4'd1;
         end
       end
     end
+    // room follows bund_base: parallel differences, selected by the next-state case
+    if (!start) room <= (can_issue && g_last_grp && t_last) ? $signed(avail - bund_next) : $signed(avail - bund_base);
     if (!rst_n) begin
       run <= 1'b0;
       rel <= 32'd0;
@@ -132,9 +142,12 @@ module ternary_ptq1_core #(
   assign win_req  = can_issue;
   assign win_base = bund_base + 32'(gw);
   assign act_re   = can_issue;
-  assign act_addr = act_base + 9'(tt) * 9'(nb) + 9'(gcol);
+  // tt * nb: nb = 16 / 8 / 4 is a power of two (a shift; was a DSP product in front of the banks)
+  wire [8:0] tt_nb = (kmode == 2'd1) ? {2'b00, tt, 3'b000} : (kmode == 2'd2) ? {3'b000, tt, 2'b00} : {1'b0, tt, 4'b0000};
+  assign act_addr = act_base + tt_nb + 9'(gcol);
 
-  // metadata pipeline: issue (c0) -> window data (c2)
+  // metadata pipeline: issue (c0) -> window data at c0 + WIN_LAT (called c2 below: the window and
+  // the activation lines arrive through the hop registers of tf_matrix_core, see tf_core_pkg)
   typedef struct packed {
     logic        v;
     logic [6:0]  off8;
@@ -145,7 +158,9 @@ module ternary_ptq1_core #(
     logic [24:0] row0;       // row of lane 0 for this slot
     logic        proj;
   } meta_t;
-  meta_t m0, m1, m2;
+  meta_t m0, m2;
+  meta_t mp [WIN_LAT];
+  logic  mp_any;
   always_comb begin
     m0.v     = can_issue;
     m0.off8  = goff8;
@@ -153,18 +168,23 @@ module ternary_ptq1_core #(
     m0.last  = (gcol == 4'(nb - 5'd1));
     m0.slot  = gslot;
     m0.tt    = tt;
-    m0.row0  = gu_mode ? 25'({bn[15:1], 2'b00}) : 25'(bn) * 25'(rpb) + 25'({gslot, 2'b00});
+    // bn * rpb: rpb = 4 / 8 / 16 (a shift; a DSP product would absorb bn as its input register)
+    m0.row0  = gu_mode ? 25'({bn[15:1], 2'b00}) :
+               ((kmode == 2'd1) ? 25'({bn, 3'b000}) : (kmode == 2'd2) ? 25'({bn, 4'b0000}) : 25'({bn, 2'b00})) +
+               25'({gslot, 2'b00});
     m0.proj  = gu_mode & bn[0];
   end
   always_ff @(posedge clk) begin
-    m1 <= m0;
-    m2 <= m1;
-    if (!rst_n) begin
-      m1.v <= 1'b0;
-      m2.v <= 1'b0;
-    end
+    mp[0] <= m0;
+    for (int k = 1; k < WIN_LAT; k++) mp[k] <= mp[k-1];
+    if (!rst_n) for (int k = 0; k < WIN_LAT; k++) mp[k].v <= 1'b0;
   end
-  // activation lines arrive at c1: hold one cycle to meet the window at c2
+  assign m2 = mp[WIN_LAT-1];
+  always_comb begin
+    mp_any = 1'b0;
+    for (int k = 0; k < WIN_LAT; k++) mp_any |= mp[k].v;
+  end
+  // activation lines arrive one cycle before the window: hold one cycle to meet it at c2
   logic [1199:0] act_c2 [4];
   always_ff @(posedge clk) for (int q = 0; q < 4; q++) act_c2[q] <= act_rdata[q];
 
@@ -213,14 +233,21 @@ module ternary_ptq1_core #(
       for (int q = 0; q < 4; q++)
         for (int s = 0; s < 4; s++)
           for (int o = 0; o < 4; o++) begin
-            ps8[i][q][s][o] = '0;
+            // WP-2.2b timing: -y = ~y + 1, so the 8 terms are y / ~y / 0 (no per-term negation
+            // carry) plus the count of negated terms; 9 operands = two levels of 3-input adders
+            // (was an 8-deep add / sub chain, then a 3-level tree of negated terms). |sum| <= 1024.
+            logic signed [11:0] v [8];
+            logic [3:0]         nneg;
+            nneg = 4'd0;
             for (int l = 0; l < 8; l++) begin
               logic signed [7:0] y;
               logic [1:0] c;
               y = act4[q][8*(32*s + 8*o + l) +: 8];
               c = tc4[i][32*s + 8*o + l];
-              if (c[0]) ps8[i][q][s][o] = c[1] ? ps8[i][q][s][o] - 12'(y) : ps8[i][q][s][o] + 12'(y);
+              v[l] = !c[0] ? 12'sd0 : c[1] ? ~12'(y) : 12'(y);
+              nneg = nneg + 4'(c[0] & c[1]);
             end
+            ps8[i][q][s][o] = (v[0] + v[1] + v[2]) + (v[3] + v[4] + v[5]) + (v[6] + v[7] + 12'($signed({1'b0, nneg})));
           end
   end
   meta_t              m5;
@@ -235,68 +262,123 @@ module ternary_ptq1_core #(
     if (!rst_n) m5.v <= 1'b0;
   end
 
-  logic signed [13:0] isum [4][4][4];
-  always_comb begin
+  // c5b (WP-2.2b timing): the slot sum isum = sum of the 4 octet sums is split over two stages:
+  // c5b registers the two half sums (one adder level each), c6 adds them (one adder level).
+  // Synthesis packs the register in front of a product into the DSP input register: with a plain
+  // isum5b -> isum6 copy it absorbed both and the whole 4-input sum ended in the DSP (P1: -0.15 ns,
+  // 5.8 ns of logic + routing); now at most one 2-input adder can end there.
+  meta_t              m5b;
+  logic signed [12:0] ih5b [4][4][4][2];     // |.| <= 2 * 1024
+  logic [15:0]        dw5b [4];
+  logic [168:0]       asc5b [4];
+  always_ff @(posedge clk) begin
     for (int i = 0; i < 4; i++)
       for (int q = 0; q < 4; q++)
-        for (int s = 0; s < 4; s++)
-          isum[i][q][s] = 14'(ps5[i][q][s][0]) + 14'(ps5[i][q][s][1]) + 14'(ps5[i][q][s][2]) + 14'(ps5[i][q][s][3]);
+        for (int s = 0; s < 4; s++) begin
+          ih5b[i][q][s][0] <= 13'(ps5[i][q][s][0]) + 13'(ps5[i][q][s][1]);
+          ih5b[i][q][s][1] <= 13'(ps5[i][q][s][2]) + 13'(ps5[i][q][s][3]);
+        end
+    m5b    <= m5;
+    dw5b   <= dw5;
+    asc5b  <= asc5;
+    if (!rst_n) m5b.v <= 1'b0;
   end
   meta_t              m6;
-  logic signed [13:0] isum6 [4][4][4];
+  logic signed [13:0] isum6 [4][4][4];       // isum_s, |.| <= 4096; DSP input register of c6
   logic [15:0]        dw6 [4];
   logic [168:0]       asc6 [4];
   always_ff @(posedge clk) begin
-    m6    <= m5;
-    isum6 <= isum;
-    dw6   <= dw5;
-    asc6  <= asc5;
+    for (int i = 0; i < 4; i++)
+      for (int q = 0; q < 4; q++)
+        for (int s = 0; s < 4; s++)
+          isum6[i][q][s] <= 14'(ih5b[i][q][s][0]) + 14'(ih5b[i][q][s][1]);
+    m6    <= m5b;
+    dw6   <= dw5b;
+    asc6  <= asc5b;
     if (!rst_n) m6.v <= 1'b0;
   end
 
   // ---- c6: P_s = isum_s * A_s (DSP), c7: V = sum_s P_s ---------------------------------------
+  // (WP-2.2b timing: the 14 x 41 and 57 x 13 products get one extra register after them, c6a /
+  // c8a, so the fitter can pipeline their multi-DSP partial-product sums)
+  logic signed [54:0] prod6a [4][4][4];
+  meta_t              m6a;
+  logic [15:0]        dw6a [4];
+  logic [4:0]         exlo6a [4];
+  always_ff @(posedge clk) begin
+    for (int i = 0; i < 4; i++)
+      for (int q = 0; q < 4; q++)
+        for (int s = 0; s < 4; s++)
+          prod6a[i][q][s] <= 55'(isum6[i][q][s]) * 55'($signed(asc6[q][41*s +: 41]));
+    for (int q = 0; q < 4; q++) exlo6a[q] <= asc6[q][164 +: 5];
+    m6a  <= m6;
+    dw6a <= dw6;
+    if (!rst_n) m6a.v <= 1'b0;
+  end
   logic signed [54:0] prod7 [4][4][4];
   meta_t              m7;
   logic [15:0]        dw7 [4];
   logic [4:0]         exlo7 [4];
   always_ff @(posedge clk) begin
-    for (int i = 0; i < 4; i++)
-      for (int q = 0; q < 4; q++)
-        for (int s = 0; s < 4; s++)
-          prod7[i][q][s] <= 55'(isum6[i][q][s]) * 55'($signed(asc6[q][41*s +: 41]));
-    for (int q = 0; q < 4; q++) exlo7[q] <= asc6[q][164 +: 5];
-    m7  <= m6;
-    dw7 <= dw6;
+    prod7 <= prod6a;
+    exlo7 <= exlo6a;
+    m7    <= m6a;
+    dw7   <= dw6a;
     if (!rst_n) m7.v <= 1'b0;
+  end
+  // c7b (WP-2.2b timing): V and +-sig(d_w) are registered in ALMs first; vsum8 / sw8 are then
+  // the DSP input registers of the c8 product
+  logic signed [56:0] vsum7b [4][4];
+  meta_t              m7b;
+  logic [15:0]        dw7b [4];
+  logic signed [12:0] sw7b [4];
+  logic [4:0]         exlo7b [4];
+  always_ff @(posedge clk) begin
+    for (int i = 0; i < 4; i++) begin
+      for (int q = 0; q < 4; q++)
+        vsum7b[i][q] <= (57'(prod7[i][q][0]) + 57'(prod7[i][q][1])) + (57'(prod7[i][q][2]) + 57'(prod7[i][q][3]));
+      sw7b[i] <= dw7[i][15] ? -13'($signed({2'b00, f16_sig(dw7[i])})) : 13'($signed({2'b00, f16_sig(dw7[i])}));
+    end
+    m7b    <= m7;
+    dw7b   <= dw7;
+    exlo7b <= exlo7;
+    if (!rst_n) m7b.v <= 1'b0;
   end
   logic signed [56:0] vsum8 [4][4];
   meta_t              m8;
   logic [15:0]        dw8 [4];
+  logic signed [12:0] sw8 [4];            // +-sig(d_w), registered ahead of the c8 product
   logic [4:0]         exlo8 [4];
   always_ff @(posedge clk) begin
-    for (int i = 0; i < 4; i++)
-      for (int q = 0; q < 4; q++)
-        vsum8[i][q] <= 57'(prod7[i][q][0]) + 57'(prod7[i][q][1]) + 57'(prod7[i][q][2]) + 57'(prod7[i][q][3]);
-    m8    <= m7;
-    dw8   <= dw7;
-    exlo8 <= exlo7;
+    vsum8 <= vsum7b;
+    sw8   <= sw7b;
+    m8    <= m7b;
+    dw8   <= dw7b;
+    exlo8 <= exlo7b;
     if (!rst_n) m8.v <= 1'b0;
   end
 
   // ---- c8: W = V * sig(d_w) (signed), shift amount ------------------------------------------
+  logic signed [68:0] w8a [4][4];
+  logic [5:0]         sh8a [4][4];
+  meta_t              m8a;
+  always_ff @(posedge clk) begin
+    for (int i = 0; i < 4; i++) begin
+      for (int q = 0; q < 4; q++) begin
+        w8a[i][q]  <= 69'(vsum8[i][q]) * 69'(sw8[i]);
+        sh8a[i][q] <= 6'(exlo8[q]) + 6'(f16_exp1(dw8[i])) - 6'd2;
+      end
+    end
+    m8a <= m8;
+    if (!rst_n) m8a.v <= 1'b0;
+  end
   logic signed [68:0] w9 [4][4];
   logic [5:0]         sh9 [4][4];
   meta_t              m9;
   always_ff @(posedge clk) begin
-    for (int i = 0; i < 4; i++) begin
-      logic signed [12:0] sw;
-      sw = dw8[i][15] ? -13'($signed({2'b00, f16_sig(dw8[i])})) : 13'($signed({2'b00, f16_sig(dw8[i])}));
-      for (int q = 0; q < 4; q++) begin
-        w9[i][q]  <= 69'(vsum8[i][q]) * 69'(sw);
-        sh9[i][q] <= 6'(exlo8[q]) + 6'(f16_exp1(dw8[i])) - 6'd2;
-      end
-    end
-    m9 <= m8;
+    w9  <= w8a;
+    sh9 <= sh8a;
+    m9  <= m8a;
     if (!rst_n) m9.v <= 1'b0;
   end
 
@@ -312,8 +394,10 @@ module ternary_ptq1_core #(
   end
 
   // ---- c10: accumulate per (lane, token, slot); completed rows -> done bank ----------------
-  logic signed [ACC_W-1:0] acc  [4][4][4];   // [lane][tok][slot]
-  logic signed [ACC_W-1:0] dbank[4][4][4];   // [lane][slot][tok]
+  // registers (ramstyle "logic"): Quartus otherwise infers 4-deep x 1664-bit M20K memories with an
+  // unregistered read inside the accumulate loop (WP-2.2b timing)
+  (* ramstyle = "logic" *) logic signed [ACC_W-1:0] acc  [4][4][4];   // [lane][tok][slot]
+  (* ramstyle = "logic" *) logic signed [ACC_W-1:0] dbank[4][4][4];   // [lane][slot][tok]
   logic [3:0]              dmeta_tt   [4];   // per slot
   logic [24:0]             dmeta_row0 [4];
   logic                    dmeta_proj [4];
@@ -347,7 +431,52 @@ module ternary_ptq1_core #(
     end
   end
 
-  // ---- drain: 4 lanes in lockstep -> |acc| -> FP32 (latency 1 + 2) -------------------------
+  // ---- drain: 4 lanes in lockstep -> |acc| -> FP32 ------------------------------------------
+  // (WP-2.2b timing: done-bank select register, |acc| in 2 x 52-bit carry-pipelined stages,
+  // 4-stage normalize / round; latency 3 + 4)
+  localparam int AH = ACC_W / 2;
+  logic                 ca_v;
+  logic [ACC_W-1:0]     ca_a [4];
+  logic [5:0]           ca_tok;
+  logic [24:0]          ca_row0;
+  logic                 ca_proj;
+  logic [3:0]           ca_mask;
+  always_ff @(posedge clk) begin
+    ca_v <= d_pop;
+    for (int i = 0; i < 4; i++) ca_a[i] <= dbank[i][d_s][d_q];
+    ca_tok  <= 6'({dmeta_tt[d_s], d_q});
+    ca_row0 <= dmeta_row0[d_s];
+    ca_proj <= dmeta_proj[d_s];
+    for (int i = 0; i < 4; i++)
+      ca_mask[i] <= (7'({dmeta_tt[d_s], d_q}) < n_tok) && ((dmeta_row0[d_s] + 25'(i)) < rows);
+    if (!rst_n) ca_v <= 1'b0;
+  end
+  logic                 cb_v;
+  logic [ACC_W-1:0]     cb_x [4];
+  logic [AH-1:0]        cb_lo [4];
+  logic                 cb_cy [4], cb_sg [4];
+  logic [5:0]           cb_tok;
+  logic [24:0]          cb_row0;
+  logic                 cb_proj;
+  logic [3:0]           cb_mask;
+  always_ff @(posedge clk) begin
+    cb_v <= ca_v;
+    for (int i = 0; i < 4; i++) begin
+      logic [ACC_W-1:0] x;
+      logic [AH:0]      part;
+      x = ca_a[i] ^ {ACC_W{ca_a[i][ACC_W-1]}};
+      part = {1'b0, x[AH-1:0]} + {{AH{1'b0}}, ca_a[i][ACC_W-1]};
+      cb_x[i]  <= x;
+      cb_lo[i] <= part[AH-1:0];
+      cb_cy[i] <= part[AH];
+      cb_sg[i] <= ca_a[i][ACC_W-1];
+    end
+    cb_tok  <= ca_tok;
+    cb_row0 <= ca_row0;
+    cb_proj <= ca_proj;
+    cb_mask <= ca_mask;
+    if (!rst_n) cb_v <= 1'b0;
+  end
   logic                 c_v;
   logic [ACC_W-1:0]     c_mag [4];
   logic                 c_sgn [4];
@@ -356,56 +485,59 @@ module ternary_ptq1_core #(
   logic                 c_proj;
   logic [3:0]           c_mask;
   always_ff @(posedge clk) begin
-    c_v <= d_pop;
+    c_v <= cb_v;
     for (int i = 0; i < 4; i++) begin
-      logic signed [ACC_W-1:0] a;
-      a = dbank[i][d_s][d_q];
-      c_sgn[i] <= a[ACC_W-1];
-      c_mag[i] <= a[ACC_W-1] ? ACC_W'(-a) : ACC_W'(a);
+      c_sgn[i] <= cb_sg[i];
+      c_mag[i] <= {cb_x[i][ACC_W-1:AH] + {{(ACC_W-AH-1){1'b0}}, cb_cy[i]}, cb_lo[i]};
     end
-    c_tok  <= 6'({dmeta_tt[d_s], d_q});
-    c_row0 <= dmeta_row0[d_s];
-    c_proj <= dmeta_proj[d_s];
-    for (int i = 0; i < 4; i++)
-      c_mask[i] <= (7'({dmeta_tt[d_s], d_q}) < n_tok) && ((dmeta_row0[d_s] + 25'(i)) < rows);
+    c_tok  <= cb_tok;
+    c_row0 <= cb_row0;
+    c_proj <= cb_proj;
+    c_mask <= cb_mask;
     if (!rst_n) c_v <= 1'b0;
   end
 
   logic [3:0] r_v;
   for (genvar i = 0; i < 4; i++) begin : g_cvt
-    tf_fx_round_f32 #(.W(ACC_W), .EW(14)) u_cvt (
+    tf_fx_round_f32_p4 #(.W(ACC_W), .EW(14)) u_cvt (
       .clk(clk), .rst_n(rst_n), .in_valid(c_v), .mag(c_mag[i]), .sign(c_sgn[i]), .f0(-14'sd48),
       .sticky_in(1'b0), .force_en(1'b0), .force_val(32'd0), .out_valid(r_v[i]), .res(res_val[i])
     );
   end
-  logic [5:0]  o_tok [2];
-  logic [24:0] o_row0 [2];
-  logic        o_proj [2];
-  logic [3:0]  o_mask [2];
+  logic [5:0]  o_tok [4];
+  logic [24:0] o_row0 [4];
+  logic        o_proj [4];
+  logic [3:0]  o_mask [4];
   always_ff @(posedge clk) begin
-    o_tok[0]  <= c_tok;   o_tok[1]  <= o_tok[0];
-    o_row0[0] <= c_row0;  o_row0[1] <= o_row0[0];
-    o_proj[0] <= c_proj;  o_proj[1] <= o_proj[0];
-    o_mask[0] <= c_mask;  o_mask[1] <= o_mask[0];
+    o_tok[0]  <= c_tok;
+    o_row0[0] <= c_row0;
+    o_proj[0] <= c_proj;
+    o_mask[0] <= c_mask;
+    for (int k = 1; k < 4; k++) begin
+      o_tok[k]  <= o_tok[k-1];
+      o_row0[k] <= o_row0[k-1];
+      o_proj[k] <= o_proj[k-1];
+      o_mask[k] <= o_mask[k-1];
+    end
   end
   assign res_valid = r_v[0];
-  assign res_mask  = o_mask[1];
-  assign res_tok   = o_tok[1];
-  assign res_row0  = o_row0[1];
-  assign res_proj  = o_proj[1];
+  assign res_mask  = o_mask[3];
+  assign res_tok   = o_tok[3];
+  assign res_row0  = o_row0[3];
+  assign res_proj  = o_proj[3];
 
   // ---- busy / done: sequencer finished and the pipeline drained ---------------------------
-  localparam int PIPE = 16;
+  localparam int PIPE = 20;
   logic [PIPE-1:0] act_hist;
   always_ff @(posedge clk) begin
-    act_hist <= {act_hist[PIPE-2:0], (can_issue | m10.v | d_pop | c_v | r_v[0])};
+    act_hist <= {act_hist[PIPE-2:0], (can_issue | m10.v | d_pop | ca_v | cb_v | c_v | r_v[0])};
     if (!rst_n) act_hist <= '0;
   end
   logic busy_q;
   always_ff @(posedge clk) begin
     done <= 1'b0;
     if (start) busy_q <= 1'b1;
-    else if (busy_q && !run && (act_hist == '0) && !(m1.v | m2.v | m3.v | m4.v | m5.v | m6.v | m7.v | m8.v | m9.v | m10.v)
+    else if (busy_q && !run && (act_hist == '0) && !(mp_any | m3.v | m4.v | m5.v | m5b.v | m6.v | m6a.v | m7.v | m7b.v | m8.v | m8a.v | m9.v | m10.v)
              && d_cnt == 5'd0) begin
       busy_q <= 1'b0;
       done   <= 1'b1;

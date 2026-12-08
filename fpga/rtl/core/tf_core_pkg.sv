@@ -28,6 +28,27 @@ package tf_core_pkg;
   localparam int WIN_W       = WIN_WORDS * WORD_W;  // 2304
   localparam int OUT_WORDS_CH = 32768; // per-channel result RAM (32-bit words)
   localparam int OUT_AW      = 15;
+
+  // ---- FP32 assist unit latencies (in_valid -> out_valid, fully pipelined; WP-2.2b: deeper
+  // pipelines for the 200 MHz core clock; every user schedule is derived from these) ---------------
+  localparam int FP_LAT_ADD  = 8;      // tf_fp32_add
+  localparam int FP_LAT_FMA  = 10;     // tf_fp32_fma
+  localparam int FP_LAT_DIV  = 33;     // tf_fp32_div
+  // Hop registers between the big blocks (WP-2.2b timing closure, tf_pipe): the engines, the ring
+  // and the activation banks each fill a large part of the device, so every request / data /
+  // command bus between them gets register stages with no logic in between.
+  //   window:     engine win_req (c0) -> HOP_WREQ -> ring (address, output register, rotation = 3)
+  //               -> HOP_WDAT -> engine win_data at c0 + WIN_LAT
+  //   activation: engine act_re (c0) -> HOP_AREQ -> bank (address, output register = 2) -> HOP_ADAT
+  //               -> engine act_rdata at c0 + WIN_LAT - 1 (the engines register it once more)
+  localparam int HOP_CMD     = 2;      // engine command (start + quasi-static configuration)
+  localparam int HOP_WREQ    = 2;      // engine register, core mux register
+  localparam int HOP_WDAT    = 2;
+  localparam int WIN_LAT     = HOP_WREQ + 3 + HOP_WDAT;                 // 7
+  localparam int HOP_ADAT    = 1;
+  localparam int HOP_AREQ    = WIN_LAT - 1 - 2 - HOP_ADAT;              // 3
+  localparam int HOP_RES     = 1;      // engine results -> result RAM / Top-K routing
+  localparam int HOP_RST     = 2;      // local reset copies
   localparam int MAX_B       = 64;
   localparam int MAX_TOPK    = 32;
 
@@ -163,6 +184,111 @@ package tf_core_pkg;
     if (v > 127) return 8'sd127;
     if (v < -128) return -8'sd128;
     return 8'(v);
+  endfunction
+
+  // ---- the two conversions above split into 2 register stages with narrow arithmetic
+  // (WP-2.2b timing): f(x) == *_b(*_a(x)) for every x (fpga/sim tb_fx_round_p4) -------------------
+  typedef struct packed {
+    logic [1:0] cls;      // 0 rounded, 1 zero, 2 -128 (NaN / inf / >= 2^31), 3 saturated
+    logic       s;
+    logic [6:0] ip;       // integer part (|x| < 256)
+    logic       g, st;    // guard, sticky
+  } i8a_t;
+  function automatic i8a_t f32_rne_int8_a(input logic [31:0] f);
+    i8a_t        r;
+    logic [7:0]  e;
+    logic [23:0] sig;
+    logic [2:0]  k;       // 133 - e: value = sig >> (17 + k)
+    e   = f[30:23];
+    sig = {1'b1, f[22:0]};
+    r   = '0;
+    r.s = f[31];
+    if (e >= 8'd158) r.cls = 2'd2;
+    else if (e < 8'd126) r.cls = 2'd1;
+    else if (e > 8'd133) r.cls = 2'd3;
+    else begin
+      k = 3'(8'd133 - e);
+      for (int j = 0; j < 8; j++) if (k == 3'(j)) begin
+        r.ip = 7'(sig >> (17 + j));
+        r.g  = sig[16 + j];
+        r.st = |(sig & ((24'd1 << (16 + j)) - 24'd1));
+      end
+    end
+    return r;
+  endfunction
+  function automatic logic signed [7:0] f32_rne_int8_b(input i8a_t a);
+    logic [7:0] v;
+    case (a.cls)
+      2'd1:    return 8'sd0;
+      2'd2:    return -8'sd128;
+      2'd3:    return a.s ? -8'sd128 : 8'sd127;
+      default: begin
+        v = {1'b0, a.ip} + {7'd0, (a.g & (a.st | a.ip[0]))};     // 0 .. 128
+        if (a.s) return 8'(-v);
+        return (v[7]) ? 8'sd127 : 8'(v);
+      end
+    endcase
+  endfunction
+
+  typedef struct packed {
+    logic [1:0]  cls;     // 0 fp16 normal, 1 fp16 subnormal, 2 direct (r16)
+    logic        s;
+    logic [7:0]  e;
+    logic [10:0] q;       // significand bits kept (normal: with the hidden bit)
+    logic        g, st;   // guard, sticky
+    logic [15:0] r16;     // direct result (NaN / inf / zero / overflow / underflow)
+  } h16a_t;
+  function automatic h16a_t f32_to_f16_rne_a(input logic [31:0] f);
+    h16a_t       r;
+    logic [7:0]  e;
+    logic [22:0] m;
+    logic [23:0] sig;
+    logic [3:0]  k;       // subnormal: 112 - e, value = sig >> (14 + k)
+    e   = f[30:23];
+    m   = f[22:0];
+    sig = {1'b1, m};
+    r   = '0;
+    r.s = f[31];
+    r.e = e;
+    if (e == 8'hFF) begin
+      r.cls = 2'd2;
+      r.r16 = (m != 23'd0) ? {f[31], 5'h1F, 1'b1, m[21:13]} : {f[31], 5'h1F, 10'd0};
+    end else if (e == 8'd0) begin
+      r.cls = 2'd2;
+      r.r16 = {f[31], 15'd0};
+    end else if (e > 8'd142) begin
+      r.cls = 2'd2;
+      r.r16 = {f[31], 5'h1F, 10'd0};
+    end else if (e >= 8'd113) begin
+      r.cls = 2'd0;
+      r.q   = sig[23:13];
+      r.g   = sig[12];
+      r.st  = |sig[11:0];
+    end else if (e < 8'd102) begin
+      r.cls = 2'd2;
+      r.r16 = {f[31], 15'd0};
+    end else begin
+      r.cls = 2'd1;
+      k = 4'(8'd112 - e);
+      for (int j = 0; j < 11; j++) if (k == 4'(j)) begin
+        r.q  = 11'(sig >> (14 + j));
+        r.g  = sig[13 + j];
+        r.st = |(sig & ((24'd1 << (13 + j)) - 24'd1));
+      end
+    end
+    return r;
+  endfunction
+  function automatic logic [15:0] f32_to_f16_rne_b(input h16a_t a);
+    logic [11:0] r;
+    r = {1'b0, a.q} + {11'd0, (a.g & (a.st | a.q[0]))};
+    case (a.cls)
+      2'd0: begin
+        if (r[11]) return (a.e > 8'd141) ? {a.s, 5'h1F, 10'd0} : {a.s, 5'(a.e - 8'd111), 10'd0};
+        return {a.s, 5'(a.e - 8'd112), r[9:0]};
+      end
+      2'd1:    return {a.s, (r[10] ? 5'd1 : 5'd0), r[9:0]};
+      default: return a.r16;
+    endcase
   endfunction
 
   // Total order key of a non-NaN fp32 for "descending, -0 == +0" comparisons (unsigned compare).

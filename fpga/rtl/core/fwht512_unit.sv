@@ -31,7 +31,7 @@ module fwht512_unit #(
   output logic [32*LANES-1:0]        out_x,
   output logic [TW-1:0]              out_tag
 );
-  localparam int LF = 5;
+  localparam int LF = tf_core_pkg::FP_LAT_FMA;
   localparam int NSTAGE = 9;
   localparam logic [31:0] SCALE = 32'h3D35_04F3;   // 1.0f / sqrtf(512.0f)
 
@@ -85,7 +85,7 @@ module tf_fwht_vec_stage #(
   output logic [32*LANES-1:0]      out_x,
   output logic [TW-1:0]            out_tag
 );
-  localparam int LA = 4;
+  localparam int LA = tf_core_pkg::FP_LAT_ADD;
   localparam int LEN = 1 << S;
   for (genvar i = 0; i < LANES; i++) begin : g_lane
     localparam bit HI = ((i >> S) & 1) == 1;
@@ -115,7 +115,7 @@ module tf_fwht_sdf_stage #(
   output logic [32*LANES-1:0]      out_x,
   output logic [TW-1:0]            out_tag
 );
-  localparam int LA  = 4;
+  localparam int LA  = tf_core_pkg::FP_LAT_ADD;
   localparam int VW  = 32 * LANES;
   localparam int CW  = $clog2(2 * D);       // input counter mod 2D
   localparam int IW  = (D <= 1) ? 1 : $clog2(D);
@@ -152,8 +152,8 @@ module tf_fwht_sdf_stage #(
       .rdata(b_rd)
     );
   end else begin : g_reg
-    logic [VW+TW-1:0]   am [D];
-    logic [2*VW+TW-1:0] bm [D];
+    (* ramstyle = "logic" *) logic [VW+TW-1:0]   am [D];
+    (* ramstyle = "logic" *) logic [2*VW+TW-1:0] bm [D];
     always_ff @(posedge clk) begin
       if (take_a) am[k] <= {in_x, in_tag};
       if (take_b) bm[b_wp] <= {a_rd[VW+TW-1:TW], in_x, in_tag};

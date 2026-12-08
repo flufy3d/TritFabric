@@ -137,6 +137,8 @@ and quiesce are raised by the WP-2.2b shell, not by the core).
 
 The 7b x 8b K-quant MAC products and the BF16 8x8 significand products carry
 `multstyle = "logic"` (without it Quartus put them in DSP blocks: 1,471 DSPs, 97 %).
+(WP-2.2b P1 replaced both: the K-quant products are explicit 2-product `m18x18_sumof2` DSP
+blocks, 512 in total, and the BF16 products share the F32 DSPs; see "P1" below.)
 
 ## Timing notes for WP-2.2b (200 MHz core / 266.67 MHz EMIF)
 
@@ -180,4 +182,188 @@ The 7b x 8b K-quant MAC products and the BF16 8x8 significand products carry
   activation rows 32-byte aligned; activation lines <= 512 per bank (B x LPT / 4);
   non-Top-K outputs B x rows_per_ch <= 32,768 words per channel (larger ops: split or stream).
 * Q4_K and BF16_RAW run at 1 word / cycle / channel, FOR-32 at 1 block / cycle (see table):
-  2x MAC array (Q4_K) and the 2-block FOR-32 walker are the WP-2.2b throughput items.
+  2x MAC array (Q4_K) and the 2-block FOR-32 walker are the WP-2.2b throughput items (evaluated
+  and deferred in WP-2.2b, see `reports/m4-wp22-rtl-fit.md`).
+
+## WP-2.2b changes (bug fix + timing closure; numerics unchanged)
+
+All changes keep every output bit-identical: 39 / 39 golden vectors bit-exact to `out_exact`
+after each step, plus the full-shell testbench (104 checks, 44 golden descriptors).
+
+* **Bug fix:** `NT` (4-token tiles) was 4 bits: for B = 61..64 it wrapped to 0, so the
+  activation-line `BAD_SHAPE` check was skipped and an `OP_LM_HEAD_Q6K` Top-K descriptor would
+  have programmed 0 streamer passes. Found by the full-shell testbench (B = 64, K = 8192 F32
+  descriptor accepted with err 0); now 5 bits (`tile` compare widened).
+* **No dividers.** Quartus maps `/` and `%` by non-power-of-two constants to single-cycle
+  `lpm_divide` carry arrays (26 instances, 30-100 ns). Replacements, all exact over the full
+  operand range (checked exhaustively):
+  * `tf_matrix_core`: decode states `S_DEC0..S_DEC4` (5 cycles per descriptor) compute the
+    derived configuration into registers: `rpb` is a power of two (shift);
+    `ceil(630 kb / 72) = (35 kb + 3) >> 2`; `x / 72`, `x / 36`, `x / 18` (x < 2^17) and
+    `x / 3` (x < 2^26) as `floor(x * m / 2^k)` with m = 116509 (k = 23 / 22 / 21) and
+    m = 44739243 (k = 27), each product register-to-register; `lmode`, `lpt`, the expected word
+    count, `NT * lpt`, `B * R` and the validation result `verr` are registered.
+  * `tf_act_loader`: units per row of the BF16 / F32 formats = the core's `lpt`
+    (`ceil(2K / 144) = ceil(K / 72)`, `ceil(2K / 128) = ceil(K / 64)`, `ceil(4K / 144) = ceil(K / 36)`);
+    row bytes and `B *` row bytes are registered from the quasi-static mode / K.
+  * `dsp_quant_core`: Q6_K bundles `ceil(R / 3)` come from the core (`rows3` port); the Q6_K
+    span is `q6_off >= 7 ? 4 : 3` and the 6-byte offset a 12-entry select.
+  * `for32_bf16_unpacker`: one shared registered product `floor(y * 14913081 / 2^k)`
+    (y / 9 for k = 27: `x / 576 = (x >> 6) / 9`; y / 18 for k = 28), state `S_INIT` and 7
+    directory phases per row pass; `row_start % 576` from the quotient's low bits.
+* **Pipelining** (latency only; every stage carries its valid / metadata):
+  * `tf_fx_round_f32_p4` (new, 4 stages: segment leading-one / OR summaries, segment select,
+    32-bit-granular window select + whole-segment sticky, fine shift + partial sticky + round)
+    replaces the 2-stage `tf_fx_round_f32` for the wide accumulators (PTQ1 W = 104 x 8, Q-K
+    W = 136 x 2, FP W = 384 x 2) and inside the FP32 units (W = 77 / 28 / 27);
+    `run_sim.ps1 -FxRound`: 400,000 random vectors per width (136, 384), 0 mismatches against
+    `tf_fx_round_f32`; the FP32 units still match the x86 vectors (`-FpUnits`).
+  * FP32 assist units: add 4 -> 8, FMA 5 -> 10, div 30 -> 33 cycles (input registers, order /
+    align, add / magnitude and leading-zero / normalize split into separate stages). The SiLU,
+    FWHT and Q8_0 schedules use `FP_LAT_ADD / FMA / DIV` from `tf_core_pkg`.
+  * Q8_0 quantizer: the beat `max |x|` is a registered tree; `f32_to_f16_rne` (scale) and
+    `f32_rne_int8` (quants) are split into 2 register stages with narrow arithmetic
+    (`*_a` / `*_b` in `tf_core_pkg`; `-FxRound` checks `f == b(a(x))` for 571,904 values).
+  * Q8_0 line scales (`q80_line_scales`: min of 4 exponents, 4 shifts, 41-bit negates) are
+    inserted 2 stages after the line register in `tf_act_loader` and in the assist line packer.
+  * |acc| before rounding: two's-complement negate in carry-pipelined segments (PTQ1 2 x 52,
+    Q-K 2 x 68 after a lane-select register, FP 4 x 96).
+  * Q-K path: 7b x 8b products registered (c4a) before the balanced sums of 8 (c4b); group sums
+    (c5a), scale products (c5b) and the half-integer sums (c5c) in separate stages; the term
+    sign is applied to the 29-bit X (k1) instead of negating the 64-bit product (k2).
+  * FP path: the group exponent max is a 2-stage tree (was a 36-deep compare chain); align and
+    sign in separate stages; balanced 6-input sums; the token-window placement amount is
+    computed one stage early and the 384-bit placement is a 32-bit-granular shift then a 0..31
+    shift (`sext456(x) << (sh + 72)`, bits [72 +: 384]).
+  * PTQ1: the 8-element ternary sums are balanced trees (were 8-deep add / sub chains); the
+    signed weight-scale significand is registered before the 57 x 13 product.
+  * `tf_act_loader`: the per-token exponent anchor (max over a unit's 36..72 elements, was a
+    compare chain) is a 4-stage tree on the registered line image + running max; `busy`
+    covers it. The unit-extraction control uses two registered differences (`ahead` =
+    rcvd - us, `rem` = row_end - us) instead of 32-bit adds / compares on every cycle.
+  * `tf_topk_filter`: insertion requests (list, value, index, order key) are registered before
+    the compare / shift loop; `ins_busy` keeps the tile FSM waiting until the last one lands.
+  * FOR-32 walker: the width nibble is a 144:1 select by `p[9:2]` (positions are nibble aligned;
+    a misaligned row start is now a decode error) and the next position for each of the 16
+    nibble values is precomputed from `p`, so the loop is two selects.
+  * `ddr_burst_streamer` (EMIF clock): the request credit is registered from registered
+    counters with a margin of 2 (ring / outstanding limits effectively 2 lower).
+  * Result RAMs: write and read requests are registered (read latency 3, output-stream /
+    SwiGLU delay lines + 1); the output token base is kept incrementally (no `t * len`
+    multiply); the result-RAM row stride / segment length are decode registers.
+  * DSP-engine ring base: a register (`dq_rb`, Top-K tiles: `op_base + tile_acc` with
+    `tile_acc += words` per tile) instead of `op_base + tile * words`; the FOR-32 unpacker
+    registers its ring base / word count / first data word at start.
+* **Physical structure** (full-chip fit iterations 3 / 4; the first full fits failed on routing
+  distance and inferred memories, not on logic depth - see `reports/m4-wp22-rtl-fit.md` section 5):
+  * *No inferred small memories.* Arrays that are indexed by a variable were inferred as M20K /
+    MLAB blocks with an unregistered ~2 ns read at fixed column locations (the PTQ1 accumulators
+    `acc` / `dbank`: 4 deep x 1664 b = 85 M20Ks inside the accumulate loop). They are now
+    `(* ramstyle = "logic" *)` registers: `tf_fifo_reg`, PTQ1 `acc` / `dbank`, Q-K `qacc`, the
+    Top-K lists, the Q8_0 block queue, the short FWHT stage memories, the per-engine `emax`
+    copies; the shell project sets `AUTO_SHIFT_REGISTER_RECOGNITION OFF` (delay lines stay in
+    flip-flops). The activation banks and the ring banks use their M20K output registers
+    (`tf_sdp_ram` / `tf_sdp_ram_dc` `OREG = 1`, read latency 2).
+  * *Hop registers* (`tf_pipe`: plain flip-flops, `dont_merge`, never a shift-register RAM) on
+    every bus between an engine and the core / ring / activation banks, one set per engine:
+    command + start (`HOP_CMD` = 2), window request (2), window data (2), activation request (3),
+    activation data (1), results (1), `avail` (2), status (1), local resets (2), activation line
+    writes (1 + 2 per channel), loader command (1). Latencies are constants of `tf_core_pkg`:
+    the window arrives `WIN_LAT` = 7 cycles after the request (was 2) and the activation lines
+    one cycle earlier; the engines' issue-metadata delay lines, the FOR-32 block delay and the
+    unpacker's response tracking are derived from `WIN_LAT`.
+  * *FOR-32 unpacker:* window requests overlap (the word buffer is 12 deep, was 8, so the
+    walker is not starved by the longer window latency: 5,229 instead of 7,474 cycles on
+    `bf16for32_hc_attn_down_l0` B = 1); a word crossing is applied to the buffer one cycle late
+    while the walker already reads one word further (both candidate width nibbles are selected
+    in parallel); data requests are tested against registered state only (`left`, `dnext`,
+    `droom`).
+  * *Issue tests:* `avail - (base + offset + span) >= 0` is a short compare against a registered
+    `room = avail - base` that follows the chunk / bundle base (PTQ1 and Q-K / FP sequencers).
+  * *DSP input registers* have a ~1.2 ns setup time: no adder ends in one. PTQ1: the slot sums
+    and V are registered in ALMs first (stages c5b / c7b); Q-K: group sums, then pair sums
+    (c5p / c5a); the `tt * lpt`, `bn * rpb`, `tt * nb` address products are shifts or ALM
+    multipliers; the FP 24 x 24 products have their own operand and result registers, and the
+    exponent of a non-zero product is taken from the operands (a product is zero iff a factor
+    is zero) instead of a 48-bit zero test.
+  * *Exponent anchors:* each DSP engine has its own `emax` copy; the token is presented one
+    stage ahead and the lookup is registered.
+  * *PTQ1 ternary sums:* `-y = ~y + 1`, so the 8 terms of an octet are `y / ~y / 0` plus the
+    count of negated terms: two levels of 3-input adders (35.8k instead of 41.4k ALMs per
+    engine stand-alone).
+  * *Top-K filter:* request capture, order key, compare (A) and shift / insert (B) are separate
+    stages; A compares against the list as it will be after the insertion that is in B during
+    the same cycle (forwarding), so insertions still land one per cycle in order.
+  * *Rounder (`tf_fx_round_f32_p4`) stage 4:* `mant + 1` is selected by the round decision and
+    the exponent candidates / overflow tests come registered from stage 3 (same result;
+    `-FxRound` equivalence).
+  * *Loader:* the 72 element exponents are registered (e0) before the max tree.
+  * The matrix-core clock of the WP-2.2b shell is 175 MHz (`gen_qsys.ps1 -CoreMHz 175`); the
+    throughput figures above are quoted for 200 MHz and scale with the clock where the core,
+    not the EMIF stream, is the limit.
+  * Stand-alone place & route at 175 MHz (registered wrapper, virtual pins, 10AXF40AA):
+    `ternary_ptq1_core` +0.573 ns, `dsp_quant_core` +0.101 ns, `tf_topk_filter` +0.379 ns
+    worst setup slack.
+* **Iteration 5 (engine loops; latency only, numerics unchanged):**
+  * Q-K / FP sequencer: `offset + span` of the current issue is a register (`need_q`, loaded
+    with the value of the state the sequencer moves to: one add of a small increment per format)
+    and the unit / tile / chunk limits (`kb - 1`, `3 kb - 1`, `kw - 1`, `kw - 2`, `n_tok - 1`,
+    tiles - 1, chunks - 1) are registered, so the issue loop is one compare of two registers
+    (simulation asserts `need_q == offset + span` on every issue).
+  * FP path: the 64-bit alignment shift is a 16-bit-granular shift (`f3c`, zero for d >= 64)
+    and a 0..15 shift (`f3a`), +1 cycle; the 6-input group / token sums use 3-input adders.
+  * Top-K: "better" = `{key, ~index}` greater, one 64-bit compare per list entry.
+  * FOR-32 unpacker: window responses land in a register first (`wd_q`, the 2,304-bit window has
+    fanout 1 into it; response tracking at `WIN_LAT + 1`); the decode stage captures the three
+    head words every cycle and applies a pending pop itself; the width nibble `kk` of the block at
+    `p` is a register, loaded once per pass from `p + 8` and then from 9 candidates at
+    `p + 276 + 32 v` selected in parallel (loop `kk -> p / pop` and `p -> kk`); the end-of-row
+    check uses `p + 576 * pop` in the cycle after the last block. FOR-32 descriptors take
+    0.6-2.2 % more cycles (one cycle per pass and window latency + 1).
+* **P1 (WP-2.2b): K-quant products in DSP blocks, BF16 products on the F32 DSPs** (decision of
+  the architect / project lead, 2026-12-08; numerics unchanged):
+  * The 4 x 128 K-quant 7b x 8b products per channel (were 512 ALM multipliers,
+    `multstyle = "logic"`) are 256 Arria 10 DSP blocks per channel in `m18x18_sumof2` mode:
+    `tf_dsp_sumof2` instantiates the `twentynm_mac` atom explicitly (input registers = the c4
+    operands `wq` / activation bytes of `a3`, output register = c4a, latency 2), so the fabric
+    registers `wq4`, the activation bytes of `a4` and the 512 product registers are gone; the
+    DSP adds each element pair, and the group sums of 16 products (8 DSP results, two levels of
+    3-input adders) follow in one stage (c5p; the separate sums-of-8 stage c4b is gone).
+  * The BF16 8 x 8 significand products (36 ALM multipliers per channel) use the lane's F32
+    24 x 24 DSP product: the operand registers hold the F32 significands or the zero-extended
+    BF16 ones (the formats are exclusive) and the BF16 product is the low 16 bits; no new DSPs.
+  * Simulation uses Intel's model of the same atom: `run_sim.ps1` / `run_shell_sim.ps1` compile
+    `eda/sim_lib/twentynm_atoms.v` + `mentor/twentynm_atoms_ncrypt.v` once into
+    `fpga/sim/build/twentynm_ver` and link it (`vsim -L twentynm_ver`); `tb_dsp_sumof2`
+    (`-FpUnits`) checks the atom against the exact signed sum: all 32,768 operand pairs of
+    each multiplier, the K-quant ranges at the extremes and 1,000,000 random sets, 0 mismatches.
+    Quartus requires `az_width = bz_width = 0` (no pre-adder) with every unused port
+    unconnected; Intel's simulation model returns X for zero-width `az` / `bz`, so the
+    simulation build ties 1-bit `az` / `bz` to 0 instead (`ifdef SYNTHESIS`; same multiplier,
+    adder and register configuration).
+  * Full-chip synthesis (shell + core + IP): ALM estimate 330,680 (77 %, was 345,934 / 81 %),
+    485,632 registers (was 504,666), DSP blocks 1,017 / 1,518 (67 %, was 505); per channel the
+    DSP engine dropped from 100.8k to 76.9k ALUTs.
+* **P2 (WP-2.2b; latency only, numerics unchanged):** the P1 full-chip fit reached 164.5 MHz
+  (`clk_core` 175 MHz: WNS -0.366 ns, 85 endpoints), and every failing path sat on a DSP
+  boundary. Synthesis packs up to two registers in front of an inferred multiply into the DSP
+  (input + pipeline register), so a register copy in front of a DSP does not keep logic out of
+  its input register; the fixes put a logic level or an ALM stage between them instead:
+  * *DSP operands from flip-flops (c4 / c4i):* the c3 decode (`mode`, `m3.h`, `blk3` -> `wq`,
+    two logic levels) ended in the atoms' input registers (44 endpoints). The decoded weights and
+    the activation lines are fabric registers again (`wq4`, `a4`: stage c4) and the atoms' input
+    registers are a stage of their own (c4i, metadata `m4i`).
+  * *Group sums (c4b / c5p):* one level of 3-input adders on the DSP pair sums is registered
+    (`pp5`: 3 + 3 + 2 pair sums per group of 16 products) and the group sum `g5p` is one more
+    3-input adder. In P1, three adder levels ran from the DSP output registers to `g5p`, which
+    synthesis had packed into the input register of a Q6_K scale-product DSP 24 columns away
+    (29 endpoints, the worst path).
+  * *PTQ1 slot sums:* `isum` is two registered half sums (`ih5b`) plus one adder into `isum6`
+    (the DSP input register of the c6 product). The plain copy `isum5b -> isum6` had been packed
+    into the DSP, so the whole 4-input sum ended in its input register (10 endpoints).
+  * *Loader:* the unit-position compares use `ahead[8:0]` (`ahead <= 352` while a unit is due).
+  * *Activation write hop `u_aw`:* 3 stages (was 2; one 1,212-bit hop of channel 1 was a 5.7 ns
+    route). An engine reads a line at least 4 cycles after it is written (loader busy /
+    `as_lines` -> FSM -> command hop -> issue -> request hop).
+  * Q-K pipeline +2 cycles (c4i, c4b). Full-chip synthesis: ALM estimate 339,013 (79 %),
+    505,865 registers (+20.2k), DSP blocks 1,017.

@@ -27,3 +27,15 @@ matrix core** — no GDN, QSA Indexer, KV cache, or FlashAttention RTL:
 
 Board shell, DDR4 EMIF, and PCIe DMA bring-up live in
 [`MS-FPGA1768-Hardware-Lab`](https://github.com/flufy3d/MS-FPGA1768-Hardware-Lab).
+
+## Layout (WP-2.2a / WP-2.2b)
+
+| Path | Content |
+|---|---|
+| `spec/ddr4_map_and_abi.md`, `rtl/tf_abi_pkg.sv` | frozen ABI 1.0 (BAR0, descriptors, DDR4 map, packing) |
+| `rtl/core/` | `tf_matrix_core` (WP-2.2a), see its README |
+| `rtl/shell/` | flat shell: PCIe DMA descriptor controller, ring / executor, DDR ports, core link, board top `tf_shell` (WP-2.2b) |
+| `shell/` | Quartus Prime Pro 25.1 project: `make_qsys.tcl` / `gen_qsys.ps1` (Platform Designer), `tf_shell.qsf/.sdc`, `tf_shell_fit.sdc` (fitter-only over-constraint), `build.ps1`, `sta_report.tcl`, `sta_fail.tcl` (failing-endpoint census) |
+| `sim/` | Questa: `run_sim.ps1` (core: FP32 units, `-FxRound` pipelined-rounding equivalence, 39 golden vectors), `run_shell_sim.ps1` (full shell) |
+
+Results: `reports/m4-wp22-rtl-fit.md`.

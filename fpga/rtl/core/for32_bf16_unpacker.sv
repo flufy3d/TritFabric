@@ -13,7 +13,14 @@
 // block always lies inside two consecutive words of the local word buffer.
 // Checks: err_decode = width_k > 8 | unused directory entry != 0 | row end != next row start |
 //         stream starved; err_count = word_count != D + ceil(total_bits / 576).
-// Throughput: one 32-weight block per cycle (walker loop = nibble select + 10-bit add).
+// Throughput: one 32-weight block per cycle. Walker loop (WP-2.2b timing): blocks are 268 + 32k
+// bits, so every block / row start is nibble aligned and p < 576: the width nibble is a 144:1
+// select by p[9:2], and the next position for each of the 16 nibble values is computed from p in
+// parallel (loop = 144:1 select -> 16:1 select). A row start that is not nibble aligned is a
+// decode error.
+// No dividers (WP-2.2b timing closure): x / 576 = (x >> 6) / 9 and (R + 1 + 17) / 18 use one
+// shared registered reciprocal product floor(y * 14913081 / 2^k) (k = 27: / 9 exact for
+// y < 2^26; k = 28: / 18 exact for y < 2^26); a row's offsets take 7 directory phases.
 
 `default_nettype none
 
@@ -50,9 +57,12 @@ module for32_bf16_unpacker #(
 );
   import tf_core_pkg::*;
   localparam int DW = $clog2(MAX_ROWS + 1);
-  localparam int FQ = 8;                       // local word buffer depth
+  // local word buffer depth: 12 words = 2 window requests in flight on top of 4 buffered words, so
+  // the walker is not starved by the WIN_LAT-cycle window latency (WP-2.2b; was 8 with a 2-cycle
+  // window; 16 gives the same cycle counts on the golden vectors)
+  localparam int FQ = 12;
 
-  typedef enum logic [2:0] {S_IDLE, S_DIR, S_DIRW, S_ROW, S_PASS, S_NEXT, S_FIN} st_e;
+  typedef enum logic [2:0] {S_IDLE, S_INIT, S_DIR, S_DIRW, S_ROW, S_PASS, S_NEXT, S_FIN} st_e;
   st_e st;
 
   // ---- directory RAM (entries 0..R) ------------------------------------------------------------
@@ -73,18 +83,38 @@ module for32_bf16_unpacker #(
   logic [5:0]   tok;
   logic [31:0]  row_start, row_end;
   logic [2:0]   rd_ph;
+  // shared reciprocal multiplier: mul_p = mul_x * ceil(2^27 / 9), result one cycle after mul_x
+  logic [25:0]  mul_x;
+  logic [49:0]  mul_p;
+  wire  [31:0]  q9  = 32'(mul_p >> 27);       // floor(mul_x / 9)
+  wire  [31:0]  q18 = 32'(mul_p >> 28);       // floor(mul_x / 18)
+  always_ff @(posedge clk) mul_p <= mul_x * 50'd14913081;
+  logic         ini;
+  logic [31:0]  wc_data;          // word_count - d_words (data words of the region)
+  logic [31:0]  r_qs, r_qe, r_qe2;  // row_start / 576, ceil(row_end / 576) (clamped), row_end / 576
+  logic [9:0]   r_p;              // row_start % 576
+  logic         ck_v;             // end-of-row check pending (one cycle after the last block)
+  logic [31:0]  ck_hw;
 
   // ---- local word buffer ---------------------------------------------------------------------
   logic [575:0] fq [FQ];
-  logic [3:0]   fq_cnt;           // buffered words
+  logic [4:0]   fq_cnt;           // buffered words
   logic [31:0]  fq_next;          // next data word to request
-  logic [31:0]  fq_end;           // one past the last data word of this pass
-  logic [2:0]   fq_infl;          // requested words not yet returned
+  logic [31:0]  left;             // data words of this pass not yet requested (fq_end - fq_next)
+  logic         left_z;           // left == 0
+  logic [31:0]  dnext;            // ring word of the next data word to request (data_ring0 + fq_next)
+  logic signed [31:0] droom;      // avail - dnext, registered (see the request logic)
+  logic         walk_q;
+  logic [4:0]   fq_infl;          // requested words not yet returned (<= FQ)
   logic [9:0]   p;                // bit position in fq[0]
   logic [15:0]  nblk;             // blocks emitted in this pass
   logic         walk;
+  logic         pop_q;            // word crossing decided last cycle (applied to fq this cycle)
+  wire [4:0]    fq_eff = fq_cnt - 5'(pop_q);             // buffered words as the walker sees them
 
-  wire [31:0] data_ring0 = ring_base + 32'(d_words);
+  // ring base / word count / first data word, registered at start (WP-2.2b timing: ring_base
+  // arrives through the core's tile arithmetic)
+  logic [31:0] rb_q, wc_q, data_ring0;
 
   // ---- window requests -------------------------------------------------------------------------
   logic        req_dir, req_data, req_ok;
@@ -92,43 +122,102 @@ module for32_bf16_unpacker #(
   logic [2:0]  req_span;
   always_comb begin
     req_dir  = (st == S_DIR) && !dir_busy && !dir_pend;
-    req_data = walk && (fq_infl == 3'd0) && (fq_next != fq_end) && (fq_cnt <= 4'(FQ - 4));
-    req_word = req_dir ? ring_base + 32'(dw_i) : data_ring0 + fq_next;
+    // requests overlap (the window returns RL cycles later): a new one is issued whenever
+    // the buffered and the requested words leave room for 4 more
+    // Data requests (WP-2.2b timing) are tested against registered state only: left = words of
+    // the pass still to request, dnext = their ring word, droom = avail - dnext (one cycle stale,
+    // and 4 words short in the cycle after a request = conservative; the first cycle of a pass is
+    // skipped while droom catches up with the new dnext).
+    req_data = walk && walk_q && !left_z && ((6'(fq_eff) + 6'(fq_infl)) <= 6'(FQ - 4));
+    req_word = req_dir ? rb_q + 32'(dw_i) : dnext;
     if (req_dir) req_span = 3'd1;
-    else req_span = ((fq_end - fq_next) >= 32'd4) ? 3'd4 : 3'(fq_end - fq_next);
-    req_ok   = (req_dir || req_data) && ($signed(avail - (req_word + 32'(req_span))) >= 0);
+    else req_span = (left[31:2] != 30'd0) ? 3'd4 : 3'(left[2:0]);
+    if (req_dir) req_ok = ($signed(avail - (req_word + 32'd1)) >= 0);
+    else req_ok = req_data && !droom[31] && (droom[30:0] >= 31'(req_span));
   end
   assign win_req  = req_ok;
   assign win_base = req_word;
 
-  logic [1:0] rsp_dir, rsp_data;
-  logic [2:0] rsp_n0, rsp_n1;
+  // responses return WIN_LAT cycles after the request (tf_core_pkg) and are used from a landing
+  // register one cycle later (RL; WP-2.2b timing: the window bus has fanout 1 into wd_q, the
+  // fan-out into the 12-entry word buffer starts next to it)
+  localparam int RL = WIN_LAT + 1;
+  logic [2303:0]      wd_q;
+  always_ff @(posedge clk) wd_q <= win_data;
+  logic [RL-1:0]      rsp_dir, rsp_data;
+  logic [2:0]         rsp_n [RL];
+  wire                rsp_dir_v  = rsp_dir[RL-1];
+  wire                rsp_data_v = rsp_data[RL-1];
+  wire  [2:0]         rsp_n1     = rsp_n[RL-1];
   always_ff @(posedge clk) begin
-    rsp_dir  <= {rsp_dir[0], req_ok & req_dir};
-    rsp_data <= {rsp_data[0], req_ok & req_data};
-    rsp_n0   <= req_span;
-    rsp_n1   <= rsp_n0;
+    rsp_dir  <= {rsp_dir[RL-2:0], req_ok & req_dir};
+    rsp_data <= {rsp_data[RL-2:0], req_ok & req_data};
+    rsp_n[0] <= req_span;
+    for (int k = 1; k < RL; k++) rsp_n[k] <= rsp_n[k-1];
     if (!rst_n) begin
-      rsp_dir  <= 2'b00;
-      rsp_data <= 2'b00;
+      rsp_dir  <= '0;
+      rsp_data <= '0;
     end
   end
 
   // ---- walker ----------------------------------------------------------------------------------
-  wire [1151:0] pair  = {fq[1], fq[0]};
-  wire [3:0]    kk    = pair[(p + 10'd8) +: 4];
+  // Word crossings are applied to the buffer one cycle late (pop_q; WP-2.2b timing: the 12 x 576-bit
+  // buffer no longer depends on the width nibble of the same cycle). While a pop is pending the
+  // walker already reads one word further (pair1).
+  // The width nibble kk of the block at p is a register (WP-2.2b timing): it is loaded once per
+  // pass from the nibble at p + 8 (kload, one cycle), and every step loads the next block's width
+  // from 9 candidates selected from p in parallel: the next block starts at p + 268 + 32 v,
+  // v = min(kk, 8), so its nibble is at p + 276 + 32 v (<= 4 * 143 + 276 + 256 + 3 < 1152). The
+  // loop is now kk -> 16:1 select -> p / pop_q, and p -> 144:1 select -> 18:1 select -> kk.
+  wire [1151:0] pair0 = {fq[1], fq[0]};
+  wire [1151:0] pair1 = {fq[2], fq[1]};
+  logic [3:0]   kk;               // width nibble of the block at p
+  logic         kk_ok;            // kk valid (loaded in this pass)
+  logic [3:0]   kd0, kd1;         // nibble at p + 8 of pair0 / pair1
+  logic [3:0]   kc0 [9], kc1 [9]; // nibble at p + 276 + 32 v of pair0 / pair1
+  always_comb begin
+    kd0 = pair0[8 +: 4];
+    kd1 = pair1[8 +: 4];
+    for (int v = 0; v < 9; v++) begin
+      kc0[v] = pair0[276 + 32*v +: 4];
+      kc1[v] = pair1[276 + 32*v +: 4];
+    end
+    for (int j = 0; j < 144; j++) if (p[9:2] == 8'(j)) begin
+      kd0 = pair0[4*j + 8 +: 4];
+      kd1 = pair1[4*j + 8 +: 4];
+      for (int v = 0; v < 9; v++) begin
+        kc0[v] = pair0[4*j + 276 + 32*v +: 4];
+        kc1[v] = pair1[4*j + 276 + 32*v +: 4];
+      end
+    end
+  end
+  wire [3:0]    kv    = (kk > 4'd8) ? 4'd8 : kk;      // a bad width (error) walks as 524 bits
+  wire [3:0]    kk_nx = pop_q ? kc1[kv] : kc0[kv];
   wire          k_bad = (kk > 4'd8);
-  wire [10:0]   blen  = k_bad ? 11'd524 : (11'd268 + {2'b00, kk, 5'd0});
-  wire [10:0]   p_n   = {1'b0, p} + blen;            // <= 1099
-  wire          final_words = (fq_next == fq_end) && (fq_infl == 3'd0);
-  wire          have  = (fq_cnt >= 4'd2) || ((fq_cnt == 4'd1) && final_words);
-  wire          step  = (st == S_PASS) && walk && have;
-  wire          starve = (st == S_PASS) && walk && (fq_cnt == 4'd0) && final_words;
+  logic [9:0]   pc_next [16];                        // next p for each nibble value
+  logic         pc_cross [16];                       // ... crossing into the next word
+  always_comb begin
+    for (int v = 0; v < 16; v++) begin
+      logic [10:0] t;
+      t = {1'b0, p} + ((v > 8) ? 11'd524 : 11'(268 + 32 * v));
+      pc_cross[v] = (t >= 11'd576);
+      pc_next[v]  = pc_cross[v] ? 10'(t - 11'd576) : t[9:0];
+    end
+  end
+  wire          w_cross = pc_cross[kk];
+  wire [9:0]    w_next  = pc_next[kk];
+  wire          final_words = left_z && (fq_infl == 5'd0);
+  wire          have  = (fq_eff >= 5'd2) || ((fq_eff == 5'd1) && final_words);
+  wire          go    = (st == S_PASS) && walk && have;
+  wire          kload = go && !kk_ok;
+  wire          step  = go && kk_ok;
+  wire          starve = (st == S_PASS) && walk && (fq_eff == 5'd0) && final_words;
   wire          pass_last = (nblk == blocks_per_row - 16'd1);
-  wire [31:0]   head_word = fq_next - 32'(fq_infl) - 32'(fq_cnt);   // data index of fq[0]
+  wire [31:0]   head_word = fq_next - 32'(fq_infl) - 32'(fq_eff);   // data index of the walker's word
 
   logic          dv;
-  logic [1151:0] dpair;
+  logic [1727:0] dtri;            // {fq[2], fq[1], fq[0]} of the step cycle (captured every cycle)
+  logic          dpop;            // pop_q of the step cycle: the block lies in {fq[2], fq[1]}
   logic [9:0]    dp;
   logic [15:0]   didx;
   logic [24:0]   drow;
@@ -138,23 +227,36 @@ module for32_bf16_unpacker #(
     dv        <= 1'b0;
     dir_we    <= 1'b0;
     rows_done <= 1'b0;
+    ck_v      <= 1'b0;
 
     // ---- control FSM ----
     case (st)
       S_IDLE: if (start) begin
-        d_words    <= 16'(({7'd0, n_rows} + 32'd18) / 32'd18);    // ceil((R + 1) / 18)
+        mul_x      <= {1'b0, n_rows} + 26'd18;                     // ceil((R + 1) / 18)
+        ini        <= 1'b0;
         dw_i       <= 16'd0;
         dir_n      <= 32'd0;
         err_decode <= 1'b0;
         err_count  <= 1'b0;
         rel        <= ring_base;
-        st         <= S_DIR;
+        rb_q       <= ring_base;
+        wc_q       <= word_count;
+        st         <= S_INIT;
+      end
+      S_INIT: begin
+        ini <= 1'b1;
+        if (ini) begin
+          d_words    <= 16'(q18);
+          wc_data    <= wc_q - {16'd0, q18[15:0]};
+          data_ring0 <= rb_q + {16'd0, q18[15:0]};
+          st      <= S_DIR;
+        end
       end
       S_DIR: if (req_ok) begin
         dw_i <= dw_i + 16'd1;
         if (dw_i == d_words - 16'd1) st <= S_DIRW;
       end
-      S_DIRW: if (!dir_busy && !dir_pend && rsp_dir == 2'b00) begin
+      S_DIRW: if (!dir_busy && !dir_pend && rsp_dir == '0) begin
         row    <= 25'd0;
         tok    <= 6'd0;
         rd_ph  <= 3'd0;
@@ -163,22 +265,42 @@ module for32_bf16_unpacker #(
       end
       S_ROW: begin
         rd_ph <= rd_ph + 3'd1;
+        // directory reads return 2 cycles after dir_ra; quotients 2 cycles after mul_x
         case (rd_ph)
           3'd0: dir_ra <= DW'(row);
           3'd1: begin
             dir_ra <= DW'(row + 25'd1);
-            if (row == 25'd0 && tok == 6'd0 && word_count != 32'(d_words) + ((dir_rd + 32'd575) / 32'd576))
-              err_count <= 1'b1;                   // dir_rd = dir[R] = total bits
+            mul_x  <= 26'((dir_rd + 32'd575) >> 6);  // first visit: dir_rd = dir[R] = total bits
           end
-          3'd2: row_start <= dir_rd;
-          3'd3: row_end <= dir_rd;
-          default: begin
-            fq_next <= row_start / 32'd576;
+          3'd2: begin
+            row_start <= dir_rd;
+            mul_x     <= 26'(dir_rd >> 6);
+          end
+          3'd3: begin
+            row_end <= dir_rd;
+            mul_x   <= 26'((dir_rd + 32'd575) >> 6);
+            if (row == 25'd0 && tok == 6'd0 && wc_q != 32'(d_words) + q9)
+              err_count <= 1'b1;
+          end
+          3'd4: begin
+            mul_x <= 26'(dir_rd >> 6);                // dir_rd = row_end
+            r_qs  <= q9;
+          end
+          3'd5: begin
             // clamp to the region so a corrupt directory starves (error) instead of hanging
-            fq_end  <= (((row_end + 32'd575) / 32'd576) > (word_count - 32'(d_words))) ?
-                       (word_count - 32'(d_words)) : ((row_end + 32'd575) / 32'd576);
-            fq_cnt  <= 4'd0;
-            p       <= 10'(row_start % 32'd576);
+            r_qe <= (q9 > wc_data) ? wc_data : q9;
+            r_p  <= row_start[9:0] - {r_qs[0], 9'd0} - {r_qs[3:0], 6'd0};   // row_start - 576 r_qs
+          end
+          default: begin
+            if (row < n_rows && r_p[1:0] != 2'b00) err_decode <= 1'b1;   // blocks are nibble aligned
+            r_qe2   <= q9;
+            fq_next <= r_qs;
+            left    <= r_qe - r_qs;
+            left_z  <= (r_qe == r_qs);
+            dnext   <= data_ring0 + r_qs;
+            fq_cnt  <= 5'd0;
+            p       <= r_p;
+            kk_ok   <= 1'b0;
             nblk    <= 16'd0;
             walk    <= (row < n_rows);
             st      <= (row < n_rows) ? S_PASS : S_FIN;
@@ -188,7 +310,6 @@ module for32_bf16_unpacker #(
       S_PASS: begin
         if (step) begin
           dv    <= 1'b1;
-          dpair <= pair;
           dp    <= p;
           didx  <= nblk;
           drow  <= row;
@@ -196,9 +317,10 @@ module for32_bf16_unpacker #(
           if (k_bad) err_decode <= 1'b1;
           nblk  <= nblk + 16'd1;
           if (pass_last) begin
-            walk <= 1'b0;
-            if (head_word * 32'd576 + 32'(p_n) != row_end) err_decode <= 1'b1;
-            st <= S_NEXT;
+            walk  <= 1'b0;
+            ck_v  <= 1'b1;                       // walk must end exactly at row_end (next cycle)
+            ck_hw <= head_word;
+            st    <= S_NEXT;
           end
         end else if (starve) begin
           err_decode <= 1'b1;
@@ -206,11 +328,11 @@ module for32_bf16_unpacker #(
           st <= S_NEXT;
         end
       end
-      S_NEXT: if (fq_infl == 3'd0 && rsp_data == 2'b00) begin
+      S_NEXT: if (fq_infl == 5'd0 && rsp_data == '0) begin
         if (tok == 6'(n_tok - 7'd1)) begin
           tok <= 6'd0;
           row <= row + 25'd1;
-          rel <= data_ring0 + (row_end / 32'd576);  // word holding the next row's first bit
+          rel <= data_ring0 + r_qe2;               // word holding the next row's first bit
         end else begin
           tok <= tok + 6'd1;
         end
@@ -218,18 +340,20 @@ module for32_bf16_unpacker #(
         st    <= S_ROW;
       end
       S_FIN: begin
-        rel       <= ring_base + word_count;
+        rel       <= rb_q + wc_q;
         rows_done <= 1'b1;
         st        <= S_IDLE;
       end
       default: st <= S_IDLE;
     endcase
 
+    if (ck_v && (ck_hw * 32'd576 + 32'(p) + (pop_q ? 32'd576 : 32'd0)) != row_end) err_decode <= 1'b1;
+
     // ---- directory: one word at a time, 18 entries written over 18 cycles ----
     if (req_ok && req_dir) dir_pend <= 1'b1;
-    if (rsp_dir[1]) begin
+    if (rsp_dir_v) begin
       dir_pend <= 1'b0;
-      dir_word <= win_data[575:0];
+      dir_word <= wd_q[575:0];
       dir_e    <= 5'd0;
       dir_busy <= 1'b1;
     end else if (dir_busy) begin
@@ -247,28 +371,47 @@ module for32_bf16_unpacker #(
 
     // ---- word buffer: pop on word crossing, push window responses ----
     begin
-      logic [3:0] cnt_n;
+      logic [4:0] cnt_n;
       cnt_n = fq_cnt;
-      if (step) p <= (p_n >= 11'd576) ? 10'(p_n - 11'd576) : p_n[9:0];
-      if (step && (p_n >= 11'd576)) begin
+      if (step) p <= w_next;
+      pop_q <= step && w_cross;
+      if (kload) begin
+        kk    <= pop_q ? kd1 : kd0;
+        kk_ok <= 1'b1;
+      end
+      if (step) kk <= kk_nx;
+      if (pop_q) begin
         for (int i = 0; i < FQ - 1; i++) fq[i] <= fq[i+1];
-        cnt_n = cnt_n - 4'd1;
+        cnt_n = cnt_n - 5'd1;
       end
-      if (rsp_data[1]) begin
+      if (rsp_data_v) begin
         for (int j = 0; j < 4; j++)
-          if (3'(j) < rsp_n1) fq[cnt_n + 4'(j)] <= win_data[576*j +: 576];
-        cnt_n = cnt_n + 4'(rsp_n1);
+          if (3'(j) < rsp_n1) fq[4'(cnt_n + 5'(j))] <= wd_q[576*j +: 576];
+        cnt_n = cnt_n + 5'(rsp_n1);
       end
-      if (!(st == S_ROW && rd_ph == 3'd4)) fq_cnt <= cnt_n;
+      if (!(st == S_ROW && rd_ph == 3'd6)) fq_cnt <= cnt_n;
     end
-    if (req_ok && req_data) fq_next <= fq_next + 32'(req_span);
-    fq_infl <= fq_infl + ((req_ok && req_data) ? req_span : 3'd0) - (rsp_data[1] ? rsp_n1 : 3'd0);
+    if (req_ok && req_data) begin
+      fq_next <= fq_next + 32'(req_span);
+      dnext   <= dnext + 32'(req_span);
+      left    <= left - 32'(req_span);
+      left_z  <= (left[31:3] == 29'd0) && (left[2:0] <= 3'd4);   // this request takes the rest
+    end
+    walk_q <= walk;
+    dtri   <= {fq[2], fq[1], fq[0]};
+    dpop   <= pop_q;
+    droom  <= (req_ok && req_data) ? $signed(avail - dnext - 32'd4) : $signed(avail - dnext);
+    fq_infl <= fq_infl + ((req_ok && req_data) ? 5'(req_span) : 5'd0) - (rsp_data_v ? 5'(rsp_n1) : 5'd0);
 
     if (!rst_n) begin
       st         <= S_IDLE;
       walk       <= 1'b0;
-      fq_cnt     <= 4'd0;
-      fq_infl    <= 3'd0;
+      fq_cnt     <= 5'd0;
+      fq_infl    <= 5'd0;
+      pop_q      <= 1'b0;
+      kk_ok      <= 1'b0;
+      walk_q     <= 1'b0;
+      left_z     <= 1'b1;
       dir_busy   <= 1'b0;
       dir_pend   <= 1'b0;
       err_decode <= 1'b0;
@@ -277,23 +420,45 @@ module for32_bf16_unpacker #(
       dv         <= 1'b0;
       dir_we     <= 1'b0;
       rows_done  <= 1'b0;
+      ck_v       <= 1'b0;
     end
   end
 
-  // ---- block decode (2 stages) ------------------------------------------------------------------
+  // ---- block decode (3 stages; WP-2.2b timing: the 1152 -> 524-bit shift by dp is split into
+  // a 32-bit-granular select and a 0..31 shift) ----------------------------------------------------
+  logic         c_v;
+  logic [554:0] c_win;                          // dpair >> (32 * dp[9:5]), 524 + 31 bits
+  logic [4:0]   c_lo;
+  logic [15:0]  c_idx;
+  logic [24:0]  c_row;
+  logic [5:0]   c_tok;
+  always_ff @(posedge clk) begin
+    logic [1151:0] sh;
+    logic [1151:0] dpair;
+    dpair = dpop ? dtri[1727:576] : dtri[1151:0];
+    sh = '0;
+    for (int h = 0; h < 18; h++) if (dp[9:5] == 5'(h)) sh = dpair >> (32 * h);
+    c_win <= sh[554:0];
+    c_lo  <= dp[4:0];
+    c_v   <= dv;
+    c_idx <= didx;
+    c_row <= drow;
+    c_tok <= dtok;
+    if (!rst_n) c_v <= 1'b0;
+  end
   logic [523:0] blk;
-  assign blk = 524'(dpair >> dp);
+  assign blk = 524'(c_win >> c_lo);
   logic         e_v;
   logic [523:0] e_blk;
   logic [15:0]  e_idx;
   logic [24:0]  e_row;
   logic [5:0]   e_tok;
   always_ff @(posedge clk) begin
-    e_v   <= dv;
+    e_v   <= c_v;
     e_blk <= blk;
-    e_idx <= didx;
-    e_row <= drow;
-    e_tok <= dtok;
+    e_idx <= c_idx;
+    e_row <= c_row;
+    e_tok <= c_tok;
     if (!rst_n) e_v <= 1'b0;
   end
   logic [511:0] bf;
@@ -323,7 +488,7 @@ module for32_bf16_unpacker #(
     if (!rst_n) blk_valid <= 1'b0;
   end
 
-  assign busy = (st != S_IDLE) || dv || e_v || blk_valid;
+  assign busy = (st != S_IDLE) || dv || c_v || e_v || blk_valid;
 endmodule
 
 `default_nettype wire

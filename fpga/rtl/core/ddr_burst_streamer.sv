@@ -8,7 +8,7 @@
 //     the non-back-pressurable read data can always be written.
 //   * Read data is written in arrival order into a 4-bank dual-clock ring (RING_WORDS x 576 b,
 //     M20K): word w -> bank w % 4, row (w / 4) % (RING_WORDS / 4).
-//   * Core side (clk, 200 MHz): any 4 consecutive ring words per cycle (window read, latency 2),
+//   * Core side (clk, 175 MHz): any 4 consecutive ring words per cycle (window read, latency 3),
 //     so engines consume up to 4 words / core cycle - the 266.67 MHz x 576 b EMIF stream (19.2
 //     GB/s peak per channel) is never throttled by the 200 MHz core.
 //   * Free-running absolute word counters (never reset per op, so no multi-bit CDC jumps):
@@ -37,7 +37,7 @@ module ddr_burst_streamer #(
   input  wire logic [31:0]   rel        [2],   // words released by the core (absolute)
   input  wire logic          win_req    [2],
   input  wire logic [31:0]   win_base   [2],   // absolute index of window word 0
-  output logic               win_valid  [2],   // 2 cycles after win_req
+  output logic               win_valid  [2],   // 3 cycles after win_req
   output logic [4*576-1:0]   win_data   [2],
   // ---- channel domains ------------------------------------------------------------------
   input  wire logic          ch_clk     [2],
@@ -121,11 +121,15 @@ module tf_ddr_chan_stream #(
   logic [15:0] seg_len_q, seg_stride_q;
 
   wire        accept      = ch_read & ch_ready;
-  // credits for the NEXT request, counting the one accepted this cycle
-  wire [31:0] issued_n    = issued + (accept ? 32'd1 : 32'd0);
-  wire [31:0] in_ring     = issued_n - rel_ch;        // requested, not yet released
-  wire [31:0] outstanding = issued_n - written;       // requested, data not yet back
-  wire        credit_ok   = (in_ring < 32'(RING_WORDS)) && (outstanding < 32'(MAX_OUTSTANDING));
+  // Credits (WP-2.2b timing: registered, from registered counters). ch_read of cycle k + 1 uses
+  // the counters of cycle k - 1; at most 2 requests are accepted in between and rel / written only
+  // grow, so a margin of 2 keeps requested-not-released < RING_WORDS and requested-not-returned
+  // < MAX_OUTSTANDING (2 entries of each are given up).
+  logic       credit_ok;
+  always_ff @(posedge ch_clk) begin
+    credit_ok <= ((issued - rel_ch) + 32'd2 < 32'(RING_WORDS)) && ((issued - written) + 32'd2 < 32'(MAX_OUTSTANDING));
+    if (!ch_rst_n) credit_ok <= 1'b0;
+  end
 
   always_ff @(posedge ch_clk) begin
     st_d <= st_s;
@@ -181,15 +185,19 @@ module tf_ddr_chan_stream #(
   // The request presented this cycle is cur_addr; it is held until accepted.
   assign ch_addr = cur_addr;
 
-  // read data -> ring (in order)
-  logic [575:0] wdata_r;
-  logic         wvalid_r;
+  // read data -> ring (in order). Two register stages (WP-2.2b timing): the DDR port's read
+  // register sits at the EMIF I/O column, the ~60 M20Ks of the ring are spread around it.
+  logic [575:0] wdata_p, wdata_r;
+  logic         wvalid_p, wvalid_r;
   always_ff @(posedge ch_clk) begin
-    wvalid_r <= ch_rvalid;
-    wdata_r  <= ch_rdata;
+    wvalid_p <= ch_rvalid;
+    wdata_p  <= ch_rdata;
+    wvalid_r <= wvalid_p;
+    wdata_r  <= wdata_p;
     if (wvalid_r) written <= written + 32'd1;
     if (ch_rvalid) ch_rd_words <= ch_rd_words + 32'd1;
     if (!ch_rst_n) begin
+      wvalid_p    <= 1'b0;
       wvalid_r    <= 1'b0;
       written     <= 32'd0;
       ch_rd_words <= 32'd0;
@@ -208,7 +216,7 @@ module tf_ddr_chan_stream #(
   logic [RW-1:0] rrow [4];
   logic          rd_en;
   for (genvar b = 0; b < 4; b++) begin : g_bank
-    tf_sdp_ram_dc #(.W(576), .D(ROWS)) u_bank (
+    tf_sdp_ram_dc #(.W(576), .D(ROWS), .OREG(1'b1)) u_bank (
       .wclk(ch_clk), .we(wvalid_r && written[1:0] == 2'(b)), .waddr(written[RW+1:2]), .wdata(wdata_r),
       .rclk(clk), .re(rd_en), .raddr(rrow[b]), .rdata(bank_q[b])
     );
@@ -231,15 +239,17 @@ module tf_ddr_chan_stream #(
       rrow[b] = w[RW+1:2];
     end
   end
-  logic        q_v;
-  logic [1:0]  q_rot;
+  // latency 3: bank address register, bank output register, word rotation register
+  logic [1:0]  q_v;
+  logic [1:0]  q_rot [2];
   always_ff @(posedge clk) begin
-    q_v       <= win_req;
-    q_rot     <= win_base[1:0];
-    win_valid <= q_v;
-    for (int j = 0; j < 4; j++) win_data[576*j +: 576] <= bank_q[(q_rot + 2'(j)) & 2'b11];
+    q_v       <= {q_v[0], win_req};
+    q_rot[0]  <= win_base[1:0];
+    q_rot[1]  <= q_rot[0];
+    win_valid <= q_v[1];
+    for (int j = 0; j < 4; j++) win_data[576*j +: 576] <= bank_q[(q_rot[1] + 2'(j)) & 2'b11];
     if (!rst_n) begin
-      q_v       <= 1'b0;
+      q_v       <= 2'b00;
       win_valid <= 1'b0;
     end
   end

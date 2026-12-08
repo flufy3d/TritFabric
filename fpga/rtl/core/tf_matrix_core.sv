@@ -73,6 +73,18 @@ module tf_matrix_core #(
   import tf_abi_pkg::*;
   import tf_core_pkg::*;
 
+  // local reset copies for the big blocks (WP-2.2b timing: the reset reaches them through
+  // register stages; every block is idle long before / after a reset)
+  logic rst_pt_n [2], rst_dq_n [2], rst_ld_n, rst_as_n, rst_tk_n, rst_str_n;
+  for (genvar c = 0; c < 2; c++) begin : g_rst
+    tf_pipe #(.W(1), .N(HOP_RST)) u_pt (.clk(clk), .d(rst_n), .q(rst_pt_n[c]));
+    tf_pipe #(.W(1), .N(HOP_RST)) u_dq (.clk(clk), .d(rst_n), .q(rst_dq_n[c]));
+  end
+  tf_pipe #(.W(1), .N(HOP_RST)) u_rst_ld  (.clk(clk), .d(rst_n), .q(rst_ld_n));
+  tf_pipe #(.W(1), .N(HOP_RST)) u_rst_as  (.clk(clk), .d(rst_n), .q(rst_as_n));
+  tf_pipe #(.W(1), .N(HOP_RST)) u_rst_tk  (.clk(clk), .d(rst_n), .q(rst_tk_n));
+  tf_pipe #(.W(1), .N(HOP_RST)) u_rst_str (.clk(clk), .d(rst_n), .q(rst_str_n));
+
   // =======================================================================================
   // descriptor, validation, derived configuration
   // =======================================================================================
@@ -81,13 +93,13 @@ module tf_matrix_core #(
   logic [15:0] K;
   logic [24:0] R;
   logic [5:0]  kk;              // top-k
-  logic [3:0]  NT;              // 4-token tiles
+  logic [4:0]  NT;              // 4-token tiles (1..16: B = 61..64 needs the 5th bit)
   always_comb begin
     B  = d.batch_b[6:0];
     K  = d.cols_k[15:0];
     R  = d.rows_per_ch[24:0];
     kk = d.aux16[5:0];
-    NT = 4'((B + 7'd3) >> 2);
+    NT = 5'((B + 7'd3) >> 2);
   end
   wire [7:0]  op      = d.op;
   wire        is_nop  = (op == TF_OP_NOP);
@@ -121,32 +133,43 @@ module tf_matrix_core #(
       default:  begin kmode = 2'd0; rpb = 6'd4; end
     endcase
   end
-  wire [24:0] ptq_bund = slot ? 25'd64 : (R + 25'(rpb) - 25'd1) / 25'(rpb);
+  wire [25:0] ptq_sum = {1'b0, R} + 26'(rpb) - 26'd1;
 
-  // activation lines per token, loader mode
-  logic [8:0] lpt;
-  logic [2:0] lmode;
-  always_comb begin
-    lpt   = 9'(K >> 7);
-    lmode = 3'd0;
-    if (is_ptq1) lmode = (fwht_in || fused) ? 3'd5 : 3'd0;
-    else if (is_q4k || is_q6k) lmode = 3'd1;
-    else if (is_raw) begin lmode = 3'd2; lpt = 9'((32'(K) + 32'd71) / 32'd72); end
-    else if (is_for) begin lmode = 3'd3; lpt = 9'((32'(K) + 32'd63) / 32'd64); end
-    else if (is_f32) begin lmode = 3'd4; lpt = 9'((32'(K) + 32'd35) / 32'd36); end
-  end
-  // expected word count per channel
-  logic [31:0] exp_words;
-  always_comb begin
-    exp_words = 32'd0;
-    if (is_ptq1) exp_words = fused ? 32'd4800 : slot ? ((proj == TF_PROJ_DOWN) ? 32'd1600 : 32'd3200) : 32'(ptq_bund) * 32'd25;
-    else if (is_q4k) exp_words = 32'(R) * 32'(K >> 7);
-    else if (is_q6k) exp_words = 32'((R + 25'd2) / 25'd3) * ((32'(K >> 8) * 32'd630 + 32'd71) / 32'd72);
-    else if (is_raw) exp_words = 32'(R) * ((32'(K) + 32'd35) / 32'd36);
-    else if (is_f32) exp_words = 32'(R) * ((32'(K) + 32'd17) / 32'd18);
-  end
-  wire [31:0] row_bytes = (lmode == 3'd0) ? 32'(K) * 32'd17 / 32'd16 :
-                          (lmode == 3'd1) ? 32'(K) * 32'd73 / 32'd64 :
+  // ---- derived configuration: decode states S_DEC0 .. S_DEC4 (after d is captured) ---------------
+  // No dividers (WP-2.2b timing closure): rpb is a power of two (shift), ceil(630 kb / 72) =
+  // (35 kb + 3) >> 2 (exact identity), and the other quotients are exact reciprocal products
+  // floor(x * m / 2^k), verified exhaustively over the operand range (see README):
+  //   x / 72 (x < 2^17): m = 116509, k = 23;  x / 36: k = 22;  x / 18: k = 21  (same m)
+  //   x / 3  (x < 2^26): m = 44739243, k = 27
+  // Every product has registered operands and a registered result (one DSP step per state).
+  //   S_DEC0  loader mode, sums, PTQ1 bundles, B * R, B * K/128, streamer passes
+  //   S_DEC1  reciprocal products, streamer read totals
+  //   S_DEC2  quotients, lines per token, expected-word-count factors
+  //   S_DEC3  expected word count, NT * lpt
+  //   S_DEC4  validation -> verr_r (S_CHECK acts on the registered result)
+  logic [2:0]  lmode;          // loader mode
+  logic [8:0]  lpt;            // activation lines per token
+  logic [24:0] ptq_bund;       // PTQ1 bundles per channel
+  logic [16:0] dc_x72, dc_x36, dc_x18;
+  logic [25:0] dc_x3;
+  logic [11:0] dc_b6;          // ceil(630 (K / 256) / 72)
+  logic [31:0] dc_br;          // B * R
+  logic [15:0] dc_bl;          // B * K / 128 (FWHT assist lines)
+  logic [4:0]  dc_pass;        // streamer passes (top-k: NT)
+  logic [33:0] dc_p72, dc_p36, dc_p18;
+  logic [51:0] dc_p3;
+  logic [31:0] dc_rdt [2];     // words the streamer reads per channel
+  logic [15:0] kq36, kq18;     // ceil(K / 36), ceil(K / 18)
+  logic [24:0] rows3;          // ceil(R / 3) (Q6_K bundles)
+  logic [24:0] dc_ma;
+  logic [11:0] dc_mb;
+  logic [31:0] exp_words;      // expected word count per channel
+  logic [13:0] dc_ntl;         // NT * lpt
+  logic [31:0] verr_r;
+  logic [14:0] r_rsel;         // result RAM token stride: fused ? 1024 : R (15-bit, as the address math)
+  logic [24:0] r_seglen;       // output segment length: top-k ? 2k : fused ? 1024 : R
+  wire [31:0] row_bytes = (lmode == 3'd0) ? (32'(K) * 32'd17) >> 4 :
+                          (lmode == 3'd1) ? (32'(K) * 32'd73) >> 6 :
                           (lmode == 3'd2 || lmode == 3'd3) ? 32'(K) * 32'd2 : 32'(K) * 32'd4;
 
   logic [31:0] verr;
@@ -179,8 +202,8 @@ module tf_matrix_core #(
       if ((is_q4k || is_q6k) && (K[7:0] != 8'd0 || K > 16'd4096)) verr[TF_ERR_BAD_SHAPE] = 1'b1;
       if (is_for && K[4:0] != 5'd0) verr[TF_ERR_BAD_SHAPE] = 1'b1;
       if (topk && (kk == 6'd0 || d.aux16 > 16'(MAX_TOPK))) verr[TF_ERR_BAD_SHAPE] = 1'b1;
-      if (32'(NT) * 32'(lpt) > (fused ? 32'd256 : 32'(ACT_DEPTH))) verr[TF_ERR_BAD_SHAPE] = 1'b1;
-      if (!topk && 32'(B) * (fused ? 32'd1024 : 32'(R)) > 32'(OUT_WORDS_CH)) verr[TF_ERR_BAD_SHAPE] = 1'b1;
+      if (32'(dc_ntl) > (fused ? 32'd256 : 32'(ACT_DEPTH))) verr[TF_ERR_BAD_SHAPE] = 1'b1;
+      if (!topk && (fused ? {15'd0, B, 10'd0} : dc_br) > 32'(OUT_WORDS_CH)) verr[TF_ERR_BAD_SHAPE] = 1'b1;
       if (is_for && R > 25'd4095) verr[TF_ERR_BAD_SHAPE] = 1'b1;
       // addresses / word counts
       for (int c = 0; c < 2; c++) begin
@@ -200,31 +223,125 @@ module tf_matrix_core #(
   logic [1:0]    aw_bank;
   logic [8:0]    aw_addr;
   logic [1199:0] aw_data;
+  // line writes: one register stage, then one more per channel in front of its 4 banks (120
+  // M20Ks each; WP-2.2b timing). The banks have output registers (read latency 2).
+  logic          aw_v_q;
+  logic [1:0]    aw_bank_q;
+  logic [8:0]    aw_addr_q;
+  logic [1199:0] aw_data_q;
+  always_ff @(posedge clk) begin
+    aw_v_q    <= aw_v;
+    aw_bank_q <= aw_bank;
+    aw_addr_q <= aw_addr;
+    aw_data_q <= aw_data;
+    if (!rst_n) aw_v_q <= 1'b0;
+  end
   logic          ar_re   [2];
   logic [8:0]    ar_addr [2];
   logic [1199:0] ar_data [2][4];
   for (genvar c = 0; c < 2; c++) begin : g_actc
+    logic          w_v;
+    logic [1:0]    w_bank;
+    logic [8:0]    w_addr;
+    logic [1199:0] w_data;
+    // 3 hop stages (WP-2.2b P2: with 2, one 1,212-bit hop of channel 1 was a 5.7 ns route). The
+    // engines read a line >= 4 cycles after it is written: loader busy / as_lines -> FSM ->
+    // command hop (HOP_CMD) -> engine issue -> request hop (HOP_AREQ).
+    tf_pipe #(.W(1 + 2 + 9 + ACT_LW), .N(3)) u_aw (
+      .clk(clk), .d({aw_v_q, aw_bank_q, aw_addr_q, aw_data_q}), .q({w_v, w_bank, w_addr, w_data})
+    );
     for (genvar b = 0; b < 4; b++) begin : g_actb
-      tf_sdp_ram #(.W(ACT_LW), .D(ACT_DEPTH)) u_act (
-        .clk(clk), .we(aw_v && aw_bank == 2'(b)), .waddr(aw_addr), .wdata(aw_data),
+      tf_sdp_ram #(.W(ACT_LW), .D(ACT_DEPTH), .OREG(1'b1)) u_act (
+        .clk(clk), .we(w_v && w_bank == 2'(b)), .waddr(w_addr), .wdata(w_data),
         .re(ar_re[c]), .raddr(ar_addr[c]), .rdata(ar_data[c][b])
       );
     end
   end
-  logic [7:0] emax [64];
+  // per-token exponent anchors: written by the loader, one copy per DSP engine (g_eng)
   logic       em_we;
   logic [5:0] em_tok;
   logic [7:0] em_val;
-  always_ff @(posedge clk) if (em_we) emax[em_tok] <= em_val;
 
   // =======================================================================================
   // FSM signals
   // =======================================================================================
   typedef enum logic [4:0] {
-    S_IDLE, S_CHECK, S_LOAD, S_LOADW, S_RUN, S_RUNW, S_SWIGLU, S_HWAIT, S_DOWN, S_DOWNW,
-    S_TILE, S_TILEW, S_DUMP, S_OUT, S_OUTW, S_FIN
+    S_IDLE, S_DEC0, S_DEC1, S_DEC2, S_DEC3, S_DEC4, S_CHECK, S_LOAD, S_LOADW, S_RUN, S_RUNW,
+    S_SWIGLU, S_HWAIT, S_DOWN, S_DOWNW, S_TILE, S_TILEW, S_DUMP, S_OUT, S_OUTW, S_FIN
   } st_e;
   st_e st;
+
+  // derived configuration (see S_DEC0 .. S_DEC4 above); quasi-static until the next descriptor
+  always_ff @(posedge clk) begin
+    case (st)
+      S_DEC0: begin
+        lmode    <= is_ptq1 ? ((fwht_in || fused) ? 3'd5 : 3'd0) : (is_q4k || is_q6k) ? 3'd1 :
+                    is_raw ? 3'd2 : is_for ? 3'd3 : is_f32 ? 3'd4 : 3'd0;
+        ptq_bund <= slot ? 25'd64 : (kmode == 2'd1) ? 25'(ptq_sum >> 3) :
+                    (kmode == 2'd2) ? 25'(ptq_sum >> 4) : 25'(ptq_sum >> 2);
+        dc_x72   <= {1'b0, K} + 17'd71;
+        dc_x36   <= {1'b0, K} + 17'd35;
+        dc_x18   <= {1'b0, K} + 17'd17;
+        dc_x3    <= {1'b0, R} + 26'd2;
+        dc_b6    <= 12'((16'(K[15:8]) * 16'd35 + 16'd3) >> 2);
+        dc_br    <= 32'(B) * 32'(R);
+        dc_bl    <= 16'(B) * 16'(K >> 7);
+        dc_pass  <= topk ? NT : 5'd1;
+        r_rsel   <= fused ? 15'd1024 : 15'(R);
+        r_seglen <= topk ? 25'({kk, 1'b0}) : (fused ? 25'd1024 : R);
+      end
+      S_DEC1: begin
+        dc_p72 <= dc_x72 * 34'd116509;
+        dc_p36 <= dc_x36 * 34'd116509;
+        dc_p18 <= dc_x18 * 34'd116509;
+        dc_p3  <= dc_x3 * 52'd44739243;
+        for (int c = 0; c < 2; c++) dc_rdt[c] <= 32'(cnt[c]) * 32'(dc_pass);
+      end
+      S_DEC2: begin
+        kq36  <= 16'(dc_p36 >> 22);
+        kq18  <= 16'(dc_p18 >> 21);
+        rows3 <= 25'(dc_p3 >> 27);
+        case (lmode)
+          3'd2:    lpt <= 9'(dc_p72 >> 23);
+          3'd3:    lpt <= 9'(({1'b0, K} + 17'd63) >> 6);
+          3'd4:    lpt <= 9'(dc_p36 >> 22);
+          default: lpt <= 9'(K >> 7);
+        endcase
+        dc_ma <= 25'd0;
+        dc_mb <= 12'd0;
+        if (is_ptq1) begin
+          if (fused) begin
+            dc_ma <= 25'd4800;
+            dc_mb <= 12'd1;
+          end else if (slot) begin
+            dc_ma <= (proj == TF_PROJ_DOWN) ? 25'd1600 : 25'd3200;
+            dc_mb <= 12'd1;
+          end else begin
+            dc_ma <= ptq_bund;
+            dc_mb <= 12'd25;
+          end
+        end else if (is_q4k) begin
+          dc_ma <= R;
+          dc_mb <= 12'(K >> 7);
+        end else if (is_q6k) begin
+          dc_ma <= 25'(dc_p3 >> 27);
+          dc_mb <= dc_b6;
+        end else if (is_raw) begin
+          dc_ma <= R;
+          dc_mb <= 12'(dc_p36 >> 22);
+        end else if (is_f32) begin
+          dc_ma <= R;
+          dc_mb <= 12'(dc_p18 >> 21);
+        end
+      end
+      S_DEC3: begin
+        exp_words <= 32'(dc_ma) * 32'(dc_mb);
+        dc_ntl    <= 14'(NT) * 14'(lpt);
+      end
+      S_DEC4: verr_r <= verr;
+      default: ;
+    endcase
+  end
   logic [31:0] errs;
   logic [63:0] t_start;
   logic [3:0]  tile;
@@ -245,8 +362,23 @@ module tf_matrix_core #(
   logic         fx_v;
   logic [127:0] fx_x;
   logic [15:0]  fx_tag;
+  // command hop (WP-2.2b timing): the loader starts one cycle after ld_start; ld_start_h keeps
+  // the FSM from reading its busy flag before that
+  logic         ldc_start;
+  logic [2:0]   ldc_lmode;
+  logic [15:0]  ldc_K;
+  logic [6:0]   ldc_B;
+  logic [8:0]   ldc_lpt;
+  logic [1:0]   ld_start_h;
+  tf_pipe #(.W(1 + 3 + 16 + 7 + 9), .N(1)) u_ldc (
+    .clk(clk), .d({ld_start, lmode, K, B, lpt}), .q({ldc_start, ldc_lmode, ldc_K, ldc_B, ldc_lpt})
+  );
+  always_ff @(posedge clk) begin
+    ld_start_h <= {ld_start_h[0], ld_start};
+    if (!rst_n) ld_start_h <= 2'b00;
+  end
   tf_act_loader u_ld (
-    .clk(clk), .rst_n(rst_n), .start(ld_start), .lmode(lmode), .K(K), .n_tok(B), .act_base(9'd0), .lpt(lpt),
+    .clk(clk), .rst_n(rst_ld_n), .start(ldc_start), .lmode(ldc_lmode), .K(ldc_K), .n_tok(ldc_B), .act_base(9'd0), .lpt(ldc_lpt),
     .act_valid(act_wr_valid), .act_data(act_wr_data), .act_ready(act_wr_ready),
     .lw_valid(ld_lw_v), .lw_bank(ld_lw_bank), .lw_addr(ld_lw_addr), .lw_data(ld_lw_data),
     .em_we(em_we), .em_tok(em_tok), .em_val(em_val),
@@ -261,7 +393,7 @@ module tf_matrix_core #(
   logic [1199:0] as_lw_data;
   logic         as_src_h;
   fp32_assist_unit u_assist (
-    .clk(clk), .rst_n(rst_n), .src_h(as_src_h), .line_base(as_src_h ? 9'd256 : 9'd0),
+    .clk(clk), .rst_n(rst_as_n), .src_h(as_src_h), .line_base(as_src_h ? 9'd256 : 9'd0),
     .lines_per_tok(as_src_h ? 9'd4 : 9'(K >> 7)),
     .fx_valid(fx_v), .fx_data(fx_x), .fx_tag(fx_tag),
     .sg_valid(sg_v), .sg_g(sg_g), .sg_u(sg_u), .sg_tag(sg_tag),
@@ -301,7 +433,7 @@ module tf_matrix_core #(
   assign ch0_rd_words = ch_rd_words[0]; assign ch1_rd_words = ch_rd_words[1];
 
   ddr_burst_streamer #(.RING_WORDS(RING_WORDS), .MAX_OUTSTANDING(MAX_OUTSTANDING)) u_str (
-    .clk(clk), .rst_n(rst_n), .start(str_start), .cfg_base(cfg_base), .cfg_words(cfg_words),
+    .clk(clk), .rst_n(rst_str_n), .start(str_start), .cfg_base(cfg_base), .cfg_words(cfg_words),
     .cfg_passes(cfg_passes), .cfg_seg_len(cfg_seg_len), .cfg_seg_stride(cfg_seg_stride),
     .avail(avail), .rel(rel_r), .win_req(win_req), .win_base(win_base), .win_valid(win_valid), .win_data(win_data),
     .ch_clk(ch_clk), .ch_rst_n(ch_rst_n), .ch_addr(ch_addr), .ch_read(ch_read), .ch_ready(ch_ready),
@@ -339,34 +471,133 @@ module tf_matrix_core #(
   logic [8:0]  dq_abase;
   logic [2:0]  dq_mode;
   logic [15:0] dq_kb, dq_kw;
+  logic [31:0] dq_rb [2];          // DSP engine ring base: op base (+ tile * words for Top-K tiles)
+  logic [31:0] tile_acc [2];       // tile * words (mod 2^32), kept incrementally (WP-2.2b timing)
+  logic [31:0] tile_acc_n [2];     // tile_acc + words, registered ahead of the tile step
+  always_ff @(posedge clk) for (int c = 0; c < 2; c++) tile_acc_n[c] <= tile_acc[c] + 32'(cnt[c]);
 
+  // Hop registers (tf_pipe, WP-2.2b timing; latencies in tf_core_pkg): every bus between an
+  // engine and the core / ring / activation banks is registered with no logic in between.
+  // Signals x_e are engine-side; the names without suffix are core-side.
+  logic        win_req_m [2];
+  logic [31:0] win_base_m [2];
+  logic        ar_re_m [2];
+  logic [8:0]  ar_addr_m [2];
+  wire  [5:0]  em_off = topk ? 6'({tile, 2'b00}) : 6'd0;
   for (genvar c = 0; c < 2; c++) begin : g_eng
-    ternary_ptq1_core u_pt (
-      .clk(clk), .rst_n(rst_n), .start(pt_start), .kmode(pt_kmode), .n_bundles(pt_nb), .rows(pt_rows),
-      .n_tok(B), .ring_base(op_base[c] + ((down_phase) ? 32'd3200 : 32'd0)), .act_base(pt_abase), .gu_mode(pt_gu),
-      .busy(pt_busy[c]), .done(pt_done[c]),
-      .avail(avail[c]), .win_req(pt_wreq[c]), .win_base(pt_wbase[c]), .win_valid(win_valid[c]), .win_data(win_data[c]),
-      .rel(pt_rel[c]), .act_re(pt_are[c]), .act_addr(pt_aaddr[c]), .act_rdata(ar_data[c]),
-      .res_valid(pt_rv[c]), .res_mask(pt_rmask[c]), .res_tok(pt_rtok[c]), .res_row0(pt_rrow0[c]),
-      .res_proj(pt_rproj[c]), .res_val(pt_rval[c])
+    // ---- PTQ1 engine ---------------------------------------------------------------------
+    logic          ptc_start, ptc_gu;
+    logic [1:0]    ptc_kmode;
+    logic [15:0]   ptc_nb;
+    logic [24:0]   ptc_rows;
+    logic [6:0]    ptc_ntok;
+    logic [31:0]   ptc_rb;
+    logic [8:0]    ptc_abase;
+    tf_pipe #(.W(1 + 2 + 16 + 25 + 7 + 32 + 9 + 1), .N(HOP_CMD)) u_ptc (
+      .clk(clk),
+      .d({pt_start, pt_kmode, pt_nb, pt_rows, B, op_base[c] + (down_phase ? 32'd3200 : 32'd0), pt_abase, pt_gu}),
+      .q({ptc_start, ptc_kmode, ptc_nb, ptc_rows, ptc_ntok, ptc_rb, ptc_abase, ptc_gu})
     );
-    dsp_quant_core u_dq (
-      .clk(clk), .rst_n(rst_n), .start(dq_start), .mode(dq_mode), .rows(R), .kb(dq_kb), .kw(dq_kw),
-      .n_tok(dq_ntok), .ring_base(op_base[c] + (topk ? 32'(tile) * 32'(cnt[c]) : 32'd0)),
-      .word_count(32'(cnt[c])), .act_base(dq_abase), .act_lpt(lpt),
-      .busy(dq_busy[c]), .done(dq_done[c]), .err_decode(dq_errd[c]), .err_count(dq_errc[c]),
-      .avail(avail[c]), .win_req(dq_wreq[c]), .win_base(dq_wbase[c]), .win_valid(win_valid[c]), .win_data(win_data[c]),
-      .rel(dq_rel[c]), .act_re(dq_are[c]), .act_addr(dq_aaddr[c]), .act_rdata(ar_data[c]),
-      .em_tok(dq_emtok[c]), .em_val(dq_emval[c]),
-      .res_valid(dq_rv[c]), .res_tok(dq_rtok[c]), .res_row(dq_rrow[c]), .res_val(dq_rval[c])
-    );
-    for (genvar q = 0; q < 4; q++) begin : g_em
-      assign dq_emval[c][q] = emax[6'(dq_emtok[c][q]) + (topk ? 6'({tile, 2'b00}) : 6'd0)];
+    logic [31:0]   pt_avail_e, pt_wbase_e, pt_rel_e;
+    logic          pt_wreq_e, pt_wv_e, pt_are_e, pt_done_e;
+    logic [2303:0] pt_wd_e;
+    logic [8:0]    pt_aaddr_e;
+    logic [1199:0] pt_ad_e [4];
+    logic          pt_rv_e, pt_rproj_e;
+    logic [3:0]    pt_rmask_e;
+    logic [5:0]    pt_rtok_e;
+    logic [24:0]   pt_rrow0_e;
+    logic [31:0]   pt_rval_e [4];
+    tf_pipe #(.W(32), .N(2)) u_pt_av (.clk(clk), .d(avail[c]), .q(pt_avail_e));
+    tf_pipe #(.W(1 + 32), .N(1)) u_pt_wq (.clk(clk), .d({pt_wreq_e, pt_wbase_e}), .q({pt_wreq[c], pt_wbase[c]}));
+    tf_pipe #(.W(1 + 2304), .N(HOP_WDAT)) u_pt_wd (.clk(clk), .d({win_valid[c], win_data[c]}), .q({pt_wv_e, pt_wd_e}));
+    tf_pipe #(.W(1 + 9), .N(HOP_AREQ - 1)) u_pt_aq (.clk(clk), .d({pt_are_e, pt_aaddr_e}), .q({pt_are[c], pt_aaddr[c]}));
+    for (genvar q = 0; q < 4; q++) begin : g_pt_ad
+      tf_pipe #(.W(ACT_LW), .N(HOP_ADAT)) u_ad (.clk(clk), .d(ar_data[c][q]), .q(pt_ad_e[q]));
     end
-    assign win_req[c]  = use_pt ? pt_wreq[c] : dq_wreq[c];
-    assign win_base[c] = use_pt ? pt_wbase[c] : dq_wbase[c];
-    assign ar_re[c]    = use_pt ? pt_are[c] : dq_are[c];
-    assign ar_addr[c]  = use_pt ? pt_aaddr[c] : dq_aaddr[c];
+    tf_pipe #(.W(32 + 1), .N(1)) u_pt_st (.clk(clk), .d({pt_rel_e, pt_done_e}), .q({pt_rel[c], pt_done[c]}));
+    tf_pipe #(.W(1 + 4 + 6 + 25 + 1 + 128), .N(HOP_RES)) u_pt_rs (
+      .clk(clk),
+      .d({pt_rv_e, pt_rmask_e, pt_rtok_e, pt_rrow0_e, pt_rproj_e, pt_rval_e[3], pt_rval_e[2], pt_rval_e[1], pt_rval_e[0]}),
+      .q({pt_rv[c], pt_rmask[c], pt_rtok[c], pt_rrow0[c], pt_rproj[c], pt_rval[c][3], pt_rval[c][2], pt_rval[c][1], pt_rval[c][0]})
+    );
+    ternary_ptq1_core u_pt (
+      .clk(clk), .rst_n(rst_pt_n[c]), .start(ptc_start), .kmode(ptc_kmode), .n_bundles(ptc_nb), .rows(ptc_rows),
+      .n_tok(ptc_ntok), .ring_base(ptc_rb), .act_base(ptc_abase), .gu_mode(ptc_gu),
+      .busy(pt_busy[c]), .done(pt_done_e),
+      .avail(pt_avail_e), .win_req(pt_wreq_e), .win_base(pt_wbase_e), .win_valid(pt_wv_e), .win_data(pt_wd_e),
+      .rel(pt_rel_e), .act_re(pt_are_e), .act_addr(pt_aaddr_e), .act_rdata(pt_ad_e),
+      .res_valid(pt_rv_e), .res_mask(pt_rmask_e), .res_tok(pt_rtok_e), .res_row0(pt_rrow0_e),
+      .res_proj(pt_rproj_e), .res_val(pt_rval_e)
+    );
+
+    // ---- DSP engine ------------------------------------------------------------------------
+    logic          dqc_start;
+    logic [2:0]    dqc_mode;
+    logic [24:0]   dqc_rows, dqc_rows3;
+    logic [15:0]   dqc_kb, dqc_kw;
+    logic [6:0]    dqc_ntok;
+    logic [31:0]   dqc_rb, dqc_wc;
+    logic [8:0]    dqc_abase, dqc_lpt;
+    logic [5:0]    dqc_emoff;
+    tf_pipe #(.W(1 + 3 + 25 + 25 + 16 + 16 + 7 + 32 + 32 + 9 + 9 + 6), .N(HOP_CMD)) u_dqc (
+      .clk(clk),
+      .d({dq_start, dq_mode, R, rows3, dq_kb, dq_kw, dq_ntok, dq_rb[c], 32'(cnt[c]), dq_abase, lpt, em_off}),
+      .q({dqc_start, dqc_mode, dqc_rows, dqc_rows3, dqc_kb, dqc_kw, dqc_ntok, dqc_rb, dqc_wc, dqc_abase, dqc_lpt, dqc_emoff})
+    );
+    logic [31:0]   dq_avail_e, dq_wbase_e, dq_rel_e;
+    logic          dq_wreq_e, dq_wv_e, dq_are_e, dq_done_e, dq_errd_e, dq_errc_e;
+    logic [2303:0] dq_wd_e;
+    logic [8:0]    dq_aaddr_e;
+    logic [1199:0] dq_ad_e [4];
+    logic          dq_rv_e;
+    logic [5:0]    dq_rtok_e;
+    logic [24:0]   dq_rrow_e;
+    logic [31:0]   dq_rval_e;
+    tf_pipe #(.W(32), .N(2)) u_dq_av (.clk(clk), .d(avail[c]), .q(dq_avail_e));
+    tf_pipe #(.W(1 + 32), .N(1)) u_dq_wq (.clk(clk), .d({dq_wreq_e, dq_wbase_e}), .q({dq_wreq[c], dq_wbase[c]}));
+    tf_pipe #(.W(1 + 2304), .N(HOP_WDAT)) u_dq_wd (.clk(clk), .d({win_valid[c], win_data[c]}), .q({dq_wv_e, dq_wd_e}));
+    tf_pipe #(.W(1 + 9), .N(HOP_AREQ - 1)) u_dq_aq (.clk(clk), .d({dq_are_e, dq_aaddr_e}), .q({dq_are[c], dq_aaddr[c]}));
+    for (genvar q = 0; q < 4; q++) begin : g_dq_ad
+      tf_pipe #(.W(ACT_LW), .N(HOP_ADAT)) u_ad (.clk(clk), .d(ar_data[c][q]), .q(dq_ad_e[q]));
+    end
+    tf_pipe #(.W(32 + 3), .N(1)) u_dq_st (
+      .clk(clk), .d({dq_rel_e, dq_done_e, dq_errd_e, dq_errc_e}), .q({dq_rel[c], dq_done[c], dq_errd[c], dq_errc[c]})
+    );
+    tf_pipe #(.W(1 + 6 + 25 + 32), .N(HOP_RES)) u_dq_rs (
+      .clk(clk), .d({dq_rv_e, dq_rtok_e, dq_rrow_e, dq_rval_e}), .q({dq_rv[c], dq_rtok[c], dq_rrow[c], dq_rval[c]})
+    );
+    // exponent anchors: engine-local copy (registers), written by the loader through 2 stages
+    logic       emw_v;
+    logic [5:0] emw_tok;
+    logic [7:0] emw_val;
+    tf_pipe #(.W(1 + 6 + 8), .N(2)) u_emw (.clk(clk), .d({em_we, em_tok, em_val}), .q({emw_v, emw_tok, emw_val}));
+    (* ramstyle = "logic" *) logic [7:0] emax [64];
+    always_ff @(posedge clk) if (emw_v) emax[emw_tok] <= emw_val;
+    for (genvar q = 0; q < 4; q++) begin : g_em
+      // registered lookup: the engine presents the token one stage ahead (WP-2.2b timing)
+      always_ff @(posedge clk) dq_emval[c][q] <= emax[6'(dq_emtok[c][q]) + dqc_emoff];
+    end
+    dsp_quant_core u_dq (
+      .clk(clk), .rst_n(rst_dq_n[c]), .start(dqc_start), .mode(dqc_mode), .rows(dqc_rows), .rows3(dqc_rows3),
+      .kb(dqc_kb), .kw(dqc_kw), .n_tok(dqc_ntok), .ring_base(dqc_rb),
+      .word_count(dqc_wc), .act_base(dqc_abase), .act_lpt(dqc_lpt),
+      .busy(dq_busy[c]), .done(dq_done_e), .err_decode(dq_errd_e), .err_count(dq_errc_e),
+      .avail(dq_avail_e), .win_req(dq_wreq_e), .win_base(dq_wbase_e), .win_valid(dq_wv_e), .win_data(dq_wd_e),
+      .rel(dq_rel_e), .act_re(dq_are_e), .act_addr(dq_aaddr_e), .act_rdata(dq_ad_e),
+      .em_tok(dq_emtok[c]), .em_val(dq_emval[c]),
+      .res_valid(dq_rv_e), .res_tok(dq_rtok_e), .res_row(dq_rrow_e), .res_val(dq_rval_e)
+    );
+
+    // ---- owner mux (use_pt is quasi-static), then the core-side request registers ---------------
+    logic use_pt_l;                 // local copy (quasi-static, set long before an engine starts)
+    tf_pipe #(.W(1), .N(1)) u_up (.clk(clk), .d(use_pt), .q(use_pt_l));
+    assign win_req_m[c]  = use_pt_l ? pt_wreq[c] : dq_wreq[c];
+    assign win_base_m[c] = use_pt_l ? pt_wbase[c] : dq_wbase[c];
+    assign ar_re_m[c]    = use_pt_l ? pt_are[c] : dq_are[c];
+    assign ar_addr_m[c]  = use_pt_l ? pt_aaddr[c] : dq_aaddr[c];
+    tf_pipe #(.W(1 + 32), .N(HOP_WREQ - 1)) u_wq (.clk(clk), .d({win_req_m[c], win_base_m[c]}), .q({win_req[c], win_base[c]}));
+    tf_pipe #(.W(1 + 9), .N(1)) u_aq (.clk(clk), .d({ar_re_m[c], ar_addr_m[c]}), .q({ar_re[c], ar_addr[c]}));
   end
 
   // =======================================================================================
@@ -377,11 +608,16 @@ module tf_matrix_core #(
   logic        ow_v   [2][4];
   logic [14:0] ow_a   [2][4];
   logic [31:0] ow_d   [2][4];
+  logic        owr_v  [2][4];       // registered write requests (WP-2.2b timing)
+  logic [14:0] owr_a  [2][4];
+  logic [31:0] owr_d  [2][4];
   logic [14:0] or_base [2];
   logic        or_re   [2];
+  logic [14:0] orr_base [2];        // registered read requests (WP-2.2b timing)
+  logic        orr_re   [2];
   logic [31:0] or_q    [2][OB];
   logic [2:0]  or_rot  [2];
-  logic [255:0] or_win [2];       // 8 words starting at or_base (latency 2)
+  logic [255:0] or_win [2];       // 8 words starting at or_base (latency 3)
   for (genvar c = 0; c < 2; c++) begin : g_out
     for (genvar b = 0; b < OB; b++) begin : g_ob
       logic        we;
@@ -392,21 +628,30 @@ module tf_matrix_core #(
         wa = '0;
         wd = '0;
         for (int i = 0; i < 4; i++)
-          if (ow_v[c][i] && ow_a[c][i][2:0] == 3'(b)) begin
+          if (owr_v[c][i] && owr_a[c][i][2:0] == 3'(b)) begin
             we = 1'b1;
-            wa = ow_a[c][i][14:3];
-            wd = ow_d[c][i];
+            wa = owr_a[c][i][14:3];
+            wd = owr_d[c][i];
           end
       end
       logic [14:0] ra;
-      assign ra = or_base[c] + 15'((3'(b) - or_base[c][2:0]) & 3'b111);
+      assign ra = orr_base[c] + 15'((3'(b) - orr_base[c][2:0]) & 3'b111);
       tf_sdp_ram #(.W(32), .D(OBD)) u_or (
-        .clk(clk), .we(we), .waddr(wa), .wdata(wd), .re(or_re[c]), .raddr(ra[14:3]), .rdata(or_q[c][b])
+        .clk(clk), .we(we), .waddr(wa), .wdata(wd), .re(orr_re[c]), .raddr(ra[14:3]), .rdata(or_q[c][b])
       );
     end
     always_ff @(posedge clk) begin
-      or_rot[c] <= or_base[c][2:0];
+      owr_v[c]    <= ow_v[c];
+      owr_a[c]    <= ow_a[c];
+      owr_d[c]    <= ow_d[c];
+      orr_re[c]   <= or_re[c];
+      orr_base[c] <= or_base[c];
+      or_rot[c]   <= orr_base[c][2:0];
       for (int j = 0; j < OB; j++) or_win[c][32*j +: 32] <= or_q[c][(or_rot[c] + 3'(j)) & 3'b111];
+      if (!rst_n) begin
+        for (int i = 0; i < 4; i++) owr_v[c][i] <= 1'b0;
+        orr_re[c] <= 1'b0;
+      end
     end
   end
 
@@ -430,14 +675,14 @@ module tf_matrix_core #(
           ow_v[c][i] = pt_rv[c] && pt_rmask[c][i];
           ow_d[c][i] = pt_rval[c][i];
           if (gu_phase) ow_a[c][i] = 15'(pt_rtok[c]) * 15'd512 + 15'({pt_rrow0[c][13:0] + 14'(i), 1'b0}) + 15'(pt_rproj[c]);
-          else ow_a[c][i] = 15'(pt_rtok[c]) * 15'(fused ? 25'd1024 : R) + 15'(pt_rrow0[c]) + 15'(i);
+          else ow_a[c][i] = 15'(pt_rtok[c]) * r_rsel + 15'(pt_rrow0[c]) + 15'(i);
         end
       end else if (topk) begin
         tk_push[c] = dq_rv[c] && (7'(dq_rtok[c]) < dq_ntok) && (dq_rrow[c] < R);
         tk_din[c]  = {dq_rtok[c], dq_rval[c], d.aux32 + (c == 1 ? 32'(R) : 32'd0) + 32'(dq_rrow[c])};
       end else begin
         ow_v[c][0] = dq_rv[c] && (7'(dq_rtok[c]) < B) && (dq_rrow[c] < R);
-        ow_a[c][0] = 15'(dq_rtok[c]) * 15'(R) + 15'(dq_rrow[c]);
+        ow_a[c][0] = 15'(dq_rtok[c]) * r_rsel + 15'(dq_rrow[c]);      // (never fused: r_rsel = R)
         ow_d[c][0] = dq_rval[c];
       end
       if (c == 0 && dump_v) begin   // Top-K dump -> result RAM 0
@@ -472,13 +717,14 @@ module tf_matrix_core #(
     if (!rst_n) tk_rr <= 1'b0;
   end
   logic        tk_clear;
+  logic        tk_busy;
   logic [1:0]  tk_rd_list;
   logic [4:0]  tk_rd_pos;
   logic [31:0] tk_rd_val, tk_rd_idx;
   logic        tk_rd_ok;
   tf_topk_filter #(.NL(4), .KM(MAX_TOPK)) u_topk (
-    .clk(clk), .rst_n(rst_n), .clear(tk_clear), .ins_valid(tk_ins), .ins_list(tk_dout[tk_sel][65:64]),
-    .ins_val(tk_dout[tk_sel][63:32]), .ins_idx(tk_dout[tk_sel][31:0]),
+    .clk(clk), .rst_n(rst_tk_n), .clear(tk_clear), .ins_valid(tk_ins), .ins_list(tk_dout[tk_sel][65:64]),
+    .ins_val(tk_dout[tk_sel][63:32]), .ins_idx(tk_dout[tk_sel][31:0]), .ins_busy(tk_busy),
     .rd_list(tk_rd_list), .rd_pos(tk_rd_pos), .rd_val(tk_rd_val), .rd_idx(tk_rd_idx), .rd_ok(tk_rd_ok)
   );
 
@@ -488,9 +734,9 @@ module tf_matrix_core #(
   logic        sw_run;
   logic [5:0]  sw_t;
   logic [8:0]  sw_j;
-  logic [1:0]  sw_v;
-  logic [15:0] sw_tag [2];
-  logic        sw_ch [2];
+  logic [2:0]  sw_v;
+  logic [15:0] sw_tag [3];
+  logic        sw_ch [3];
   // =======================================================================================
   // output stream
   // =======================================================================================
@@ -501,11 +747,12 @@ module tf_matrix_core #(
   logic [24:0] os_len;
   logic [1:0]  os_infl;
   logic [2:0]  of_cnt;
-  logic [1:0]  os_v;
-  logic [3:0]  os_n [2];
-  logic        os_last [2];
-  logic        os_ch [2];
-  wire  [24:0] seg_len = topk ? 25'({kk, 1'b0}) : (fused ? 25'd1024 : R);
+  logic [2:0]  os_v;
+  logic [3:0]  os_n [3];
+  logic        os_last [3];
+  logic        os_ch [3];
+  logic [14:0] os_tbase;          // os_t * seg_len (mod 2^15), kept incrementally
+  wire  [24:0] seg_len = r_seglen;
   wire  [24:0] remain  = seg_len - os_r;
   wire  [3:0]  nwords  = (remain >= 25'd8) ? 4'd8 : 4'(remain);
   wire         os_lastseg = (7'(os_t) == B - 7'd1) && (topk || os_c);
@@ -521,35 +768,37 @@ module tf_matrix_core #(
       or_base[sw_j[8]] = 15'(sw_t) * 15'd512 + 15'({sw_j[7:0], 1'b0});
     end else if (os_issue) begin
       or_re[topk ? 1'b0 : os_c]   = 1'b1;
-      or_base[topk ? 1'b0 : os_c] = 15'(os_t) * 15'(seg_len) + 15'(os_r);
+      or_base[topk ? 1'b0 : os_c] = os_tbase + 15'(os_r);
     end
   end
   // SwiGLU data path
   always_ff @(posedge clk) begin
-    sw_v      <= {sw_v[0], sw_run};
+    sw_v      <= {sw_v[1:0], sw_run};
     sw_tag[0] <= {sw_t, 1'b0, sw_j};
     sw_tag[1] <= sw_tag[0];
+    sw_tag[2] <= sw_tag[1];
     sw_ch[0]  <= sw_j[8];
     sw_ch[1]  <= sw_ch[0];
-    if (!rst_n) sw_v <= 2'b00;
+    sw_ch[2]  <= sw_ch[1];
+    if (!rst_n) sw_v <= 3'b000;
   end
-  assign sg_v   = sw_v[1];
-  assign sg_g   = or_win[sw_ch[1]][31:0];
-  assign sg_u   = or_win[sw_ch[1]][63:32];
-  assign sg_tag = sw_tag[1];
+  assign sg_v   = sw_v[2];
+  assign sg_g   = or_win[sw_ch[2]][31:0];
+  assign sg_u   = or_win[sw_ch[2]][63:32];
+  assign sg_tag = sw_tag[2];
 
   // output FIFO (depth 4)
   logic [260:0] of_din, of_dout;
   logic         of_empty, of_push;
   always_ff @(posedge clk) begin
-    os_v       <= {os_v[0], os_issue};
-    os_n[0]    <= nwords;      os_n[1]    <= os_n[0];
-    os_last[0] <= os_lastseg && (remain <= 25'd8); os_last[1] <= os_last[0];
-    os_ch[0]   <= topk ? 1'b0 : os_c; os_ch[1] <= os_ch[0];
-    if (!rst_n) os_v <= 2'b00;
+    os_v       <= {os_v[1:0], os_issue};
+    os_n[0]    <= nwords;      os_n[1]    <= os_n[0];    os_n[2]    <= os_n[1];
+    os_last[0] <= os_lastseg && (remain <= 25'd8); os_last[1] <= os_last[0]; os_last[2] <= os_last[1];
+    os_ch[0]   <= topk ? 1'b0 : os_c; os_ch[1] <= os_ch[0]; os_ch[2] <= os_ch[1];
+    if (!rst_n) os_v <= 3'b000;
   end
-  assign of_push = os_v[1];
-  assign of_din  = {os_last[1], os_n[1], or_win[os_ch[1]]};
+  assign of_push = os_v[2];
+  assign of_din  = {os_last[2], os_n[2], or_win[os_ch[2]]};
   tf_fifo_reg #(.W(261), .D(4)) u_of (
     .clk(clk), .rst_n(rst_n), .push(of_push), .din(of_din), .pop(out_rd_valid && out_rd_ready), .dout(of_dout),
     .empty(of_empty), .full(), .count(of_cnt)
@@ -559,7 +808,7 @@ module tf_matrix_core #(
   assign out_rd_nwords = of_dout[259:256];
   assign out_rd_last   = of_dout[260];
   always_ff @(posedge clk) begin
-    os_infl <= os_infl + (os_issue ? 2'd1 : 2'd0) - (os_v[1] ? 2'd1 : 2'd0);
+    os_infl <= os_infl + (os_issue ? 2'd1 : 2'd0) - (os_v[2] ? 2'd1 : 2'd0);
     if (!rst_n) os_infl <= 2'd0;
   end
 
@@ -602,13 +851,22 @@ module tf_matrix_core #(
       S_IDLE: if (desc_valid) begin
         d       <= tf_fpga_desc_t'(desc);
         t_start <= cyc;
-        st      <= S_CHECK;
+        st      <= S_DEC0;
       end
+      S_DEC0: st <= S_DEC1;
+      S_DEC1: st <= S_DEC2;
+      S_DEC2: st <= S_DEC3;
+      S_DEC3: st <= S_DEC4;
+      S_DEC4: st <= S_CHECK;
       S_CHECK: begin
-        errs <= verr;
+        errs <= verr_r;
         str_started <= 1'b0;
-        for (int c = 0; c < 2; c++) op_base[c] <= rel_r[c];
-        if (verr != 32'd0 || is_nop) st <= S_FIN;
+        for (int c = 0; c < 2; c++) begin
+          op_base[c]  <= rel_r[c];
+          dq_rb[c]    <= rel_r[c];
+          tile_acc[c] <= 32'd0;
+        end
+        if (verr_r != 32'd0 || is_nop) st <= S_FIN;
         else begin
           ld_start   <= 1'b1;
           as_src_h   <= 1'b0;
@@ -625,7 +883,7 @@ module tf_matrix_core #(
             end else begin
               cfg_base[c]  <= adr[c][24:0];
               cfg_words[c] <= 32'(cnt[c]);
-              rd_total[c]  <= 32'(cnt[c]) * (topk ? 32'(NT) : 32'd1);
+              rd_total[c]  <= dc_rdt[c];
             end
           end
           cfg_passes     <= topk ? 16'(NT) : 16'd1;
@@ -639,7 +897,7 @@ module tf_matrix_core #(
           pt_gu    <= fused;
           dq_mode  <= is_q4k ? 3'd0 : is_q6k ? 3'd1 : is_raw ? 3'd2 : is_for ? 3'd3 : 3'd4;
           dq_kb    <= K >> 8;
-          dq_kw    <= is_raw ? 16'((32'(K) + 32'd35) / 32'd36) : is_for ? (K >> 5) : 16'((32'(K) + 32'd17) / 32'd18);
+          dq_kw    <= is_raw ? kq36 : is_for ? (K >> 5) : kq18;
           dq_ntok  <= topk ? ((B > 7'd4) ? 7'd4 : B) : B;
           dq_abase <= 9'd0;
           st       <= S_LOAD;
@@ -652,7 +910,7 @@ module tf_matrix_core #(
         as_lines  <= 16'd0;
         st        <= S_LOADW;
       end
-      S_LOADW: if (!ld_busy && !ld_start && (lmode != 3'd5 || 32'(as_lines) == 32'(B) * 32'(K >> 7))) begin
+      S_LOADW: if (!ld_busy && !ld_start && ld_start_h == 2'b00 && (lmode != 3'd5 || as_lines == dc_bl)) begin
         eng_done <= 2'b00;
         if (topk) begin
           st <= S_TILE;
@@ -704,11 +962,12 @@ module tf_matrix_core #(
         tk_clear <= 1'b1;
         dq_ntok  <= ((B - 7'({tile, 2'b00})) > 7'd4) ? 7'd4 : (B - 7'({tile, 2'b00}));
         dq_abase <= 9'(tile) * lpt;
+        for (int c = 0; c < 2; c++) dq_rb[c] <= op_base[c] + tile_acc[c];
         dq_start <= 1'b1;
         eng_done <= 2'b00;
         st       <= S_TILEW;
       end
-      S_TILEW: if (eng_done == 2'b11 && !dq_start && tk_empty[0] && tk_empty[1] && !tk_ins) begin
+      S_TILEW: if (eng_done == 2'b11 && !dq_start && tk_empty[0] && tk_empty[1] && !tk_ins && !tk_busy) begin
         dmp_l <= 6'd0;
         dmp_p <= 5'd0;
         st    <= S_DUMP;
@@ -724,20 +983,22 @@ module tf_matrix_core #(
         if (dmp_p == 5'(kk - 6'd1)) begin
           dmp_p <= 5'd0;
           if (dmp_l == 6'd3) begin
-            if (tile == NT - 4'd1) st <= S_OUT;
+            if ({1'b0, tile} == NT - 5'd1) st <= S_OUT;
             else begin
               tile <= tile + 4'd1;
+              for (int c = 0; c < 2; c++) tile_acc[c] <= tile_acc_n[c];
               st   <= S_TILE;
             end
           end else dmp_l <= dmp_l + 6'd1;
         end else dmp_p <= dmp_p + 5'd1;
       end
       S_OUT: begin
-        os_run <= 1'b1;
-        os_t   <= 6'd0;
-        os_c   <= 1'b0;
-        os_r   <= 25'd0;
-        st     <= S_OUTW;
+        os_run   <= 1'b1;
+        os_t     <= 6'd0;
+        os_tbase <= 15'd0;
+        os_c     <= 1'b0;
+        os_r     <= 25'd0;
+        st       <= S_OUTW;
       end
       S_OUTW: begin
         if (os_issue) begin
@@ -746,11 +1007,14 @@ module tf_matrix_core #(
             if (topk || os_c) begin
               os_c <= 1'b0;
               if (7'(os_t) == B - 7'd1) os_run <= 1'b0;
-              else os_t <= os_t + 6'd1;
+              else begin
+                os_t     <= os_t + 6'd1;
+                os_tbase <= os_tbase + 15'(seg_len);
+              end
             end else os_c <= 1'b1;
           end else os_r <= os_r + 25'd8;
         end
-        if (!os_run && os_infl == 2'd0 && os_v == 2'b00 && of_empty) st <= S_FIN;
+        if (!os_run && os_infl == 2'd0 && os_v == 3'b000 && of_empty) st <= S_FIN;
       end
       S_FIN: begin
         // every word the streamer read for this op is released (also after decode errors)
