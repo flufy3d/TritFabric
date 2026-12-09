@@ -12,6 +12,65 @@ ultra-long-context ternary MoE inference — without retraining or GPUs.**
 > in **0.78 s**, bit-identical to continuing directly. Final report:
 > [`reports/m6-128k-and-hardening.md`](reports/m6-128k-and-hardening.md).
 
+## Quick start: a local OpenAI-compatible server
+
+`tritfabric_server` serves the model over the OpenAI chat-completions API (streaming, tool calls, four reasoning
+efforts, prefix caching). Full reference: [`docs/server.md`](docs/server.md).
+
+**You need:** Windows 10 x64, an AVX2 / FMA CPU, 32 GB of RAM, the toolchain of the [Environment](#environment) table
+(VS 2022, LLVM `clang-cl`, CMake + Ninja), and the model GGUF in `models\qwen4-ternary\`
+([`models/README.md`](models/README.md)). The FPGA 1768 is optional: without it the same server runs on the host-only
+engine.
+
+```powershell
+# 1. start (builds tritfabric_server.exe on first use; uses the FPGA when the board and its DDR4 images are there)
+pwsh -File scripts\start_server.ps1
+
+# 2. talk to it
+curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" -d '{\"model\":\"aitherzeal-35b\",\"reasoning_effort\":\"low\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello!\"}]}'
+
+# 3. status / stop
+pwsh -File scripts\start_server.ps1 -Status
+pwsh -File scripts\start_server.ps1 -Stop
+```
+
+- **Base URL** `http://127.0.0.1:8080/v1`, model id `aitherzeal-35b`, no API key by default. To serve other machines:
+  `-BindHost 0.0.0.0 -ApiKey <key>` (no TLS: use a reverse proxy outside a trusted LAN).
+- **Reasoning effort** per request: `"reasoning_effort": "off" | "low" | "high" | "xhigh"` (default `high`), or a
+  model-name suffix such as `aitherzeal-35b:off`.
+- **Prefix cache:** a request only computes the part of its prompt that is not already cached: the live sequence,
+  in-RAM checkpoints of the last prompts, and prefix snapshots on disk (`runs\server-cache`, default budget 8 GiB,
+  least recently used snapshots are deleted first; `-CacheGb` changes it). A coding agent's ~10k-token system prompt
+  is computed once (~1.8 min) and restored in ~0.1 s by every later session, also after a server restart.
+- **Measured through the API on the dev box** (FPGA backend, defaults): decode ~21 tok/s on warm pages, cold prefill
+  ~95 tok/s, 11.6 GiB working set at a 64k context. See [Performance and tuning](docs/server.md#performance-and-tuning)
+  for what "warm" means on a 32 GB machine.
+
+**opencode** (2.3.2): add this to `~/.config/opencode/opencode.jsonc`, then pick `TritFabric (local)` with `/models`;
+`ctrl+t` cycles the reasoning effort.
+
+```jsonc
+"providers": {
+  "tritfabric": {
+    "name": "TritFabric (local)",
+    "package": "@opencode/ai/providers/openai-compatible",
+    "settings": { "baseURL": "http://127.0.0.1:8080/v1" },
+    "models": {
+      "aitherzeal-35b": {
+        "name": "AitherZeal 35B (CPU + FPGA 1768)",
+        "capabilities": {
+          "tools": true, "input": ["text"], "output": ["text"], "temperature": true,
+          "reasoning": { "supported": true, "effort": ["off", "low", "high", "xhigh"] }
+        },
+        "compatibility": { "reasoningField": "reasoning_content" },
+        "limit": { "context": 65536, "output": 8192 },
+        "cost": { "input": 0, "output": 0 }
+      }
+    }
+  }
+}
+```
+
 ## The machine and the model
 
 - **Host:** Intel i7-5820K (Haswell-E, 2014, 6C/12T, AVX2/FMA/F16C/BMI2), 32 GB DDR4-2133 (4-channel, ~43 GB/s
@@ -108,12 +167,13 @@ pwsh -File scripts\verify_tritfabric.ps1 -Mode all -Preset pgo-use
 | Path | Contents |
 |---|---|
 | [`docs/architecture.md`](docs/architecture.md) | Dataflow, 4.5 GiB DDR map, C++20/Xbyak host & FPGA matrix core |
+| [`docs/server.md`](docs/server.md) | `tritfabric_server`: OpenAI-compatible API, reasoning efforts, prefix cache, opencode setup, tuning |
 | [`docs/decisions/`](docs/decisions/) | Active ADRs (`0006`, `0007`) |
 | [`reports/`](reports/) | Measured reports, M2b → M6 |
-| [`host/`](host/) | Standalone C++20/Clang/AVX2/Xbyak engine, FPGA 1768 runtime, CLI, tests |
+| [`host/`](host/) | Standalone C++20/Clang/AVX2/Xbyak engine, FPGA 1768 runtime, CLI, OpenAI-compatible server, tests |
 | [`fpga/`](fpga/) | Arria 10 dual-format matrix core RTL, flat PCIe + DDR4 shell, Quartus project, Questa sims |
 | [`benchmarks/`](benchmarks/) | Quality harnesses (32k G2b / G5, 128k M6) and micro-benchmarks |
-| [`scripts/`](scripts/) | `verify_tritfabric.ps1` (one-click) and helpers |
+| [`scripts/`](scripts/) | `start_server.ps1` (one-click server), `verify_tritfabric.ps1` (one-click verification) and helpers |
 | [`configs/`](configs/) | Model and hardware manifests |
 | `models/`, `runs/` | Local weights and outputs (git-ignored) |
 

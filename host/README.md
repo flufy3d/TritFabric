@@ -150,6 +150,28 @@ tritfabric [--model <gguf>] (--prompt <str> | --prompt-file <path> | --tokens-fi
   `--fpga-images runs/fpga-images-rebal --fpga-moe-host-share 4` is the measured decode configuration;
   `--fpga-prefill auto` adds the ADR 0007 prefill map for prompts >= 4,096 tokens (per-numerics-mode WP-3.3 split).
 
+## Server (`tritfabric_server`)
+
+`src/server/` is the OpenAI-compatible HTTP server (reference: [`docs/server.md`](../docs/server.md); start it with
+[`scripts/start_server.ps1`](../scripts/start_server.ps1)). It links the same engine and FPGA runtime as the CLI
+and adds no dependency:
+
+- `http.{hpp,cpp}` — Winsock HTTP/1.1: keep-alive, `Content-Length` bodies, chunked responses for Server-Sent
+  Events, client-disconnect detection.
+- `json.hpp` — JSON reader / writer that keeps object key order and number text (tool schemas render exactly as
+  sent, identical requests give identical tokens).
+- `chat_template.{hpp,cpp}` — the GGUF's Qwen4 chat template in C++, rendered straight to token ids (control tokens
+  as ids, message text encoded without special-token parsing), and the streaming parser that splits generated
+  tokens into `reasoning_content`, `content` and XML-style `<tool_call>` blocks (argument types from the tool
+  schema).
+- `prefix_cache.{hpp,cpp}` — TFSS prefix snapshots on disk under a byte budget, least recently used evicted first.
+- `server_main.cpp` — options, the session (live state / RAM recurrent checkpoints / disk snapshots, ADR 0007
+  phase switch around prefills), temperature / top-k / top-p sampling with lossless n-gram speculation (a draft is
+  kept when the token sampled from its own `B = 1`-numerics row equals it), and the API handlers.
+
+`test_server_chat` (ctest `server_chat`) covers everything except the socket and the engine. The server sources are
+outside the PGO training set, like the tools.
+
 ## Build, PGO and verification
 
 ```powershell

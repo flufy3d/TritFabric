@@ -1,0 +1,231 @@
+# TritFabric server (`tritfabric_server`)
+
+An OpenAI-compatible HTTP server on the TritFabric engine: one model
+(`AitherZeal-35B-v2-PTQ1_0-MoTE`), CPU + FPGA 1768 or CPU only, no GPU. Source: [`host/src/server/`](../host/src/server);
+no third-party dependencies (Winsock HTTP/1.1 + Server-Sent Events, the Qwen4 chat template and tool-call format in
+C++).
+
+- [Start, stop, status](#start-stop-status)
+- [API](#api)
+- [Reasoning effort](#reasoning-effort)
+- [Prefix cache](#prefix-cache-what-is-not-recomputed)
+- [opencode](#opencode)
+- [Performance and tuning](#performance-and-tuning)
+- [Limits](#limits)
+
+## Start, stop, status
+
+```powershell
+pwsh -File scripts\start_server.ps1            # start in the background (no-op when it already runs)
+pwsh -File scripts\start_server.ps1 -Status    # PID, endpoint, GET /stats
+pwsh -File scripts\start_server.ps1 -Stop      # graceful stop; the current conversation is parked in the disk cache
+pwsh -File scripts\start_server.ps1 -Restart   # stop, then start with the options given
+```
+
+`start_server.ps1` builds `tritfabric_server.exe` if it does not exist yet, picks the backend, starts the server
+detached from the terminal, waits for `/health` and prints the endpoint. Options:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `-Backend auto\|fpga\|host` | `auto` | `auto`: FPGA 1768 when the board enumerates (PCI `1172:E003`, `tf_shell.sof` programmed) and `runs\fpga-images-rebal` exists, else host-only. The script never programs or flashes the board. |
+| `-Port`, `-BindHost` | `8080`, `127.0.0.1` | `-BindHost 0.0.0.0` listens on every interface: set `-ApiKey`. |
+| `-ApiKey KEY` | none | Requires `Authorization: Bearer KEY` on everything except `/health`. |
+| `-Ctx N` | `65536` | Context window in tokens (multiple of 4). `131072` is supported (+0.77 GiB of Q8 KV). |
+| `-Effort off\|low\|high\|xhigh` | `high` | Reasoning effort of requests that do not ask for one. |
+| `-Threads`, `-PrefillThreads`, `-Priority` | `6`, `12`, `high` | See [Performance and tuning](#performance-and-tuning). |
+| `-SpecK K` | `3` | Lossless n-gram speculation, up to K drafts per step (`0` = off). |
+| `-CacheGb G`, `-CacheDir DIR` | `8`, `runs\server-cache` | Disk budget and location of the prefix snapshot cache (`0` = off). |
+| `-Alias NAME` | `aitherzeal-35b` | Model id reported by `/v1/models`. |
+| `-Foreground` | off | Run in the console (Ctrl+C stops it) instead of the background. |
+| `-ExtraArgs '...'` | none | More `tritfabric_server.exe` options, e.g. `-ExtraArgs '--temp 0.7 --top-k 40'` (`tritfabric_server --help`). |
+
+Logs: `runs\server\server-<timestamp>.log`, one line per request (prompt tokens, how many were reused and from where,
+prefill and decode tok/s, the three most expensive engine buckets, FPGA die temperature). The server has no TLS: for
+anything beyond a trusted LAN put a reverse proxy in front of it.
+
+## API
+
+| Endpoint | Notes |
+|---|---|
+| `POST /v1/chat/completions` | Streaming (`"stream": true`, SSE) or not. `messages` with `system` / `developer` / `user` / `assistant` / `tool` roles, `tools` + `tool_calls` (OpenAI function-calling format), `reasoning_content` in and out. |
+| `GET /v1/models` | The alias, plus `alias:off`, `alias:low`, `alias:high`, `alias:xhigh` (effort by model name for clients that cannot send a reasoning parameter). |
+| `GET /health` | `{"status":"ok","busy":false}`; never needs the API key. |
+| `GET /stats` | Requests, tokens (prompt / cached / completion), where reused prefixes came from, last prefill / decode tok/s, disk cache fill, process memory, FPGA die temperature. |
+| `POST /admin/shutdown` | Graceful stop; accepted from the local machine only. |
+
+Request fields of `/v1/chat/completions`:
+
+| Field | Behaviour |
+|---|---|
+| `max_completion_tokens` / `max_tokens` | Cap on generated tokens (reasoning included); default: whatever fits the context. |
+| `temperature`, `top_p`, `top_k`, `seed` | Sampling. Defaults come from the GGUF (`general.sampling.*`: 1.0 / 0.95 / 20). `temperature: 0` is greedy. |
+| `reasoning_effort`, `enable_thinking`, `chat_template_kwargs`, `reasoning.effort`, `thinking.type` | See [Reasoning effort](#reasoning-effort). |
+| `tools`, `tool_choice` | `tool_choice: "none"` hides the tools; other values behave like `"auto"`. |
+| `stop` | String or array of strings; applies to the answer text. |
+| `stream_options.include_usage` | Adds the final usage chunk (with `timings`). |
+
+The response carries `usage` (with `prompt_tokens_details.cached_tokens` and
+`completion_tokens_details.reasoning_tokens`) and a `timings` object (`cache_source`, `cache_n`, `prompt_n`,
+`prompt_per_second`, `predicted_n`, `predicted_per_second`). Reasoning text is returned as
+`message.reasoning_content` / `delta.reasoning_content`, separate from `content`. A prompt that does not fit answers
+HTTP 400 with `code: "context_length_exceeded"`. While a long prompt is processed, a streaming response receives SSE
+comment lines (`: prefill 2048/9962`) so clients and proxies do not time out; a client that disconnects stops the work.
+
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" -d '{
+  "model": "aitherzeal-35b", "reasoning_effort": "low", "stream": true,
+  "messages": [{"role": "user", "content": "Why is the sky blue?"}]}'
+```
+
+## Reasoning effort
+
+The model's chat template has four reasoning efforts, set in its first system block
+(`Reasoning effort is set to <effort>.`): `off` (no thinking; the template pre-closes `<think></think>`), `low`,
+`high` (the template's default) and `xhigh`. The server takes the effort from, in order of precedence:
+
+1. `chat_template_kwargs.enable_thinking` / `enable_thinking` / `thinking.type` (`false` / `"disabled"` = `off`);
+2. `chat_template_kwargs.reasoning_effort`, `reasoning.effort`, `reasoning_effort`;
+3. a `:off` / `:low` / `:high` / `:xhigh` suffix on the model name;
+4. the server default (`-Effort`, `--reasoning-effort`).
+
+Accepted synonyms: `none`, `minimal`, `disabled` = `off`; `medium` = `high`; `max` = `xhigh`. Anything else is a 400.
+
+The effort is part of the first tokens of the prompt, so **changing it changes the whole prefix**: the first request
+at a new effort recomputes the system prompt (once; after that each effort has its own cached prefix, see below).
+
+## Prefix cache: what is not recomputed
+
+The engine holds one sequence (full Q8 KV + f32 recurrent state), so requests run one at a time, and a request only
+computes the part of its prompt that no cache covers. Three layers, checked on every request:
+
+| Layer | What it holds | Hit when | Cost of a hit |
+|---|---|---|---|
+| **live** | the state of the last request, generated tokens included | the new prompt extends it (the client sends the previous turn back unchanged, reasoning included) | nothing |
+| **RAM checkpoint** | the 63 MiB recurrent state at the end of each of the last 3 prompts (`--ram-checkpoints`) | the new prompt shares that prompt but not what was generated after it (reasoning not sent back, answer regenerated or edited) | ~10 ms |
+| **disk snapshot** | full state files in `runs\server-cache` (survive restarts) | the new prompt starts with a stored prefix that is at least 256 tokens longer than what RAM offers | ~0.1 s per 10k tokens from the OS file cache |
+
+Disk snapshots are written at three points:
+
+- **system prefix**: the end of the leading system block (reasoning effort + tool definitions + system prompt), the
+  first time a setup is seen. A new session with the same client, project and effort starts from it;
+- **prompt**: right after a prefill that had to compute at least 4,096 new tokens (`--cache-save-new`);
+- **conversation**: when a different prompt arrives (another session, or a client's side request) or the server
+  stops, the conversation the engine is leaving is parked at its last prompt. A newer parked point of the same
+  conversation replaces the older one.
+
+Prefixes shorter than 1,024 tokens (`--cache-min-tokens`) are never written: recomputing them is cheaper than a file.
+
+**Size limit.** The cache has a fixed byte budget (`-CacheGb`, default 8 GiB). A snapshot costs about 63 MiB plus
+13 KiB per token (10k tokens: 193 MB; 64k: ~0.9 GB; 128k: 1.7 GB). When a save takes the cache over the budget, the
+**least recently used snapshots are deleted first** (a hit refreshes a snapshot; the one just written is kept).
+Deleting `runs\server-cache` at any time is safe.
+
+What does *not* hit the cache: a prompt that differs early (another effort, a changed tool list or system prompt — some
+clients put the date or a file tree there), and history that the client rewrites (pruned or summarized tool results):
+the prompt is then recomputed from the last point that still matches.
+
+## opencode
+
+Tested with opencode 2.3.2. Add the provider to `~/.config/opencode/opencode.jsonc` (or a project `opencode.jsonc`):
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "providers": {
+    "tritfabric": {
+      "name": "TritFabric (local)",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": { "baseURL": "http://127.0.0.1:8080/v1" },   // add "apiKey" when the server has -ApiKey
+      "models": {
+        "aitherzeal-35b": {
+          "name": "AitherZeal 35B (CPU + FPGA 1768)",
+          "capabilities": {
+            "tools": true,
+            "input": ["text"],
+            "output": ["text"],
+            "temperature": true,
+            "reasoning": { "supported": true, "effort": ["off", "low", "high", "xhigh"] }
+          },
+          "compatibility": { "reasoningField": "reasoning_content" },
+          "limit": { "context": 65536, "output": 8192 },
+          "cost": { "input": 0, "output": 0 }
+        }
+      }
+    }
+  }
+}
+```
+
+- Pick the model with `/models` in the TUI, or `opencode run -m tritfabric/aitherzeal-35b "..."`.
+- **Reasoning effort:** `ctrl+t` cycles the variants `off` / `low` / `high` / `xhigh` (each is sent as
+  `reasoning_effort`); on the command line `-m "tritfabric/aitherzeal-35b#low"`. Without a variant the server's default
+  (`high`) applies.
+- `reasoningField` makes opencode send the reasoning of earlier turns back, which is what the template expects and
+  what lets the next request continue the live state instead of rewinding to a checkpoint.
+- Keep `limit.context` equal to the server's `-Ctx`; opencode compacts the conversation before it overflows.
+- opencode's system prompt and tool definitions are about 10k tokens. The first request of a setup computes them
+  (~1.8 min at 95 tok/s on the FPGA box), every later session restores them from the disk cache in ~0.1 s.
+- On the first message of a session opencode also asks the same model for a title (a second, small request). The
+  server queues it, parks the main conversation on disk if it has to switch, and restores it afterwards. To keep it
+  off the local model, point the title agent at another one: `"agents": { "title": { "model": "<provider>/<model>" } }`.
+
+Any other OpenAI-compatible client (Open WebUI, the `openai` SDK, `curl`) works with base URL
+`http://127.0.0.1:8080/v1` and any model name.
+
+## Performance and tuning
+
+Measured through the HTTP API on the dev box (i7-5820K, 32 GB DDR4-2133, FPGA 1768 with `tf_shell.sof` @ 175 MHz,
+decode map `runs\fpga-images-rebal`, ADR 0007 prefill map, release build, 2026-12-09; the box also runs other
+services). These are single smoke measurements of the server path, not the 3-rep medians of the milestone reports:
+
+| What | Setting | Result |
+|---|---|---|
+| Decode, warm pages, `B = 1` greedy, 137 tokens | 6 threads, high priority (default) | 20.7 – 21.0 tok/s |
+| | 12 threads, high priority | 21.0 – 23.1 tok/s |
+| | 6 threads, normal priority | 17.7 – 19.0 tok/s |
+| | 12 threads, normal priority | 4.9 – 5.6 tok/s |
+| Cold prefill, 10,468-token prompt | 12 prefill threads, high priority (default) | 94.7 tok/s (110.6 s) |
+| | 6 prefill threads, high priority | 37.9 tok/s (276.5 s) |
+| New opencode session, 9,940-token system prefix | restored from the disk cache | 87 ms (192 MB snapshot) |
+| Snapshot write, 10k tokens | to the HDD cache directory | 193 MB in 0.4 – 0.5 s |
+| Startup, hot weights already in the OS file cache | 8.81 GiB read and pinned | 16.2 s |
+| opencode session at `off`: title, one `read` tool turn, answer | system prefix from the disk cache | 14.7 s wall |
+| Process memory at `n_ctx` 65536 | working set / private commit | 11.6 GiB / 3.3 GiB |
+| FPGA die temperature | after the 10k prefill | 63.2 °C |
+
+- **Threads and priority.** The engine's thread pool spins between parallel phases, so a preempted thread stalls
+  every phase. On a machine that runs anything else, 12 decode threads at normal priority collapse (5 tok/s); 6
+  threads (one per physical core) at high priority are steady and leave six logical CPUs to the rest of the system,
+  the client included. Prefill has long phases and scales to all 12. Hence the defaults `--threads 6
+  --threads-prefill 12 --priority high`. During a long prefill the machine is busy on every logical CPU.
+- **Memory.** The 23.5 GB model file is memory-mapped, and where its pages are decides the speed:
+  - *Hot weights* (trunk, `lm_head`, embeddings, routed experts: 8.8 GiB) are read by every token. At startup the
+    server reads them with large sequential reads and pins them in RAM (`VirtualLock`; `--no-lock-weights` /
+    `--no-prefault` turn this off). Left to demand paging, a cold start reads them through twelve threads' page
+    faults — 7 MB/s from the HDD here, minutes of stall on the first long prompt — and file-cache pressure evicts
+    them again later.
+  - *The PLE table* (13.1 GiB per-layer n-gram embeddings) is read 16 rows per token at random offsets: from a cold
+    file cache on an HDD that is 16 seeks per token (3 tok/s, `ple` ~260 ms/step in the request log). The server
+    reads the table into the OS file cache in the background after startup (71 – 81 s here; `--no-warm-ple` disables
+    it, and it is skipped when the machine's RAM cannot hold the model file at all). The read pauses while a
+    request runs, so a request in that first minute is slowed by its own cold rows only.
+  - With 32 GB of RAM the table does not quite fit next to the pinned weights, the server's private memory and
+    other applications, so text whose n-grams were not touched recently still pays two or three page faults per
+    token: such requests decode at 9 – 13 tok/s (`ple` 25 – 45 ms/step) and reach ~21 tok/s once their pages are
+    resident. More free RAM, or the model on an SSD, removes this.
+- **Speculation.** `--spec-ngram K` verifies up to K draft tokens (copied from earlier context by n-gram match) in one
+  batch; a draft is kept only when the token sampled from its own logits row equals it, so the output distribution is
+  unchanged. It pays off on repetitive output (code edits, quoted text) and costs nothing otherwise.
+- **Numerics.** Host rows are bit-exact to the `llama.cpp` oracle and device rows to the DSP reference model, as in
+  the CLI; `--fast-math` stays opt-in. Prefill batches and `B = 1` decode use different (equally valid) kernel paths,
+  so the same text reached by prefill or by decode gives slightly different logits, as in `llama.cpp`.
+
+## Limits
+
+- One model, one sequence: requests are served one at a time in arrival order (a waiting streaming request gets
+  keep-alive comments). There are no parallel slots.
+- Text only (the template's image / audio / video placeholders are rejected with a 400).
+- `n > 1`, `logprobs`, `response_format` / JSON-schema constrained output and the legacy `/v1/completions` endpoint
+  are not implemented.
+- No TLS; the API key is a single shared bearer token.
+- Windows only (Winsock, the FPGA driver and the engine's Win32 thread pool).

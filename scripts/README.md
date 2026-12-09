@@ -2,6 +2,7 @@
 
 | Script | Purpose |
 |---|---|
+| [`start_server.ps1`](start_server.ps1) | **One-click LLM server**: start / `-Status` / `-Stop` / `-Restart` of `tritfabric_server.exe` ([`docs/server.md`](../docs/server.md)) |
 | [`verify_tritfabric.ps1`](verify_tritfabric.ps1) | **One-click build / verify / reproduce** (below) |
 | [`inspect-gguf-header.py`](inspect-gguf-header.py) | read a GGUF header / tensor table from a (possibly truncated) file, stdlib only |
 | [`monitor-ram.ps1`](monitor-ram.ps1) | sample a process's working set to CSV |
@@ -9,6 +10,24 @@
 Rules: scripts write outputs to `runs/` (git-ignored) and never commit model files; every script records the git
 commit and its inputs; nothing downloads weights without a checksum; **no script programs, flashes or reboots the
 FPGA** (the board must already run `fpga/shell/output_files/tf_shell.sof`).
+
+## `start_server.ps1`
+
+```powershell
+pwsh -File scripts\start_server.ps1                                   # start in the background, wait for /health
+pwsh -File scripts\start_server.ps1 -Status                           # PID, endpoint, GET /stats
+pwsh -File scripts\start_server.ps1 -Stop                             # graceful stop (parks the conversation on disk)
+pwsh -File scripts\start_server.ps1 -Restart -Ctx 131072 -Effort low  # stop, then start with new options
+pwsh -File scripts\start_server.ps1 -BindHost 0.0.0.0 -ApiKey <key>   # serve other machines
+```
+
+Builds `tritfabric_server.exe` when it is missing (`-Preset auto`: `pgo-use` if that build has the server, else
+`release`), selects the backend (`-Backend auto`: FPGA 1768 when PCI `1172:E003` is present and
+`runs\fpga-images-rebal\manifest.json` exists, else host-only), creates the process detached from the terminal
+(WMI, so it outlives the shell and piping the script's output does not block), and polls `/health` for up to
+`-StartTimeoutS` seconds. State: `runs\server\server.json` (PID, port), log `runs\server\server-<timestamp>.log`,
+prefix snapshots `runs\server-cache\`. Exit code 0 = running / stopped as asked, 1 = the server did not come up,
+2 = environment error. Every option is listed in [`docs/server.md`](../docs/server.md#start-stop-status).
 
 ## `verify_tritfabric.ps1`
 

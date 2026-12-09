@@ -24,6 +24,10 @@ test is bit-exact (rel L2 = 0) against the `llama.cpp` oracle (`flufy3d/llama.cp
 | `fpga1768_images_split` | `long` | pre-packed images, residency check, rebalanced split, MoE host share |
 | `fpga1768_phase_switch` | | ADR 0007 decode <-> prefill map switch, prefill -> switch -> decode == host-only |
 | `fpga1768_microbatch` | | WP-3.3 interleaved micro-batch prefill == serial == host-only |
+| `server_chat` | | `tritfabric_server` parts without the engine: ordered JSON; the C++ chat template == Jinja2 renderings of the GGUF's own template (12 cases, `host/tests/data/chat_template_cases.json`, regenerate with `host/tools/gen_chat_template_cases.py`), its token form and prefix property; reasoning / answer / tool-call parsing of generated tokens; disk prefix cache round trip, index rebuild and least-recently-used eviction under a byte budget |
+
+The server's HTTP path, prefix reuse and client integration are checked live (`scripts/start_server.ps1`, then any
+OpenAI client; `docs/server.md` lists the measured numbers), not by CTest.
 
 Live-board checks are not CTests (they need the configured FPGA 1768): `fpga_gate_g4_verify --live --set all`
 (`-Mode gate-g4`) and the M5 / M6 end-to-end traces (`tritfabric --fpga ... --trace-out / --trace-ref`).

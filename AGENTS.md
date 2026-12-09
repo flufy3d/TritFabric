@@ -22,12 +22,13 @@
 
 - `docs/architecture.md` — dataflow, 4.5 GiB DDR4 map, PCIe protocol, host/FPGA blocks.
 - `docs/decisions/` — active architecture decision records (`0006`, `0007`).
+- `docs/server.md` — `tritfabric_server` (OpenAI-compatible API in `host/src/server/`): endpoints, reasoning efforts, prefix cache, tuning.
 - `reports/` — measured milestone reports (`m2b`–`m6`).
 - `configs/` — hardware and model manifests.
 - `host/` — standalone C++20 inference engine (`clang-cl` + ThinLTO + PGO + AVX2 + Xbyak).
 - `fpga/` — Arria 10 dual-format matrix core RTL, flat PCIe+DDR4 shell, Quartus project, Questa sims.
 - `benchmarks/` — long-context quality harnesses (32k / 128k) and analysis scripts.
-- `scripts/` — one-click verification (`verify_tritfabric.ps1`) and utilities.
+- `scripts/` — one-click server (`start_server.ps1`), one-click verification (`verify_tritfabric.ps1`) and utilities.
 - `tests/` — CTest suite documentation (executables in `host/tests/`).
 - `models/` and `runs/` are **git-ignored**; never commit checkpoints, secrets,
   build outputs, bitstreams, or logs.

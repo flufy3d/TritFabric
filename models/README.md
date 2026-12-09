@@ -7,6 +7,13 @@ models/qwen4-ternary/
   AitherZeal-35B-v2-PTQ1_0-MoTE.gguf   23,550,832,512 bytes (21.93 GiB)
 ```
 
+The file is published as 13 raw byte parts (`*.gguf.part00` … `part12`, 1.9 GB each, with `MANIFEST.json` and
+`SHA256SUMS.txt`) under release tag `aitherzeal-35b-v2-ptq1-mote` of `Aitherium/aitherkvcache`. Join them in order:
+
+```powershell
+cmd /c copy /b AitherZeal-35B-v2-PTQ1_0-MoTE.gguf.part00+AitherZeal-35B-v2-PTQ1_0-MoTE.gguf.part01+... AitherZeal-35B-v2-PTQ1_0-MoTE.gguf
+```
+
 Expected SHA-256 (see [`configs/models/qwen4-35b-a3b-mote.yaml`](../configs/models/qwen4-35b-a3b-mote.yaml)):
 
 ```text
