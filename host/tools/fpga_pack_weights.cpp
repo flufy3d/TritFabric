@@ -17,11 +17,21 @@
 //   --q6k-fpga-frac F --lm-fpga-frac F --bf16-fpga-frac F --f32-fpga-frac F
 //                     WP-3.1b software rebalancing: FPGA share of the rows per weight class (default
 //                     0.5 = the frozen WP-2.1 map; 0 keeps a class on the host, freeing DDR4 for experts)
+//   --prefill [--prefill-q4k-frac F] [--prefill-q6k-frac F]
+//                     WP-3.2 (ADR 0007): plan the decode map above together with its long-prefill
+//                     partner (K-quant trunk at the given device shares, default 0.48 / 0.45 = the measured
+//                     balance point; 1.0 / 1.0 puts the whole K-quant trunk on the device; every BF16 /
+//                     F32 / lm_head row on the host) sharing ONE expert region at max(both trunk ends);
+//                     with --out-dir also DIR/prefill_ch0.bin, DIR/prefill_ch1.bin (words [0, expert_base)
+//                     of the prefill map), DIR/ddr4_map_prefill.json and the manifest's "prefill" record;
+//                     --prefill-only adds / replaces just these in an existing decode image directory whose
+//                     manifest matches the planned decode map (the decode channel files are not rewritten)
 // The frozen runs/fpga-golden/ddr4_map.json is only (re)written for the frozen 50/50 FOR-32 plan
 // without --out-dir, or when --out is given explicitly.
 //
 // Usage: fpga_pack_weights [--model GGUF] [--hotness JSON] [--out JSON] [--verify] [--images DIR]
 //                          [--out-dir DIR] [--<class>-fpga-frac F ...] [--threads N] [--bf16-raw]
+//                          [--prefill [--prefill-q4k-frac F] [--prefill-q6k-frac F]]
 #include <windows.h>
 
 #include <atomic>
@@ -67,6 +77,9 @@ struct Options {
     int threads = 6;
     SplitConfig split;
     double hc_all = -1, hc_down = -1, hc_up = -1;
+    bool prefill = false;                  // WP-3.2 phase pair
+    bool prefill_only = false;             // add the prefill image to an existing matching decode image directory
+    double prefill_q4k = kPrefillQ4kShare, prefill_q6k = kPrefillQ6kShare;  // measured balance (ADR 0007, WP-3.2)
 };
 
 double parse_frac(const std::string& name, const std::string& v) {
@@ -211,12 +224,24 @@ int main(int argc, char** argv) {
         else if (a == "--lm-fpga-frac") o.split[SplitClass::LmHead] = parse_frac(a, next());
         else if (a == "--bf16-fpga-frac") o.split[SplitClass::Bf16] = parse_frac(a, next());
         else if (a == "--f32-fpga-frac") o.split[SplitClass::F32] = parse_frac(a, next());
-        else {
+        else if (a == "--prefill") o.prefill = true;
+        else if (a == "--prefill-only") {
+            o.prefill = true;
+            o.prefill_only = true;
+        }
+        else if (a == "--prefill-q4k-frac") {
+            o.prefill_q4k = parse_frac(a, next());
+            o.prefill = true;
+        } else if (a == "--prefill-q6k-frac") {
+            o.prefill_q6k = parse_frac(a, next());
+            o.prefill = true;
+        } else {
             std::fprintf(stderr,
                          "usage: fpga_pack_weights [--model GGUF] [--hotness JSON] [--out JSON] [--verify] [--images DIR] [--out-dir DIR]\n"
                          "                         [--hc-fpga-frac F] [--hc-down-fpga-frac F] [--hc-up-fpga-frac F] [--q4k-fpga-frac F]\n"
                          "                         [--q6k-fpga-frac F] [--lm-fpga-frac F]\n"
-                         "                         [--bf16-fpga-frac F] [--f32-fpga-frac F] [--threads N] [--bf16-raw]\n");
+                         "                         [--bf16-fpga-frac F] [--f32-fpga-frac F] [--threads N] [--bf16-raw]\n"
+                         "                         [--prefill | --prefill-only] [--prefill-q4k-frac F] [--prefill-q6k-frac F]\n");
             return 2;
         }
     }
@@ -236,15 +261,34 @@ int main(int argc, char** argv) {
         po.split = o.split;
         po.pool = &pool;
         const auto tpl = std::chrono::steady_clock::now();
-        const DdrMap m = plan_ddr_map(w, hot, po);
+        PhaseMaps pm;
+        if (o.prefill)
+            pm = plan_phase_maps(w, hot, po, prefill_split(o.prefill_q4k, o.prefill_q6k));
+        else
+            pm.decode = plan_ddr_map(w, hot, po);
+        const DdrMap& m = pm.decode;
         const double plan_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tpl).count();
         const std::string err = verify_ddr_map(m);
-        if (!err.empty()) {
-            std::fprintf(stderr, "[FAIL] DDR map invariant: %s\n", err.c_str());
+        const std::string perr = o.prefill ? verify_ddr_map(pm.prefill) : std::string();
+        if (!err.empty() || !perr.empty()) {
+            std::fprintf(stderr, "[FAIL] DDR map invariant: %s%s\n", err.c_str(), perr.c_str());
             return 1;
         }
+        if (o.prefill) {
+            const DdrMap natural = plan_ddr_map(w, hot, po);
+            std::printf("[fpga_pack_weights] ADR 0007 prefill map 0x%016llX {%s}: K-quant trunk %.2f MiB packed (%zu device regions, trunk end word "
+                        "%u); shared expert region at word %u (%u slots, %.4f%%); the decode map %s its standalone plan 0x%016llX (%u slots); a phase "
+                        "switch rewrites words [0, %u) = %.1f MiB per direction\n",
+                        static_cast<unsigned long long>(pm.prefill.hash), pm.prefill.split.describe().c_str(),
+                        mib(static_cast<double>(pm.prefill.trunk_packed_bytes)), pm.prefill.regions.size() - 3, pm.prefill.trunk_end, pm.expert_base,
+                        m.n_slots, 100.0 * m.n_slots / (cfg::N_LAYERS * cfg::N_EXPERTS), natural.hash == m.hash ? "equals" : "differs from",
+                        static_cast<unsigned long long>(natural.hash), natural.n_slots, pm.expert_base,
+                        2.0 * pm.expert_base * kDdrWordBytes / 1048576.0);
+            std::printf("  prefill hit rate: prefill %.6f  decode %.6f (same resident set as the decode map)\n", hit_rate(pm.prefill.resident, hot.prefill),
+                        hit_rate(pm.prefill.resident, hot.decode));
+        }
         // never overwrite the frozen golden map with a rebalanced / BF16_RAW plan unless asked to
-        const bool frozen = po.split.is_default() && !o.bf16_raw;
+        const bool frozen = po.split.is_default() && !o.bf16_raw && !o.prefill;
         const bool write_json = o.out_given || (frozen && o.out_dir.empty());
         if (write_json) write_ddr_map_json(m, hot, o.out, o.model.string(), o.hotness.string());
         const std::string json_dst = write_json ? o.out.string()
@@ -284,7 +328,20 @@ int main(int argc, char** argv) {
         }
         if (!o.out_dir.empty()) {
             const ImageSignature sig = make_image_signature(gguf, o.model, o.hotness, m);
-            const ImageWriteReport r = write_fpga_images(w, m, hot, sig, o.out_dir, &pool);
+            if (o.prefill_only) {  // WP-3.2: keep the existing (matching) decode image, add / replace the prefill image only
+                const ImageWriteReport r = add_prefill_image(w, m, pm.prefill, hot, sig, o.out_dir, &pool);
+                std::printf("  prefill image added to %s: {prefill_ch0,prefill_ch1}.bin = 2 x %llu words (%.1f MiB), pack %.2f s, writes %.2f s; "
+                            "decode image untouched, manifest rewritten\n",
+                            o.out_dir.string().c_str(), static_cast<unsigned long long>(r.words_per_ch),
+                            static_cast<double>(r.bytes_total) / 1048576.0, r.pack_seconds, r.write_seconds);
+                const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                std::printf("  done in %.1f s\n", s);
+                return 0;
+            }
+            const ImageWriteReport r = write_fpga_images(w, m, hot, sig, o.out_dir, &pool, o.prefill ? &pm.prefill : nullptr);
+            if (o.prefill)
+                std::printf("  prefill image: %s/{prefill_ch0,prefill_ch1}.bin = 2 x %u words (%.1f MiB total) + ddr4_map_prefill.json\n",
+                            o.out_dir.string().c_str(), pm.expert_base, 2.0 * pm.expert_base * kDdrWordBytes / 1048576.0);
             std::printf("  images: %s/{ch0,ch1}.bin = 2 x %llu words (%.3f GiB total, %llu pieces of %u words / channel), root xxh64 "
                         "0x%016llX / 0x%016llX; pack %.1f s, disk writes %.1f s, total %.1f s\n",
                         o.out_dir.string().c_str(), static_cast<unsigned long long>(r.words_per_ch), gib(static_cast<double>(r.bytes_total)),

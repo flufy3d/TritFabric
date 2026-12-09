@@ -92,12 +92,40 @@ void Fpga1768Backend::open() {
 }
 
 void Fpga1768Backend::close() noexcept {
+    pool_ = nullptr;  // the engine (and its pool) may already be gone
     try {
         if (tp_.active) wait();
         if (moe_.active) wait_moe_hot_experts();
     } catch (...) {
     }
     ring_.close();
+}
+
+namespace {
+// WP-3.2: below this many staged / copied bytes per batch the work stays on the dispatching thread
+// (every decode step); prefill chunks spread it over the engine's pool
+constexpr size_t kParallelLinkBytes = size_t{1} << 20;
+}  // namespace
+
+void Fpga1768Backend::run_staging() {
+    if (stage_jobs_.empty()) return;
+    auto one = [](const StageJob& j) {
+        if (j.raw) {
+            for (int t = 0; t < j.nt; ++t) std::memcpy(j.dst + static_cast<size_t>(t) * j.act_row, j.x + t * j.ld, j.act_row);
+            return;
+        }
+        // device wire format == the host kernels' own quantization (bit-identical products)
+        kern::quantize_acts(j.type, j.x, j.ld, j.K, j.nt, j.dst, nullptr);
+    };
+    if (pool_ && stage_bytes_ >= kParallelLinkBytes && stage_jobs_.size() > 1) {
+        pool_->parallel_for(static_cast<int64_t>(stage_jobs_.size()), [&](int64_t b, int64_t e, int) {
+            for (int64_t i = b; i < e; ++i) one(stage_jobs_[static_cast<size_t>(i)]);
+        });
+    } else {
+        for (const StageJob& j : stage_jobs_) one(j);
+    }
+    stage_jobs_.clear();
+    stage_bytes_ = 0;
 }
 
 double Fpga1768Backend::sample_temp_c() {
@@ -297,19 +325,25 @@ UploadReport Fpga1768Backend::upload_model_weights(const Qwen4Weights& w, const 
 // WP-3.1b pre-packed images
 // ---------------------------------------------------------------------------------------------
 
-uint64_t Fpga1768Backend::verify_pieces(const ImageManifest& man, const std::vector<uint64_t>& pieces, ThreadPool* pool, UploadReport* rep) {
+uint64_t Fpga1768Backend::verify_pieces(const std::vector<uint64_t>& hash0, const std::vector<uint64_t>& hash1, uint64_t total_words,
+                                        const std::vector<uint64_t>& pieces, ThreadPool* pool, UploadReport* rep) {
     if (ring_.n_chunks() < 2) throw std::invalid_argument("Fpga1768Backend: the read-back needs >= 2 pinned chunks");
     const uint32_t per = ring_.n_chunks() - 1;  // staging chunks 1 .. n-1
+    const std::vector<uint64_t>* hashes[2] = {&hash0, &hash1};
+    auto piece_words = [&](uint64_t k) -> uint64_t {
+        const uint64_t b = k * kImagePieceWords;
+        return b >= total_words ? 0 : std::min<uint64_t>(kImagePieceWords, total_words - b);
+    };
     std::vector<uint8_t> bad(2 * size_t{per});
     uint64_t mism = 0;
     for (size_t p0 = 0; p0 < pieces.size(); p0 += per) {
         const uint32_t nb = static_cast<uint32_t>(std::min<size_t>(per, pieces.size() - p0));
         for (uint32_t i = 0; i < nb; ++i) {
             const uint64_t k = pieces[p0 + i];
-            const uint64_t n = man.piece_word_count(k);
+            const uint64_t n = piece_words(k);
             TfFpgaDesc d{};
             d.op = kOpDmaD2hDdr;
-            d.ch0_word_addr = d.ch1_word_addr = static_cast<uint32_t>(k * man.piece_words);
+            d.ch0_word_addr = d.ch1_word_addr = static_cast<uint32_t>(k * kImagePieceWords);
             d.ch0_word_count = d.ch1_word_count = static_cast<uint32_t>(n);
             d.host_out_bus_addr = ring_.chunk(1 + i).bus;
             ring_.enqueue(d);
@@ -321,9 +355,9 @@ uint64_t Fpga1768Backend::verify_pieces(const ImageManifest& man, const std::vec
             const uint32_t i = static_cast<uint32_t>(j / 2);
             const int c = static_cast<int>(j % 2);
             const uint64_t k = pieces[p0 + i];
-            const uint64_t n = man.piece_word_count(k);
+            const uint64_t n = piece_words(k);
             const uint8_t* src = ring_.chunk(1 + i).va + (c ? n * kDdrWordBytes : 0);
-            bad[static_cast<size_t>(j)] = xxh64(src, static_cast<size_t>(n * kDdrWordBytes)) != man.ch[c].pieces[k];
+            bad[static_cast<size_t>(j)] = k >= hashes[c]->size() || xxh64(src, static_cast<size_t>(n * kDdrWordBytes)) != (*hashes[c])[k];
         };
         const int64_t nj = 2 * int64_t{nb};
         if (pool)
@@ -336,7 +370,7 @@ uint64_t Fpga1768Backend::verify_pieces(const ImageManifest& man, const std::vec
         for (int64_t j = 0; j < nj; ++j) mism += bad[static_cast<size_t>(j)];
         if (rep) {
             rep->verified_pieces += nb;
-            for (uint32_t i = 0; i < nb; ++i) rep->verified_bytes += man.piece_word_count(pieces[p0 + i]) * kPairWordBytes;
+            for (uint32_t i = 0; i < nb; ++i) rep->verified_bytes += piece_words(pieces[p0 + i]) * kPairWordBytes;
         }
     }
     return mism;
@@ -503,6 +537,118 @@ bool Fpga1768Backend::resident_matches(const ImageManifest& man, const DdrMap& m
 }
 
 // ---------------------------------------------------------------------------------------------
+// WP-3.2 (ADR 0007) phase-level DDR4 residency switch
+// ---------------------------------------------------------------------------------------------
+
+bool Fpga1768Backend::resident_trunk_matches(const DdrMap& map, const TrunkImage& img, uint32_t every, ThreadPool* pool) {
+    if (!ring_.is_open()) throw std::logic_error("Fpga1768Backend::resident_trunk_matches: open() first");
+    const uint64_t cur = (uint64_t{t_.read32(reg::kMapHashHi)} << 32) | t_.read32(reg::kMapHashLo);
+    if (cur != map.hash || img.map_hash != map.hash || img.empty()) return false;
+    UploadReport r;
+    if (verify_pieces(img.pieces[0], img.pieces[1], img.n_words, sample_pieces(img.n_pieces(), every), pool, &r)) return false;
+    bind_map(map);
+    return true;
+}
+
+SwitchReport Fpga1768Backend::switch_map(const DdrMap& to, const TrunkImage& img, ThreadPool* pool) {
+    if (!ring_.is_open()) throw std::logic_error("Fpga1768Backend::switch_map: open() first");
+    if (ring_.n_chunks() < 3) throw std::invalid_argument("Fpga1768Backend: a phase switch needs >= 3 pinned chunks");
+    if (tp_.active) wait();
+    if (moe_.active) wait_moe_hot_experts();
+    if (!map_) throw std::logic_error("Fpga1768Backend::switch_map: no bound map");
+    if (!same_expert_region(*map_, to))
+        throw std::invalid_argument("Fpga1768Backend::switch_map: the target map does not share the bound map's expert region (plan_phase_maps)");
+    if (img.map_hash != to.hash) throw std::invalid_argument("Fpga1768Backend::switch_map: trunk image of another map");
+    if (img.n_words < to.trunk_end || img.n_words > to.used_words[0] || img.ch[0].size() != img.n_words * kDdrWordBytes ||
+        img.ch[1].size() != img.n_words * kDdrWordBytes || img.pieces[0].size() != img.n_pieces() || img.pieces[1].size() != img.n_pieces())
+        throw std::invalid_argument("Fpga1768Backend::switch_map: the trunk image does not cover the target map's trunk words");
+    // words past the expert base may only be the shared expert slots' own bytes (whole decode-image pieces)
+    if (img.n_words > to.expert_base && img.n_words - to.expert_base >= kImagePieceWords)
+        throw std::invalid_argument("Fpga1768Backend::switch_map: the trunk image reaches more than one piece into the expert region");
+    const std::string err = verify_ddr_map(to);
+    if (!err.empty()) throw std::invalid_argument("Fpga1768Backend::switch_map: " + err);
+    SwitchReport rep;
+    rep.from_hash = map_->hash;
+    rep.to_hash = to.hash;
+    const int64_t t_start = qpc_now();
+    // from here until the verified MAP_HASH write the DDR4 contents match no map; no stale device region survives
+    t_.write32(reg::kMapHashLo, 0);
+    t_.write32(reg::kMapHashHi, 0);
+    std::fill(by_id_.begin(), by_id_.end(), nullptr);
+    map_ = nullptr;
+    by_name_.clear();
+
+    const uint64_t np = img.n_pieces();
+    const uint32_t h = (ring_.n_chunks() - 1) / 2;
+    const uint32_t bank_first[2] = {1, 1 + h};
+    RingTicket bank_tk[2];
+    bool bank_busy[2] = {false, false};
+    auto finish_bank = [&](int b) {
+        if (!bank_busy[b]) return;
+        const RingResult r = ring_.wait(bank_tk[b]);
+        bank_busy[b] = false;
+        tel_.total_fpga_cycles += r.cycles;
+        if (r.err_flags) throw std::runtime_error("Fpga1768Backend: phase switch H2D failed: " + err_text(r));
+    };
+    const uint64_t db0 = ring_.total_doorbells();
+    int bank = 0;
+    for (uint64_t k0 = 0; k0 < np; k0 += h) {
+        finish_bank(bank);  // its previous DMA must be done before its chunks are refilled
+        const uint32_t nk = static_cast<uint32_t>(std::min<uint64_t>(h, np - k0));
+        auto fill = [&](int64_t j) {  // half j: channel j % 2 of piece k0 + j / 2
+            const uint32_t i = static_cast<uint32_t>(j / 2);
+            const int c = static_cast<int>(j % 2);
+            const uint64_t k = k0 + i;
+            const uint64_t n = img.piece_word_count(k);
+            uint8_t* dst = ring_.chunk(bank_first[bank] + i).va + (c ? n * kDdrWordBytes : 0);
+            std::memcpy(dst, img.ch[c].data() + k * kImagePieceBytes, static_cast<size_t>(n * kDdrWordBytes));
+        };
+        const int64_t nj = 2 * int64_t{nk};
+        if (pool)
+            pool->parallel_for(nj, [&](int64_t b, int64_t e, int) {
+                for (int64_t j = b; j < e; ++j) fill(j);
+            });
+        else
+            for (int64_t j = 0; j < nj; ++j) fill(j);
+        for (uint32_t i = 0; i < nk; ++i) {
+            const uint64_t n = img.piece_word_count(k0 + i);
+            TfFpgaDesc d{};
+            d.op = kOpDmaH2dDdr;
+            d.ch0_word_addr = d.ch1_word_addr = static_cast<uint32_t>((k0 + i) * kImagePieceWords);
+            d.ch0_word_count = d.ch1_word_count = static_cast<uint32_t>(n);
+            d.host_act_bus_addr = ring_.chunk(bank_first[bank] + i).bus;
+            ring_.enqueue(d);
+            ++rep.descriptors;
+            rep.bytes += n * kPairWordBytes;
+        }
+        bank_tk[bank] = ring_.doorbell();
+        bank_busy[bank] = true;
+        bank ^= 1;
+    }
+    finish_bank(0);
+    finish_bank(1);
+    const int64_t t_dma = qpc_now();
+    rep.dma_seconds = qpc_us(t_dma - t_start) * 1e-6;
+    rep.gbps = static_cast<double>(rep.bytes) / std::max(rep.dma_seconds, 1e-9) / 1e9;
+    UploadReport vr;
+    rep.mismatches = verify_pieces(img.pieces[0], img.pieces[1], img.n_words, sample_pieces(np, opt_.verify_every), pool, &vr);
+    rep.verified_pieces = vr.verified_pieces;
+    rep.verified_bytes = vr.verified_bytes;
+    rep.verify_seconds = qpc_us(qpc_now() - t_dma) * 1e-6;
+    rep.doorbells = ring_.total_doorbells() - db0;
+    tel_.total_doorbells += rep.doorbells;
+    if (rep.mismatches)
+        throw std::runtime_error("Fpga1768Backend: phase switch read-back mismatch in " + std::to_string(rep.mismatches) +
+                                 " channel pieces (MAP_HASH left 0)");
+    t_.write32(reg::kMapHashLo, static_cast<uint32_t>(to.hash));
+    t_.write32(reg::kMapHashHi, static_cast<uint32_t>(to.hash >> 32));
+    bind_map(to);
+    rep.seconds = qpc_us(qpc_now() - t_start) * 1e-6;
+    rep.temp_c = sample_temp_c();
+    return rep;
+}
+
+// ---------------------------------------------------------------------------------------------
 // Row planning (engine construction)
 // ---------------------------------------------------------------------------------------------
 
@@ -576,6 +722,7 @@ bool Fpga1768Backend::reserve(size_t act_bytes, size_t out_bytes, FpgaRing::Buf&
             if ((a || !act_bytes) && o) return true;
         }
         if (attempt == 0) {  // arena or ring exhausted: finish what is queued, then retry from an empty arena
+            run_staging();   // the queued descriptors' activations must be in pinned memory first
             flush(*cur_);
             ++tel_.flushes;
             staged_.clear();  // the arena was reset
@@ -629,7 +776,8 @@ void Fpga1768Backend::finish(Pending& p, const RingTicket& tk) {
         throw std::runtime_error("Fpga1768Backend: device op failed: " + err_text(r));
     }
     uint64_t out_bytes = 0;
-    for (const Copy& c : p.copies) {
+    for (const Copy& c : p.copies) out_bytes += static_cast<uint64_t>(c.n) * static_cast<uint64_t>(c.nt) * sizeof(float);
+    auto copy_one = [](const Copy& c) {
         const int64_t sl = c.src_ld ? c.src_ld : c.n;
         if (c.nt == 1 || (c.ld == c.n && sl == c.n)) {
             std::memcpy(c.dst, c.src, static_cast<size_t>(c.n) * static_cast<size_t>(c.nt) * sizeof(float));
@@ -637,7 +785,13 @@ void Fpga1768Backend::finish(Pending& p, const RingTicket& tk) {
             for (int t = 0; t < c.nt; ++t)
                 std::memcpy(c.dst + t * c.ld, c.src + t * sl, static_cast<size_t>(c.n) * sizeof(float));
         }
-        out_bytes += static_cast<uint64_t>(c.n) * static_cast<uint64_t>(c.nt) * sizeof(float);
+    };
+    if (pool_ && out_bytes >= kParallelLinkBytes && p.copies.size() > 1) {  // WP-3.2: prefill copy-out on the pool
+        pool_->parallel_for(static_cast<int64_t>(p.copies.size()), [&](int64_t b, int64_t e, int) {
+            for (int64_t i = b; i < e; ++i) copy_one(p.copies[static_cast<size_t>(i)]);
+        });
+    } else {
+        for (const Copy& c : p.copies) copy_one(c);
     }
     tel_.out_bytes += out_bytes;
     p.copies.clear();
@@ -661,6 +815,8 @@ void Fpga1768Backend::submit(const accel::MatmulDescriptor* descs, int n) {
     const int64_t t0 = qpc_now();
     cur_ = &tp_;
     staged_.clear();
+    stage_jobs_.clear();  // (only non-empty after an exception inside an earlier submit)
+    stage_bytes_ = 0;
     for (int i = 0; i < n; ++i) {
         const accel::MatmulDescriptor& m = descs[i];
         const Region* rp = m.matrix_id >= 0 && static_cast<size_t>(m.matrix_id) < by_id_.size() ? by_id_[static_cast<size_t>(m.matrix_id)] : nullptr;
@@ -677,8 +833,11 @@ void Fpga1768Backend::submit(const accel::MatmulDescriptor* descs, int n) {
         const bool row_split = r.op == kOpLmHeadQ6k && R > static_cast<int64_t>(kCoreOutWordsCh);
         if (row_split && (r.fmt != PackFmt::Q6_K || r.words[0] != r.words[1] || packed_words(r.fmt, r.K, R) != r.words[0]))
             throw std::logic_error("Fpga1768Backend::submit: " + r.name + " is not a lockstep Q6_K stripe (row slices)");
-        const uint32_t b_hw = core_max_batch(r.op, flags, row_split ? 0u : static_cast<uint32_t>(R), static_cast<uint32_t>(r.K));
+        uint32_t b_hw = core_max_batch(r.op, flags, row_split ? 0u : static_cast<uint32_t>(R), static_cast<uint32_t>(r.K));
         if (b_hw < 1) throw std::logic_error("Fpga1768Backend::submit: " + r.name + " exceeds the core's shape limits at B = 1");
+        // WP-3.2: the K-quant engines take 4 tokens per weight pass (G4: cycles ~ ceil(B / 4)), so a batch of
+        // 5..7 tokens would pay two passes; prefill batches stay at multiples of 4 (same per-token results)
+        if ((r.op == kOpGemmQ4k || r.op == kOpGemmQ6k) && b_hw > 4) b_hw &= ~3u;
         // pinned output per descriptor: 2R floats / token, or one row slice (<= 2 x 32,768 floats in total)
         const size_t out_row = row_split ? 0 : static_cast<size_t>(2 * R) * sizeof(float);
         const size_t cap = ring_.arena_max_alloc() - 64;
@@ -692,12 +851,9 @@ void Fpga1768Backend::submit(const accel::MatmulDescriptor* descs, int n) {
             const int64_t rows_cap = row_split ? static_cast<int64_t>(kCoreOutWordsCh / static_cast<uint32_t>(nt) / kQ6kBundleRows * kQ6kBundleRows) : R;
             const bool sliced = rows_cap < R;
             const float* x = m.act + t0 * m.ld_act;
-            // device wire format == the host kernels' own quantization (bit-identical products)
-            auto stage = [&](uint8_t* dst) {
-                const void* q = kern::quantize_acts(m.type, x, m.ld_act, r.K, nt, dst, nullptr);
-                if (q != dst)
-                    for (int t = 0; t < nt; ++t) std::memcpy(dst + static_cast<size_t>(t) * act_row, x + t * m.ld_act, act_row);
-            };
+            // device wire format == the host kernels' own quantization (bit-identical products); the pinned
+            // copy is deferred to run_staging() (one pass before the doorbell, on the pool for prefill chunks)
+            auto stage = [&](uint8_t* dst) { kern::quantize_acts(m.type, x, m.ld_act, r.K, nt, dst, nullptr); };
             if (sliced) {
                 act_scratch_.resize(act_row * static_cast<size_t>(nt) + 64);
                 stage(act_scratch_.data());
@@ -723,7 +879,8 @@ void Fpga1768Backend::submit(const accel::MatmulDescriptor* descs, int n) {
                     if (sliced) {
                         std::memcpy(a.va, act_scratch_.data(), act_row * static_cast<size_t>(nt));
                     } else {
-                        stage(a.va);
+                        stage_jobs_.push_back(StageJob{a.va, x, m.ld_act, r.K, nt, m.type, false, act_row});
+                        stage_bytes_ += act_row * static_cast<size_t>(nt);
                         staged_.push_back(Staged{x, m.ld_act, static_cast<uint8_t>(af), r.K, nt, a.bus});
                     }
                     act_bus = a.bus;
@@ -768,6 +925,7 @@ void Fpga1768Backend::submit(const accel::MatmulDescriptor* descs, int n) {
             }
         }
     }
+    run_staging();
     const int64_t t1 = qpc_now();
     tel_.stage_us += qpc_us(t1 - t0);
     attribute_link(t1 - t0);
@@ -812,6 +970,8 @@ int Fpga1768Backend::submit_moe_hot_experts(int layer, int T, const float* x, in
     if (!map_ || layer < 0 || layer >= cfg::N_LAYERS) throw std::logic_error("Fpga1768Backend::submit_moe_hot_experts: no map / bad layer");
     const int64_t t0 = qpc_now();
     cur_ = &moe_;
+    stage_jobs_.clear();
+    stage_bytes_ = 0;
     const auto& res = map_->resident[static_cast<size_t>(layer)];
     const int S = T * kTopK;
     // residency, then the WP-3.1b host share decided PER TOKEN from that token's own top-8 only: the
@@ -914,7 +1074,10 @@ int Fpga1768Backend::submit_moe_hot_experts(int layer, int T, const float* x, in
                     throw std::runtime_error("Fpga1768Backend::submit_moe_hot_experts: pinned arena too small");
                 for (int j = 0; j < nt; ++j) {
                     const int s = slot_list_[static_cast<size_t>(start[e] + j0 + j)];
-                    std::memcpy(a.va + static_cast<size_t>(j) * row, x + static_cast<int64_t>(s / kTopK) * ldx, row);
+                    // the token's expert input row, gathered in run_staging() (pool-parallel for prefill chunks)
+                    stage_jobs_.push_back(StageJob{a.va + static_cast<size_t>(j) * row, x + static_cast<int64_t>(s / kTopK) * ldx, ldx, kE, 1,
+                                                   GgmlType::F32, true, row});
+                    stage_bytes_ += row;
                     moe_.copies.push_back(Copy{reinterpret_cast<const float*>(o.va + static_cast<size_t>(j) * row),
                                                slot_out + static_cast<size_t>(s) * kE, kE, kE, 1});
                 }
@@ -922,6 +1085,7 @@ int Fpga1768Backend::submit_moe_hot_experts(int layer, int T, const float* x, in
                 ++tel_.moe_descriptors;
             }
         }
+        run_staging();
     }
     const int64_t t1 = qpc_now();
     tel_.stage_us += qpc_us(t1 - t0);

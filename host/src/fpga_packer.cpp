@@ -677,6 +677,8 @@ std::vector<const TensorView*> host_trunk(const LayerWeights& lw) {
     return {lw.ffn_gate_inp_shexp, lw.ffn_gate_shexp, lw.ffn_up_shexp, lw.ffn_down_shexp};
 }
 
+void place_experts(DdrMap& m, const HotnessData& hot, uint32_t expert_base, uint32_t scratch_words);
+
 }  // namespace
 
 DdrMap plan_ddr_map(const Qwen4Weights& w, const HotnessData& hot, const PlanOptions& opt) {
@@ -779,10 +781,21 @@ DdrMap plan_ddr_map(const Qwen4Weights& w, const HotnessData& hot, const PlanOpt
         m.regions.push_back(std::move(r));
     }
     m.bf16_stream_bits = m.for32.stream_bits;
+    m.trunk_end = cur;
+    place_experts(m, hot, std::max(align_up(cur, kDdrBurstWords), align_up(opt.min_expert_base, kDdrBurstWords)), opt.scratch_words);
+    return m;
+}
 
+namespace {
+
+// Experts + scratch + statistics + hash of a map whose header / trunk / lm_head regions are final
+// (m.regions may already hold an expert / scratch region from an earlier placement: replaced).
+void place_experts(DdrMap& m, const HotnessData& hot, uint32_t expert_base, uint32_t scratch_words) {
+    while (!m.regions.empty() && (m.regions.back().kind == RegionKind::Experts || m.regions.back().kind == RegionKind::Scratch))
+        m.regions.pop_back();
     // experts: hottest (layer, expert) pairs by total invocations fill everything below scratch
-    m.expert_base = align_up(cur, kDdrBurstWords);
-    m.scratch_base = kDdrWordsPerCh - align_up(opt.scratch_words, kDdrBurstWords);
+    m.expert_base = expert_base;
+    m.scratch_base = kDdrWordsPerCh - align_up(scratch_words, kDdrBurstWords);
     if (m.expert_base > m.scratch_base) fail("trunk + lm_head do not fit in DDR4");
     m.n_slots = std::min<uint32_t>((m.scratch_base - m.expert_base) / kExpSlotWordsPerCh,
                                    static_cast<uint32_t>(cfg::N_LAYERS * cfg::N_EXPERTS));
@@ -833,7 +846,7 @@ DdrMap plan_ddr_map(const Qwen4Weights& w, const HotnessData& hot, const PlanOpt
         const int32_t rec[2] = {s.layer, s.expert};
         h = fnv1a64(rec, sizeof(rec), h);
     }
-    if (!opt.split.is_default()) {  // WP-3.1b: the row split itself (the frozen 50/50 hash is unchanged)
+    if (!m.split.is_default()) {  // WP-3.1b: the row split itself (the frozen 50/50 hash is unchanged)
         h = fnv1a64("SPLIT/1", 7, h);
         for (const Region& r : m.regions)
             if (r.kind == RegionKind::Trunk || r.kind == RegionKind::LmHead) {
@@ -843,7 +856,40 @@ DdrMap plan_ddr_map(const Qwen4Weights& w, const HotnessData& hot, const PlanOpt
         for (const Region& r : m.host_only) h = fnv1a64(r.name.data(), r.name.size(), h);
     }
     m.hash = h;
-    return m;
+}
+
+}  // namespace
+
+SplitConfig prefill_split(double q4k, double q6k) {
+    SplitConfig s;
+    for (double& f : s.frac) f = 0.0;
+    s[SplitClass::Q4K] = q4k;
+    s[SplitClass::Q6K] = q6k;
+    return s;
+}
+
+PhaseMaps plan_phase_maps(const Qwen4Weights& w, const HotnessData& hot, const PlanOptions& dec, const SplitConfig& prefill) {
+    PhaseMaps pm;
+    PlanOptions pd = dec;
+    pd.min_expert_base = 0;
+    pm.decode = plan_ddr_map(w, hot, pd);
+    PlanOptions pp = pd;
+    pp.split = prefill;
+    pm.prefill = plan_ddr_map(w, hot, pp);
+    pm.expert_base = std::max({pm.decode.expert_base, pm.prefill.expert_base, align_up(dec.min_expert_base, kDdrBurstWords)});
+    if (pm.decode.expert_base != pm.expert_base) place_experts(pm.decode, hot, pm.expert_base, pd.scratch_words);
+    if (pm.prefill.expert_base != pm.expert_base) place_experts(pm.prefill, hot, pm.expert_base, pp.scratch_words);
+    if (!same_expert_region(pm.decode, pm.prefill)) fail("plan_phase_maps: the decode and prefill expert regions differ");
+    if (pm.decode.hash == pm.prefill.hash) fail("plan_phase_maps: the prefill split equals the decode split");
+    return pm;
+}
+
+bool same_expert_region(const DdrMap& a, const DdrMap& b) {
+    if (a.expert_base != b.expert_base || a.n_slots != b.n_slots || a.slots.size() != b.slots.size() || a.scratch_base != b.scratch_base)
+        return false;
+    for (size_t s = 0; s < a.slots.size(); ++s)
+        if (a.slots[s].layer != b.slots[s].layer || a.slots[s].expert != b.slots[s].expert) return false;
+    return true;
 }
 
 std::string verify_ddr_map(const DdrMap& m) {

@@ -417,6 +417,7 @@ int run(const Options& o) {
         const fs::path hot = o.fpga.hotness.empty() ? fpga::default_hotness_path(TRITFABRIC_ORACLE_ROOT) : o.fpga.hotness;
         fsess = std::make_unique<fpga::FpgaSession>(o.fpga, model, model_path, hot, std::max(o.threads, o.threads_prefill));
         std::printf("[tritfabric] FPGA ready in %.0f ms: %s\n", now_ms() - tf, fsess->describe().c_str());
+        std::fflush(stdout);
     }
     const double clk = fsess ? fsess->clk_hz() : 0.0;
 
@@ -444,6 +445,14 @@ int run(const Options& o) {
         const auto pf = prefault_experts(model, eng.pool());
         std::printf("[tritfabric] prefaulted %.2f GiB of routed-expert pages in %.0f ms\n", static_cast<double>(pf.first) / (1ull << 30), pf.second);
     }
+    if (fsess) fsess->backend().set_pool(&eng.pool());
+    // WP-3.2 (ADR 0007): long prefills run on the prefill map; the switch back happens before anything else
+    const auto phase_switch = [&](bool to_prefill) -> double {
+        if (!fsess) return 0.0;
+        const double ts = now_ms();
+        fsess->enter(to_prefill ? fpga::FpgaSession::Phase::Prefill : fpga::FpgaSession::Phase::Decode, eng);
+        return now_ms() - ts;
+    };
 
     // ---- WP-3.1b teacher-forced evaluation (replaces prefill + decode)
     if (o.ppl) {
@@ -455,11 +464,14 @@ int run(const Options& o) {
         rec.nll.resize(n - 1);
         rec.argmax.resize(n - 1);
         ProfileStats pp;
+        const bool pf_map = fsess && fsess->want_prefill(static_cast<int64_t>(n));
+        const double sw_in_ms = pf_map ? phase_switch(true) : 0.0;
         fpga::FpgaWindow w0;
         if (fsess) {
             fsess->backend().set_profile(&pp);
             w0 = fsess->window();
         }
+        if (fsess) fsess->start_temp_sampler();
         const double tp0 = now_ms();
         double fwd_ms = 0;
         for (size_t done = 0; done < n;) {
@@ -485,6 +497,7 @@ int run(const Options& o) {
             done += T;
         }
         const double total_ms = now_ms() - tp0;
+        if (fsess) fsess->stop_temp_sampler();
         double sum = 0;
         size_t hit = 0;
         for (size_t p = 0; p + 1 < n; ++p) {
@@ -501,6 +514,11 @@ int run(const Options& o) {
             const fpga::FpgaWindow w1 = fsess->window();
             fsess->sample_temp(static_cast<int64_t>(n));
             fsess->print_stats("ppl prefill", fsess->stats(w0, w1, static_cast<double>(n)), static_cast<double>(pp.total_bytes()) / 1e6 / static_cast<double>(n));
+            fsess->print_classes("ppl prefill", w0, w1, static_cast<double>(n));
+            if (pf_map) {
+                const double sw_out_ms = phase_switch(false);
+                std::printf("[fpga] ADR 0007 phase switches around the ppl prefill: in %.1f ms + out %.1f ms\n", sw_in_ms, sw_out_ms);
+            }
         }
         if (o.profile) print_profile("ppl prefill", pp, static_cast<int64_t>(n), clk);
         if (!o.ppl_out.empty()) {
@@ -560,24 +578,38 @@ int run(const Options& o) {
     double prefill_ms = 0;
     if (!prompt.empty()) {
         eng.pool().set_active(o.threads_prefill);
+        // WP-3.2 (ADR 0007): a long cold prefill switches the device to the prefill map (~0.1 s each way)
+        const bool pf_map = fsess && fsess->want_prefill(static_cast<int64_t>(prompt.size()));
+        const double sw_in_ms = pf_map ? phase_switch(true) : 0.0;
         fpga::FpgaWindow w0;
         if (fsess) {
             fsess->backend().set_profile(&pprof);
             w0 = fsess->window();
         }
+        if (fsess) fsess->start_temp_sampler();  // 1 Hz die temperature through the whole prefill
         t0 = now_ms();
         const std::span<const float> lg = eng.forward(prompt, eng.n_past(), false, nullptr, &pprof);
         prefill_ms = now_ms() - t0;
+        if (fsess) fsess->stop_temp_sampler();
         last_logits.assign(lg.begin(), lg.end());
         std::printf("[tritfabric] prefill: %zu tokens in %.1f ms = %.2f tok/s (%.2f GB/token touched on the host)\n", prompt.size(),
                     prefill_ms, 1000.0 * static_cast<double>(prompt.size()) / prefill_ms,
                     static_cast<double>(pprof.total_bytes()) / 1e9 / static_cast<double>(prompt.size()));
+        std::fflush(stdout);
         if (fsess) {
             fsess->backend().set_profile(nullptr);
             const fpga::FpgaWindow w1 = fsess->window();
             fsess->sample_temp(static_cast<int64_t>(prompt.size()));
             const double n = static_cast<double>(prompt.size());
             fsess->print_stats("prefill", fsess->stats(w0, w1, n), static_cast<double>(pprof.total_bytes()) / 1e6 / n);
+            fsess->print_classes("prefill", w0, w1, n);
+            if (pf_map) {
+                const double sw_out_ms = phase_switch(false);
+                const double all_ms = sw_in_ms + prefill_ms + sw_out_ms;  // excludes the telemetry prints above
+                std::printf("[tritfabric] prefill incl. ADR 0007 phase switches: %zu tokens in %.1f ms = %.2f tok/s (switch in %.1f ms + out %.1f ms), "
+                            "peak RSS %.0f MiB\n",
+                            prompt.size(), all_ms, 1000.0 * n / all_ms, sw_in_ms, sw_out_ms, peak_rss_mib());
+            }
         }
         if (o.profile) print_profile("prefill", pprof, static_cast<int64_t>(prompt.size()), clk);
     }

@@ -103,6 +103,19 @@ struct FpgaTelemetry {
     FpgaClassStats cls[kDevClasses];
 };
 
+// WP-3.2 (ADR 0007): one phase switch (decode <-> prefill map) of the DDR4 trunk words.
+struct SwitchReport {
+    uint64_t from_hash = 0, to_hash = 0;
+    uint64_t bytes = 0;               // DDR4 bytes written (both channels)
+    uint64_t descriptors = 0, doorbells = 0;
+    double seconds = 0;               // whole switch: MAP_HASH clear, H2D stream, read-back, MAP_HASH set, rebind
+    double dma_seconds = 0;           // H2D stream (staging memcpy of the next bank overlaps the current bank's DMA)
+    double verify_seconds = 0;        // sampled D2H read-back + XXH64
+    double gbps = 0;                  // bytes / dma_seconds
+    uint64_t verified_pieces = 0, verified_bytes = 0, mismatches = 0;
+    double temp_c = 0;
+};
+
 struct UploadReport {
     std::string source;           // "pack" (live packing), "images", "resident"
     uint64_t ddr_bytes = 0;       // bytes written to DDR4 (both channels, incl. lockstep zero pad)
@@ -136,6 +149,22 @@ public:
     // WP-3.1b: true when BAR0 MAP_HASH == map.hash and a DDR4 read-back of every `every`-th piece (plus
     // the first and last) matches the manifest; binds the map in that case. rep gets the timings.
     bool resident_matches(const ImageManifest& man, const DdrMap& map, uint32_t every, UploadReport* rep, ThreadPool* pool = nullptr);
+    // WP-3.2 (ADR 0007) phase switch: `to` must share the bound map's expert region (plan_phase_maps).
+    // Clears MAP_HASH, rewrites words [0, img.n_words) of both channels from the RAM image with
+    // OP_DMA_H2D_DDR (one piece pair per descriptor, two staging banks: the pool copies the next bank
+    // while the current one streams), reads back every opts().verify_every-th piece (+ first / last) with
+    // OP_DMA_D2H_DDR against the image's piece XXH64, then sets MAP_HASH = to.hash and binds `to`. No
+    // weight byte moves at any other time. Every matrix loses its device region until the engine
+    // re-plans its rows (Qwen4Engine::replan_accel): a submit() in between throws. Throws on a mismatch.
+    SwitchReport switch_map(const DdrMap& to, const TrunkImage& img, ThreadPool* pool = nullptr);
+    // WP-3.2: true when BAR0 MAP_HASH == map.hash and a sampled read-back of the trunk image's pieces matches
+    // (e.g. a process that ended inside a long prefill left the prefill map resident); binds map in that case.
+    bool resident_trunk_matches(const DdrMap& map, const TrunkImage& img, uint32_t every, ThreadPool* pool = nullptr);
+    // WP-3.2: per-phase MoE host share (decode: per-token budget for lossless speculation; prefill: balance).
+    void set_moe_host_share(int k) { opt_.moe_host_share = k; }
+    // WP-3.2: thread pool for large T > 1 activation staging / output copy-out (called from the engine's
+    // dispatching thread between pool dispatches; nullptr = single-threaded as in WP-3.1b).
+    void set_pool(ThreadPool* p) { pool_ = p; }
 
     // ---- AcceleratorBackend ----
     const char* name() const noexcept override { return "fpga1768"; }
@@ -187,14 +216,31 @@ private:
         int nt;
         uint64_t bus;
     };
+    // WP-3.2: activation staging deferred to one (pool-parallel when large) pass before the doorbell / a flush
+    struct StageJob {
+        uint8_t* dst;          // pinned destination
+        const float* x;        // nt rows, ld floats apart
+        int64_t ld;
+        int64_t K;
+        int nt;
+        GgmlType type;         // wire format (kern::quantize_acts of the weight type)
+        bool raw;              // plain f32 row copy (MoE expert input rows) instead of quantize_acts
+        size_t act_row;        // wire-format bytes per row
+    };
+    void run_staging();
     void flush(Pending& p);                       // doorbell (if anything enqueued) + finish
     void finish(Pending& p, const RingTicket& tk);  // wait + error check + copy-out + arena reset
     bool reserve(size_t act_bytes, size_t out_bytes, FpgaRing::Buf& a, FpgaRing::Buf& o);
     void enqueue(const TfFpgaDesc& d, int cls, size_t act_bytes, const RefHint* hint = nullptr);
     RingTicket doorbell_timed(bool overlapped = false);
     void attribute_link(int64_t ticks);
-    // image helpers: D2H-verify pieces against the manifest (returns mismatching channel pieces)
-    uint64_t verify_pieces(const ImageManifest& man, const std::vector<uint64_t>& pieces, ThreadPool* pool, UploadReport* rep);
+    // image helpers: D2H-verify pieces (grid of kImagePieceWords words, `total_words` per channel) against
+    // the per-channel piece hashes (returns mismatching channel pieces)
+    uint64_t verify_pieces(const std::vector<uint64_t>& hash0, const std::vector<uint64_t>& hash1, uint64_t total_words,
+                           const std::vector<uint64_t>& pieces, ThreadPool* pool, UploadReport* rep);
+    uint64_t verify_pieces(const ImageManifest& man, const std::vector<uint64_t>& pieces, ThreadPool* pool, UploadReport* rep) {
+        return verify_pieces(man.ch[0].pieces, man.ch[1].pieces, man.ch[0].words, pieces, pool, rep);
+    }
 
     FpgaTransport& t_;
     Fpga1768Options opt_;
@@ -207,6 +253,9 @@ private:
     Pending* cur_ = nullptr;  // batch being built (for flushes inside a submit)
     FpgaTelemetry tel_;
     ProfileStats* prof_ = nullptr;
+    ThreadPool* pool_ = nullptr;  // WP-3.2 large-T staging / copy-out
+    std::vector<StageJob> stage_jobs_;
+    size_t stage_bytes_ = 0;
     // MoE grouping scratch
     std::vector<int32_t> slot_list_;
     // lm_head row slices: wire-format activations staged once per token group

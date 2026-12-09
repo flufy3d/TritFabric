@@ -471,6 +471,9 @@ void profile_prefill(Qwen4Engine& eng, const Options& o) {
     for (auto& t : toks) t = static_cast<int32_t>(r.next() % 150000u) + 1000;
     std::vector<ProfileStats> ps(static_cast<size_t>(o.prefill_reps));
     std::vector<double> wall;
+    // WP-3.2 (ADR 0007): a long prefill runs on the prefill map (switch outside the timed reps, reported)
+    const bool pf_map = g_fpga && g_fpga->want_prefill(o.prefill);
+    if (pf_map) g_fpga->enter(fpga::FpgaSession::Phase::Prefill, eng);
     {  // unmeasured warm-up: random tokens touch random rows of the 13 GiB demand-paged PLE table,
        // whose first-touch page faults would otherwise dominate (the same tokens are replayed)
         eng.reset();
@@ -478,6 +481,8 @@ void profile_prefill(Qwen4Engine& eng, const Options& o) {
         eng.forward(toks, 0);
         std::printf("\n  prefill warm-up (PLE pages faulted in): %.1f ms\n", now_ms() - t0);
     }
+    fpga::FpgaWindow w0, w1;
+    if (g_fpga) w0 = g_fpga->window();
     for (int k = 0; k < o.prefill_reps; ++k) {
         eng.reset();
         if (g_fpga) g_fpga->backend().set_profile(&ps[static_cast<size_t>(k)]);
@@ -489,11 +494,21 @@ void profile_prefill(Qwen4Engine& eng, const Options& o) {
             g_fpga->sample_temp();
         }
     }
+    if (g_fpga) w1 = g_fpga->window();
+    if (pf_map) g_fpga->enter(fpga::FpgaSession::Phase::Decode, eng);
     const double ms = median(wall);
-    std::printf("\n=== prefill %d tokens, ubatch %d, %d reps: median %.1f ms = %.2f tok/s  [reps:", o.prefill,
-                eng.options().max_chunk, o.prefill_reps, ms, 1000.0 * o.prefill / ms);
+    std::printf("\n=== prefill %d tokens, ubatch %d, %d reps%s: median %.1f ms = %.2f tok/s  [reps:", o.prefill,
+                eng.options().max_chunk, o.prefill_reps, pf_map ? " (ADR 0007 prefill map)" : "", ms, 1000.0 * o.prefill / ms);
     for (double w : wall) std::printf(" %.1f", w);
-    std::printf("]\n  %-16s %10s %7s %10s %8s\n", "op (median)", "ms", "%", "MB", "GB/s");
+    std::printf("]\n");
+    if (g_fpga) {
+        const double n = static_cast<double>(o.prefill) * o.prefill_reps;
+        uint64_t hb = 0;
+        for (const auto& p : ps) hb += p.total_bytes();
+        g_fpga->print_stats("prefill reps", g_fpga->stats(w0, w1, n), static_cast<double>(hb) / 1e6 / n);
+        g_fpga->print_classes("prefill reps", w0, w1, n);
+    }
+    std::printf("  %-16s %10s %7s %10s %8s\n", "op (median)", "ms", "%", "MB", "GB/s");
     double sum = 0;
     for (int i = 0; i < kProfOps; ++i) {
         std::vector<double> v;
@@ -573,6 +588,7 @@ int main(int argc, char** argv) {
             Rng r(opt.seed ^ 0x1234u);
             for (auto& t : prompt) t = static_cast<int32_t>(r.next() % 150000u) + 1000;
         }
+        if (fsess) fsess->backend().set_pool(&eng.pool());
         if (opt.prefill > 0) profile_prefill(eng, opt);
 
         std::vector<float> snap(StateCache::kRecurrentFloats);

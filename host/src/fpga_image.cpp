@@ -194,32 +194,68 @@ ImageManifest read_image_manifest(const fs::path& dir) {
     if (const json::Value* mp2 = j.get("map")) {
         if (const json::Value* x = mp2->get("n_slots")) m.n_slots = static_cast<uint32_t>(x->num());
         if (const json::Value* x = mp2->get("used_words")) m.used_words = static_cast<uint32_t>(x->num());
+        if (const json::Value* x = mp2->get("expert_base")) m.expert_base = static_cast<uint32_t>(x->num());
     }
     if (const json::Value* x = j.get("pack_seconds"); x && x->is_num()) m.pack_seconds = x->num();
     if (const json::Value* x = j.get("write_seconds"); x && x->is_num()) m.write_seconds = x->num();
-    const json::Value* chs = j.get("channels");
-    if (!chs || !chs->is_arr() || chs->arr().size() != 2) fail("manifest: channels must be a 2-element array");
-    for (int c = 0; c < 2; ++c) {
-        const json::Value& cv = chs->arr()[static_cast<size_t>(c)];
-        ImageChannel& ch = m.ch[c];
-        ch.file = str_of(cv.get("file"), "channels[].file");
-        ch.words = static_cast<uint64_t>(num_of(cv.get("words"), "channels[].words"));
-        ch.bytes = static_cast<uint64_t>(num_of(cv.get("bytes"), "channels[].bytes"));
-        ch.root = parse_hex64(cv.get("root_xxh64"), "channels[].root_xxh64");
-        const json::Value* ps = cv.get("pieces");
-        if (!ps || !ps->is_arr()) fail("manifest: channels[].pieces");
-        ch.pieces.reserve(ps->arr().size());
-        for (const json::Value& p : ps->arr()) ch.pieces.push_back(parse_hex64(&p, "piece hash"));
-    }
+    // channel records (decode image and, WP-3.2, the prefill phase image share the format)
+    const auto read_channels = [&](const json::Value* chs, ImageChannel* out, const char* what) {
+        if (!chs || !chs->is_arr() || chs->arr().size() != 2) fail(std::string("manifest: ") + what + " must be a 2-element array");
+        for (int c = 0; c < 2; ++c) {
+            const json::Value& cv = chs->arr()[static_cast<size_t>(c)];
+            ImageChannel& ch = out[c];
+            ch.file = str_of(cv.get("file"), "channels[].file");
+            ch.words = static_cast<uint64_t>(num_of(cv.get("words"), "channels[].words"));
+            ch.bytes = static_cast<uint64_t>(num_of(cv.get("bytes"), "channels[].bytes"));
+            ch.root = parse_hex64(cv.get("root_xxh64"), "channels[].root_xxh64");
+            const json::Value* ps = cv.get("pieces");
+            if (!ps || !ps->is_arr()) fail("manifest: channels[].pieces");
+            ch.pieces.reserve(ps->arr().size());
+            for (const json::Value& p : ps->arr()) ch.pieces.push_back(parse_hex64(&p, "piece hash"));
+        }
+        if (out[0].words != out[1].words) fail(std::string("manifest: ") + what + " word counts differ");
+        const uint64_t np = (out[0].words + kImagePieceWords - 1) / kImagePieceWords;
+        for (int c = 0; c < 2; ++c) {
+            if (out[c].bytes != out[c].words * kDdrWordBytes) fail(std::string("manifest: ") + what + " bytes != words * 72");
+            if (out[c].pieces.size() != np) fail(std::string("manifest: ") + what + " piece count does not match the word count");
+            const uint64_t r = xxh64(out[c].pieces.data(), out[c].pieces.size() * sizeof(uint64_t));
+            if (r != out[c].root) fail(std::string("manifest: ") + what + " channel " + std::to_string(c) + " root hash does not match its piece list");
+        }
+    };
     if (m.piece_words != kImagePieceWords) fail("manifest: piece_words " + std::to_string(m.piece_words) + " != " + std::to_string(kImagePieceWords));
-    if (m.ch[0].words != m.ch[1].words) fail("manifest: channel word counts differ");
-    for (int c = 0; c < 2; ++c) {
-        if (m.ch[c].bytes != m.ch[c].words * kDdrWordBytes) fail("manifest: bytes != words * 72");
-        if (m.ch[c].pieces.size() != m.n_pieces()) fail("manifest: piece count does not match the word count");
-        const uint64_t r = xxh64(m.ch[c].pieces.data(), m.ch[c].pieces.size() * sizeof(uint64_t));
-        if (r != m.ch[c].root) fail("manifest: channel " + std::to_string(c) + " root hash does not match its piece list");
+    read_channels(j.get("channels"), m.ch, "channels");
+    if (const json::Value* pf = j.get("prefill"); pf && pf->is_obj()) {
+        ImagePrefill& p = m.prefill;
+        p.present = true;
+        p.map_hash = parse_hex64(pf->get("map_hash"), "prefill.map_hash");
+        p.expert_base = static_cast<uint32_t>(num_of(pf->get("expert_base"), "prefill.expert_base"));
+        p.trunk_end = static_cast<uint32_t>(num_of(pf->get("trunk_end"), "prefill.trunk_end"));
+        const json::Value* sp2 = pf->get("split");
+        if (!sp2) fail("manifest: missing prefill.split");
+        for (int i = 0; i < kNumSplitClasses; ++i) {
+            const json::Value* f = sp2->get(split_class_name(static_cast<SplitClass>(i)));
+            p.split.frac[i] = f && f->is_num() ? f->num() : 0.0;
+        }
+        read_channels(pf->get("channels"), p.ch, "prefill.channels");
+        if (p.ch[0].words != p.expert_base) fail("manifest: prefill image words != prefill.expert_base");
     }
     return m;
+}
+
+std::string prefill_image_mismatch(const fs::path& dir, const ImageManifest& m, const DdrMap& prefill) {
+    if (!m.prefill.present) return "the image has no prefill record (packed without fpga_pack_weights --prefill)";
+    if (m.prefill.map_hash != prefill.hash) return "prefill map hash " + hex64(m.prefill.map_hash) + " != planned " + hex64(prefill.hash);
+    if (m.prefill.expert_base != prefill.expert_base || m.prefill.ch[0].words != prefill.expert_base)
+        return "prefill image covers " + std::to_string(m.prefill.ch[0].words) + " words, the planned switch range is " +
+               std::to_string(prefill.expert_base);
+    for (int c = 0; c < 2; ++c) {
+        const fs::path p = dir / m.prefill.ch[c].file;
+        std::error_code ec;
+        const uint64_t sz = fs::file_size(p, ec);
+        if (ec) return "missing " + p.string();
+        if (sz != m.prefill.ch[c].bytes) return p.string() + " has the wrong size";
+    }
+    return "";
 }
 
 std::string image_mismatch(const fs::path& dir, const ImageManifest& m, const ImageSignature& want) {
@@ -314,6 +350,9 @@ struct ChanWriter {
     }
 };
 
+void write_manifest(const fs::path& dir, const ImageSignature& sig, const DdrMap& m, const HotnessData& hot, const ImageChannel* ch,
+                    double pack_seconds, double write_seconds, const DdrMap* prefill, const ImageChannel* pch);
+
 std::string utc_now() {
     const std::time_t t = std::time(nullptr);
     std::tm tm{};
@@ -326,16 +365,24 @@ std::string utc_now() {
 }  // namespace
 
 ImageWriteReport write_fpga_images(const Qwen4Weights& w, const DdrMap& m, const HotnessData& hot, const ImageSignature& sig,
-                                   const fs::path& dir, ThreadPool* pool) {
+                                   const fs::path& dir, ThreadPool* pool, const DdrMap* prefill) {
     const std::string err = verify_ddr_map(m);
     if (!err.empty()) fail("map invariant: " + err);
     if (sig.map_hash != m.hash) fail("signature map hash != map");
+    if (prefill) {
+        const std::string perr = verify_ddr_map(*prefill);
+        if (!perr.empty()) fail("prefill map invariant: " + perr);
+        if (!same_expert_region(m, *prefill)) fail("the prefill map does not share the decode map's expert region (plan_phase_maps)");
+        if (prefill->trunk_end > prefill->expert_base) fail("prefill trunk overlaps the expert region");
+    }
     fs::create_directories(dir);
     const auto t_start = std::chrono::steady_clock::now();
     ImageWriteReport rep;
     // a stale manifest must never describe half-written images
     std::error_code ec;
     fs::remove(dir / "manifest.json", ec);
+    if (!prefill)
+        for (const char* stale : {"prefill_ch0.bin", "prefill_ch1.bin", "ddr4_map_prefill.json"}) fs::remove(dir / stale, ec);
 
     struct Seg {
         uint32_t addr = 0;
@@ -401,9 +448,68 @@ ImageWriteReport write_fpga_images(const Qwen4Weights& w, const DdrMap& m, const
         fs::rename(wr[c].path, fin);
     }
     write_ddr_map_json(m, hot, dir / "ddr4_map.json", sig.model_path, sig.hotness_path);
+
+    // WP-3.2: the prefill phase image = words [0, expert_base) of the prefill map (no expert slot)
+    ChanWriter pw[2];
+    const char* pnames[2] = {"prefill_ch0.bin", "prefill_ch1.bin"};
+    uint64_t proot[2] = {0, 0};
+    if (prefill) {
+        std::vector<const Region*> regs;
+        for (const Region& r : prefill->regions)
+            if (r.kind == RegionKind::Header || r.kind == RegionKind::Trunk || r.kind == RegionKind::LmHead) regs.push_back(&r);
+        std::sort(regs.begin(), regs.end(), [](const Region* a, const Region* b) { return a->word_addr < b->word_addr; });
+        for (int c = 0; c < 2; ++c) pw[c].open(dir / (std::string(pnames[c]) + ".tmp"));
+        for (size_t s0 = 0; s0 < regs.size(); s0 += kBatch) {
+            const size_t s1 = std::min(regs.size(), s0 + kBatch);
+            const auto tp = std::chrono::steady_clock::now();
+            const int64_t n_jobs = static_cast<int64_t>(s1 - s0) * 2;
+            auto pack_one = [&](int64_t i) {
+                std::vector<uint8_t>& out = packed[static_cast<size_t>(i)];
+                out.clear();
+                pack_region(*regs[s0 + static_cast<size_t>(i / 2)], static_cast<int>(i % 2), out);
+            };
+            if (pool)
+                pool->parallel_for(n_jobs, [&](int64_t b, int64_t e, int) {
+                    for (int64_t i = b; i < e; ++i) pack_one(i);
+                });
+            else
+                for (int64_t i = 0; i < n_jobs; ++i) pack_one(i);
+            pack_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - tp).count();
+            for (size_t s = s0; s < s1; ++s)
+                for (int c = 0; c < 2; ++c) {
+                    const std::vector<uint8_t>& d = packed[2 * (s - s0) + static_cast<size_t>(c)];
+                    pw[c].zero_to(regs[s]->word_addr);
+                    pw[c].put(d.data(), d.size());
+                }
+        }
+        for (int c = 0; c < 2; ++c) {
+            pw[c].zero_to(prefill->expert_base);
+            pw[c].close();
+            proot[c] = xxh64(pw[c].pieces.data(), pw[c].pieces.size() * sizeof(uint64_t));
+            const fs::path fin = dir / pnames[c];
+            fs::remove(fin, ec);
+            fs::rename(pw[c].path, fin);
+        }
+        rep.pack_seconds = pack_s;
+        rep.write_seconds += pw[0].write_s + pw[1].write_s;
+        write_ddr_map_json(*prefill, hot, dir / "ddr4_map_prefill.json", sig.model_path, sig.hotness_path);
+    }
     rep.total_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
 
     // manifest last (temporary name, then rename)
+    ImageChannel dch[2], pch[2];
+    for (int c = 0; c < 2; ++c) {
+        dch[c] = ImageChannel{names[c], wr[c].pos_words, wr[c].pos_words * kDdrWordBytes, rep.root[c], wr[c].pieces};
+        if (prefill) pch[c] = ImageChannel{pnames[c], pw[c].pos_words, pw[c].pos_words * kDdrWordBytes, proot[c], pw[c].pieces};
+    }
+    write_manifest(dir, sig, m, hot, dch, rep.pack_seconds, rep.write_seconds, prefill, prefill ? pch : nullptr);
+    return rep;
+}
+
+namespace {
+
+void write_manifest(const fs::path& dir, const ImageSignature& sig, const DdrMap& m, const HotnessData& hot, const ImageChannel* ch,
+                    double pack_seconds, double write_seconds, const DdrMap* prefill, const ImageChannel* pch) {
     const fs::path tmp = dir / "manifest.json.tmp";
     std::FILE* f = _wfopen(tmp.c_str(), L"wb");
     if (!f) fail("cannot write " + tmp.string());
@@ -417,27 +523,198 @@ ImageWriteReport write_fpga_images(const Qwen4Weights& w, const DdrMap& m, const
     for (int i = 0; i < kNumSplitClasses; ++i) std::fprintf(f, ",\"%s\":%.17g", split_class_name(static_cast<SplitClass>(i)), m.split.frac[i]);
     std::fprintf(f, "},\n\"bf16_fmt\":\"%s\",\n", pack_fmt_name(m.bf16_fmt));
     std::fprintf(f,
-                 "\"map\":{\"n_slots\":%u,\"expert_base\":%u,\"used_words\":%u,\"regions\":%zu,\"host_only\":%zu,"
+                 "\"map\":{\"n_slots\":%u,\"expert_base\":%u,\"trunk_end\":%u,\"used_words\":%u,\"regions\":%zu,\"host_only\":%zu,"
                  "\"trunk_packed_bytes\":%llu,\"lm_head_packed_bytes\":%llu,\"expert_packed_bytes\":%llu},\n",
-                 m.n_slots, m.expert_base, m.used_words[0], m.regions.size(), m.host_only.size(),
+                 m.n_slots, m.expert_base, m.trunk_end, m.used_words[0], m.regions.size(), m.host_only.size(),
                  static_cast<unsigned long long>(m.trunk_packed_bytes), static_cast<unsigned long long>(m.lm_packed_bytes),
                  static_cast<unsigned long long>(m.expert_packed_bytes));
+    if (prefill) {
+        std::fprintf(f, "\"prefill\":{\"map_hash\":\"%s\",\"expert_base\":%u,\"trunk_end\":%u,\"trunk_packed_bytes\":%llu,\"split\":{",
+                     hex64(prefill->hash).c_str(), prefill->expert_base, prefill->trunk_end,
+                     static_cast<unsigned long long>(prefill->trunk_packed_bytes));
+        for (int i = 0; i < kNumSplitClasses; ++i)
+            std::fprintf(f, "%s\"%s\":%.17g", i ? "," : "", split_class_name(static_cast<SplitClass>(i)), prefill->split.frac[i]);
+        std::fprintf(f, "},\"channels\":[\n");
+        for (int c = 0; c < 2; ++c) {
+            std::fprintf(f, " {\"ch\":%d,\"file\":\"%s\",\"words\":%llu,\"bytes\":%llu,\"root_xxh64\":\"%s\",\"pieces\":[", c,
+                         pch[c].file.c_str(), static_cast<unsigned long long>(pch[c].words), static_cast<unsigned long long>(pch[c].bytes),
+                         hex64(pch[c].root).c_str());
+            for (size_t k = 0; k < pch[c].pieces.size(); ++k) std::fprintf(f, "%s\"%s\"", k ? "," : "", hex64(pch[c].pieces[k]).c_str());
+            std::fprintf(f, "]}%s\n", c ? "" : ",");
+        }
+        std::fprintf(f, "]},\n");
+    }
     std::fprintf(f, "\"hit_rate\":{\"prefill\":%.9f,\"decode\":%.9f,\"total\":%.9f},\n", hit_rate(m.resident, hot.prefill),
                  hit_rate(m.resident, hot.decode), hit_rate(m.resident, hot.total));
     std::fprintf(f, "\"word_bytes\":%u,\"piece_words\":%u,\"pack_seconds\":%.3f,\"write_seconds\":%.3f,\n", kDdrWordBytes, kImagePieceWords,
-                 rep.pack_seconds, rep.write_seconds);
+                 pack_seconds, write_seconds);
     std::fprintf(f, "\"channels\":[\n");
     for (int c = 0; c < 2; ++c) {
-        std::fprintf(f, " {\"ch\":%d,\"file\":\"%s\",\"words\":%llu,\"bytes\":%llu,\"root_xxh64\":\"%s\",\"pieces\":[", c, names[c],
-                     static_cast<unsigned long long>(wr[c].pos_words), static_cast<unsigned long long>(wr[c].pos_words * kDdrWordBytes),
-                     hex64(rep.root[c]).c_str());
-        for (size_t k = 0; k < wr[c].pieces.size(); ++k) std::fprintf(f, "%s\"%s\"", k ? "," : "", hex64(wr[c].pieces[k]).c_str());
+        std::fprintf(f, " {\"ch\":%d,\"file\":\"%s\",\"words\":%llu,\"bytes\":%llu,\"root_xxh64\":\"%s\",\"pieces\":[", c, ch[c].file.c_str(),
+                     static_cast<unsigned long long>(ch[c].words), static_cast<unsigned long long>(ch[c].bytes), hex64(ch[c].root).c_str());
+        for (size_t k = 0; k < ch[c].pieces.size(); ++k) std::fprintf(f, "%s\"%s\"", k ? "," : "", hex64(ch[c].pieces[k]).c_str());
         std::fprintf(f, "]}%s\n", c ? "" : ",");
     }
     std::fprintf(f, "]\n}\n");
     if (std::fclose(f) != 0) fail("close failed: " + tmp.string());
     fs::rename(tmp, dir / "manifest.json");
+}
+
+}  // namespace
+
+ImageWriteReport add_prefill_image(const Qwen4Weights& w, const DdrMap& m, const DdrMap& prefill, const HotnessData& hot,
+                                   const ImageSignature& sig, const fs::path& dir, ThreadPool* pool) {
+    const ImageManifest man = read_image_manifest(dir);
+    const std::string why = image_mismatch(dir, man, sig);
+    if (!why.empty()) fail("add_prefill_image: the decode image in " + dir.string() + " does not match: " + why);
+    if (!same_expert_region(m, prefill)) fail("add_prefill_image: the prefill map does not share the decode map's expert region");
+    const std::string perr = verify_ddr_map(prefill);
+    if (!perr.empty()) fail("add_prefill_image: prefill map invariant: " + perr);
+    const auto t_start = std::chrono::steady_clock::now();
+    ImageWriteReport rep;
+    std::error_code ec;
+    fs::remove(dir / "manifest.json", ec);  // never a valid-looking manifest over half-written prefill files
+    std::vector<const Region*> regs;
+    for (const Region& r : prefill.regions)
+        if (r.kind == RegionKind::Header || r.kind == RegionKind::Trunk || r.kind == RegionKind::LmHead) regs.push_back(&r);
+    std::sort(regs.begin(), regs.end(), [](const Region* a, const Region* b) { return a->word_addr < b->word_addr; });
+    const char* pnames[2] = {"prefill_ch0.bin", "prefill_ch1.bin"};
+    ChanWriter pw[2];
+    for (int c = 0; c < 2; ++c) pw[c].open(dir / (std::string(pnames[c]) + ".tmp"));
+    std::vector<std::vector<uint8_t>> packed(regs.size() * 2);
+    const auto tp = std::chrono::steady_clock::now();
+    auto pack_one = [&](int64_t i) { pack_region(*regs[static_cast<size_t>(i / 2)], static_cast<int>(i % 2), packed[static_cast<size_t>(i)]); };
+    const int64_t nj = static_cast<int64_t>(packed.size());
+    if (pool)
+        pool->parallel_for(nj, [&](int64_t b, int64_t e, int) {
+            for (int64_t i = b; i < e; ++i) pack_one(i);
+        });
+    else
+        for (int64_t i = 0; i < nj; ++i) pack_one(i);
+    rep.pack_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp).count();
+    for (size_t s = 0; s < regs.size(); ++s)
+        for (int c = 0; c < 2; ++c) {
+            pw[c].zero_to(regs[s]->word_addr);
+            pw[c].put(packed[2 * s + static_cast<size_t>(c)].data(), packed[2 * s + static_cast<size_t>(c)].size());
+        }
+    ImageChannel pch[2];
+    for (int c = 0; c < 2; ++c) {
+        pw[c].zero_to(prefill.expert_base);
+        pw[c].close();
+        const fs::path fin = dir / pnames[c];
+        fs::remove(fin, ec);
+        fs::rename(pw[c].path, fin);
+        pch[c] = ImageChannel{pnames[c], pw[c].pos_words, pw[c].pos_words * kDdrWordBytes,
+                              xxh64(pw[c].pieces.data(), pw[c].pieces.size() * sizeof(uint64_t)), pw[c].pieces};
+    }
+    rep.write_seconds = pw[0].write_s + pw[1].write_s;
+    write_ddr_map_json(prefill, hot, dir / "ddr4_map_prefill.json", sig.model_path, sig.hotness_path);
+    write_manifest(dir, sig, m, hot, man.ch, man.pack_seconds, man.write_seconds, &prefill, pch);
+    rep.words_per_ch = pw[0].pos_words;
+    rep.bytes_total = 2 * rep.words_per_ch * kDdrWordBytes;
+    rep.n_pieces = pw[0].pieces.size();
+    rep.root[0] = pch[0].root;
+    rep.root[1] = pch[1].root;
+    rep.total_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
     return rep;
+}
+
+// ---- WP-3.2 RAM-resident trunk images --------------------------------------------------------------
+
+namespace {
+
+void hash_pieces(TrunkImage& img, ThreadPool* pool) {
+    const uint64_t np = img.n_pieces();
+    for (int c = 0; c < 2; ++c) img.pieces[c].assign(static_cast<size_t>(np), 0);
+    auto one = [&](int64_t j) {
+        const int c = static_cast<int>(j % 2);
+        const uint64_t k = static_cast<uint64_t>(j / 2);
+        img.pieces[c][static_cast<size_t>(k)] =
+            xxh64(img.ch[c].data() + k * kImagePieceBytes, static_cast<size_t>(img.piece_word_count(k) * kDdrWordBytes));
+    };
+    const int64_t nj = static_cast<int64_t>(2 * np);
+    if (pool)
+        pool->parallel_for(nj, [&](int64_t b, int64_t e, int) {
+            for (int64_t j = b; j < e; ++j) one(j);
+        });
+    else
+        for (int64_t j = 0; j < nj; ++j) one(j);
+}
+
+}  // namespace
+
+TrunkImage read_trunk_image(const fs::path& f0, const fs::path& f1, uint64_t min_words, uint64_t file_words, const std::vector<uint64_t>& hash0,
+                            const std::vector<uint64_t>& hash1, uint64_t map_hash, ThreadPool* pool) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::vector<uint64_t>* piece_hashes[2] = {&hash0, &hash1};
+    TrunkImage img;
+    img.map_hash = map_hash;
+    img.source = "file";
+    // whole pieces, so every byte read is covered by a manifest piece hash
+    img.n_words = std::min<uint64_t>(file_words, (min_words + kImagePieceWords - 1) / kImagePieceWords * kImagePieceWords);
+    if (img.n_words < min_words) fail("trunk image file holds " + std::to_string(file_words) + " words, need " + std::to_string(min_words));
+    const fs::path* files[2] = {&f0, &f1};
+    for (int c = 0; c < 2; ++c) {
+        img.ch[c].resize(static_cast<size_t>(img.n_words * kDdrWordBytes));
+        // normal caching (no sequential-scan hint): the same trunk words are read by every process start
+        HANDLE h = CreateFileW(files[c]->c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) fail("cannot open " + files[c]->string());
+        uint8_t* d = img.ch[c].data();
+        size_t n = img.ch[c].size();
+        bool ok = true;
+        while (n && ok) {
+            DWORD got = 0;
+            const DWORD want = static_cast<DWORD>(std::min<size_t>(n, size_t{64} << 20));
+            ok = ReadFile(h, d, want, &got, nullptr) && got > 0;
+            d += got;
+            n -= got;
+        }
+        CloseHandle(h);
+        if (!ok) fail("short read from " + files[c]->string());
+    }
+    hash_pieces(img, pool);
+    for (int c = 0; c < 2; ++c)
+        for (uint64_t k = 0; k < img.n_pieces(); ++k)
+            if (k >= piece_hashes[c]->size() || img.pieces[c][static_cast<size_t>(k)] != (*piece_hashes[c])[static_cast<size_t>(k)])
+                fail("piece " + std::to_string(k) + " of " + files[c]->string() +
+                     " does not match its manifest XXH64 (corrupt image: re-run fpga_pack_weights --out-dir)");
+    img.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    return img;
+}
+
+TrunkImage pack_trunk_image(const Qwen4Weights& w, const DdrMap& m, uint64_t n_words, ThreadPool* pool) {
+    const auto t0 = std::chrono::steady_clock::now();
+    TrunkImage img;
+    img.map_hash = m.hash;
+    img.source = "pack";
+    img.n_words = n_words;
+    std::vector<const Region*> regs;
+    for (const Region& r : m.regions)
+        if (r.kind == RegionKind::Header || r.kind == RegionKind::Trunk || r.kind == RegionKind::LmHead) {
+            if (uint64_t{r.word_addr} + std::max(r.words[0], r.words[1]) > n_words)
+                fail("pack_trunk_image: region " + r.name + " ends above word " + std::to_string(n_words));
+            regs.push_back(&r);
+        }
+    for (int c = 0; c < 2; ++c) img.ch[c].assign(static_cast<size_t>(n_words * kDdrWordBytes), 0);
+    auto one = [&](int64_t j) {
+        const Region& r = *regs[static_cast<size_t>(j / 2)];
+        const int c = static_cast<int>(j % 2);
+        std::vector<uint8_t> out;
+        out.reserve(static_cast<size_t>(r.words[c]) * kDdrWordBytes);
+        pack_region(r, c, out);
+        if (out.size() != size_t{r.words[c]} * kDdrWordBytes) fail("pack_trunk_image: " + r.name + " packed to an unexpected size");
+        std::memcpy(img.ch[c].data() + size_t{r.word_addr} * kDdrWordBytes, out.data(), out.size());
+    };
+    const int64_t nj = static_cast<int64_t>(regs.size()) * 2;
+    if (pool)
+        pool->parallel_for(nj, [&](int64_t b, int64_t e, int) {
+            for (int64_t j = b; j < e; ++j) one(j);
+        });
+    else
+        for (int64_t j = 0; j < nj; ++j) one(j);
+    hash_pieces(img, pool);
+    img.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    return img;
 }
 
 }  // namespace tritfabric::fpga

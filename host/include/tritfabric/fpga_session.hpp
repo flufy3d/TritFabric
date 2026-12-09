@@ -17,11 +17,15 @@
 // MMIO read) and tracks start / min / peak / last (+ an optional CSV temperature log, <= 1 line / s).
 #pragma once
 
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <future>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 
 #include "tritfabric/fpga1768_backend.hpp"
 #include "tritfabric/fpga_image.hpp"
@@ -30,9 +34,15 @@
 
 namespace tritfabric {
 struct Qwen4Model;
+class Qwen4Engine;
 }
 
 namespace tritfabric::fpga {
+
+// WP-3.2 (ADR 0007): default MoE host share of the long-prefill phase: per token the host computes its cold
+// misses + resident experts up to 4 of the 8 (the device's fused-FFN engines and the 12-thread host run experts
+// at about the same rate, ~0.25 TMAC/s; measured optimum K = 4 in reports/m5-prefill-adr0007-g5.md, sweep B)
+inline constexpr int kDefaultPrefillMoeHostShare = 4;
 
 struct FpgaCliOptions {
     enum class Mode : uint8_t { Off, Live, Mock };
@@ -53,6 +63,14 @@ struct FpgaCliOptions {
     bool any_given = false;                    // some --fpga* option was parsed
     double hc_all = -1, hc_down = -1, hc_up = -1;  // --fpga-hc-frac sets both HC classes; the specific ones win
     bool split_given = false;  // a --fpga-*-frac / --fpga-bf16-raw option was given (else --fpga-images adopts the image's split)
+    // WP-3.2 (ADR 0007) phase-level DDR4 residency for long prefills
+    enum class Prefill : uint8_t { Default, Off, Auto, On };
+    Prefill prefill = Prefill::Default;        // --fpga-prefill off|auto|on (--fpga-prefill-auto); Default = auto iff the
+                                               // image carries a prefill record, else off
+    int prefill_min = 4096;                    // --fpga-prefill-min N: auto switches for prefill calls of >= N tokens
+    double prefill_q4k = -1, prefill_q6k = -1; // --fpga-prefill-q4k-frac / --fpga-prefill-q6k-frac (default: the image's
+                                               // prefill split, else 1.0 / 1.0 = ADR 0007)
+    int prefill_moe_host_share = -1;           // --fpga-prefill-moe-host-share K (default kDefaultPrefillMoeHostShare)
     bool active() const { return mode != Mode::Off; }
     void resolve();  // folds hc_all / hc_down / hc_up into split (call after parsing)
 };
@@ -100,7 +118,23 @@ public:
     accel::AcceleratorBackend* accel() { return be_.get(); }
     Fpga1768Backend& backend() { return *be_; }
     FpgaTransport& transport() { return *t_; }
-    const DdrMap& map() const { return map_; }
+    const DdrMap& map() const { return maps_.decode; }  // the decode map (with --fpga-prefill: the decode half of the phase pair)
+
+    // ---- WP-3.2 (ADR 0007) phase-level residency ----
+    enum class Phase : uint8_t { Decode = 0, Prefill = 1 };
+    bool prefill_enabled() const { return pf_enabled_; }
+    // true when a prefill call of n tokens should run on the prefill map (auto: n >= --fpga-prefill-min; on: n >= 2)
+    bool want_prefill(int64_t n_tokens) const;
+    Phase phase() const { return phase_; }
+    // Switches the DDR4 trunk residency to phase p (no-op when already there): backend switch_map from the
+    // RAM trunk image, per-phase MoE host share, engine row re-plan. Prints one "[fpga] phase ..." line.
+    SwitchReport enter(Phase p, Qwen4Engine& eng);
+    const std::vector<SwitchReport>& switches() const { return switches_; }
+    const DdrMap& prefill_map() const { return maps_.prefill; }
+    uint32_t switch_words() const { return maps_.expert_base; }
+    uint64_t trunk_image_bytes() const { return img_dec_.bytes() + img_pf_.bytes(); }  // (decode part once loaded)
+    const TrunkImage& prefill_trunk_image() const { return img_pf_; }
+    int moe_host_share(Phase p) const { return p == Phase::Prefill ? pf_moe_share_ : o_.moe_host_share; }
     const UploadReport& upload() const { return up_; }
     const FpgaCliOptions& options() const { return o_; }
     double clk_hz() const { return clk_hz_; }
@@ -116,6 +150,10 @@ public:
     void print_classes(const char* what, const FpgaWindow& a, const FpgaWindow& b, double n_tokens) const;
 
     double sample_temp(int64_t tokens = -1);
+    // WP-3.2: samples BAR0 TEMP once per period on a helper thread (live board only) while a long prefill
+    // runs on the calling thread (one IOCTL per second, off the hot path); stop_ joins it.
+    void start_temp_sampler(int period_ms = 1000);
+    void stop_temp_sampler();
     double temp_start() const { return temp_start_; }
     double temp_min() const { return temp_min_; }
     double temp_peak() const { return temp_peak_; }
@@ -127,7 +165,14 @@ private:
     std::unique_ptr<FpgaTransport> t_;
     std::unique_ptr<Fpga1768Backend> be_;
     HotnessData hot_;
-    DdrMap map_;
+    PhaseMaps maps_;  // decode map (+ prefill partner when pf_enabled_)
+    bool pf_enabled_ = false;
+    Phase phase_ = Phase::Decode;
+    int pf_moe_share_ = kDefaultPrefillMoeHostShare;
+    TrunkImage img_dec_, img_pf_;  // RAM-resident words [0, expert_base) (+ whole decode pieces) of both maps
+    std::future<TrunkImage> img_dec_future_;  // decode image read on a helper thread (joined at the first switch back)
+    const TrunkImage& decode_image();
+    std::vector<SwitchReport> switches_;
     ImageSignature sig_;
     UploadReport up_;
     double clk_hz_ = 0;
@@ -137,6 +182,12 @@ private:
     uint64_t temp_n_ = 0;
     std::FILE* temp_log_ = nullptr;
     int64_t t0_qpc_ = 0, last_log_qpc_ = 0;
+    void record_temp(double t, int64_t tokens);  // under temp_mu_
+    std::mutex temp_mu_;
+    std::thread temp_thr_;
+    std::mutex temp_cv_mu_;
+    std::condition_variable temp_cv_;
+    bool temp_stop_ = false;
 };
 
 }  // namespace tritfabric::fpga

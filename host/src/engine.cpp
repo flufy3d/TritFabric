@@ -440,31 +440,7 @@ Qwen4Engine::Qwen4Engine(const Qwen4Model& model, const EngineOptions& opt)
     // M5 seam: a device backend plans its row share of every trunk / lm_head matrix once
     if (opt.accel && !opt.accel->is_null()) {
         accel_ = opt.accel;
-        int32_t id = 0;
-        auto reg = [&](const TensorView* t) {
-            if (!t) return;
-            const kern::WeightRef wr = kern::weight_ref(*t);
-            const std::string name(t->name);
-            const accel::RowSplit sp = accel_->plan_rows(name.c_str(), id, t->type, wr.n_out, wr.n_in);
-            const bool host_first = sp.host_begin == 0 && sp.host_end == sp.dev_begin && sp.dev_end == wr.n_out;
-            const bool dev_first = sp.dev_begin == 0 && sp.dev_end == sp.host_begin && sp.host_end == wr.n_out;
-            if (!(host_first || dev_first) || sp.host_begin > sp.host_end || sp.dev_begin > sp.dev_end)
-                throw std::invalid_argument("Qwen4Engine: backend row split of " + name + " does not tile [0, n_out)");
-            splits_[t] = sp;
-            matrix_ids_[t] = id++;
-        };
-        const Qwen4Weights& W = model_.w;
-        for (const LayerWeights& lw : W.layers) {
-            for (const TensorView* t : {lw.hc_attn_down_inject, lw.hc_attn_up, lw.hc_ffn_down_inject, lw.hc_ffn_up,
-                                        lw.ffn_gate_inp, lw.ffn_gate_inp_shexp, lw.ffn_gate_shexp, lw.ffn_up_shexp,
-                                        lw.ffn_down_shexp, lw.attn_qkv_gate, lw.ssm_beta_alpha, lw.ssm_out, lw.attn_q,
-                                        lw.attn_k, lw.attn_v, lw.attn_output, lw.idx_q_proj, lw.idx_k_proj, lw.ple_key,
-                                        lw.ple_value})
-                reg(t);
-        }
-        reg(W.output_hc_down);
-        reg(W.output_hc_up);
-        reg(W.output);
+        register_accel_rows();
         init_moe_offload();
     }
 
@@ -534,6 +510,48 @@ const for32::Matrix* Qwen4Engine::find_for32(const TensorView& w) const {
     return it == for32_mats_.end() ? nullptr : &it->second;
 }
 
+const for32::Matrix* Qwen4Engine::find_for32_rows(const TensorView& w, int64_t r0, int64_t r1) const {
+    const for32::Matrix* fm = find_for32(w);
+    return fm && r0 >= fm->row_base && r1 <= fm->row_base + fm->n_rows ? fm : nullptr;
+}
+
+void Qwen4Engine::register_accel_rows() {
+    int32_t id = 0;
+    auto reg = [&](const TensorView* t) {
+        if (!t) return;
+        const kern::WeightRef wr = kern::weight_ref(*t);
+        const std::string name(t->name);
+        const accel::RowSplit sp = accel_->plan_rows(name.c_str(), id, t->type, wr.n_out, wr.n_in);
+        const bool host_first = sp.host_begin == 0 && sp.host_end == sp.dev_begin && sp.dev_end == wr.n_out;
+        const bool dev_first = sp.dev_begin == 0 && sp.dev_end == sp.host_begin && sp.host_end == wr.n_out;
+        if (!(host_first || dev_first) || sp.host_begin > sp.host_end || sp.dev_begin > sp.dev_end)
+            throw std::invalid_argument("Qwen4Engine: backend row split of " + name + " does not tile [0, n_out)");
+        const auto known = matrix_ids_.find(t);
+        if (known != matrix_ids_.end() && known->second != id)
+            throw std::logic_error("Qwen4Engine: matrix registry order changed (" + name + ")");
+        splits_[t] = sp;
+        matrix_ids_[t] = id++;
+    };
+    const Qwen4Weights& W = model_.w;
+    for (const LayerWeights& lw : W.layers) {
+        for (const TensorView* t : {lw.hc_attn_down_inject, lw.hc_attn_up, lw.hc_ffn_down_inject, lw.hc_ffn_up,
+                                    lw.ffn_gate_inp, lw.ffn_gate_inp_shexp, lw.ffn_gate_shexp, lw.ffn_up_shexp,
+                                    lw.ffn_down_shexp, lw.attn_qkv_gate, lw.ssm_beta_alpha, lw.ssm_out, lw.attn_q,
+                                    lw.attn_k, lw.attn_v, lw.attn_output, lw.idx_q_proj, lw.idx_k_proj, lw.ple_key,
+                                    lw.ple_value})
+            reg(t);
+    }
+    reg(W.output_hc_down);
+    reg(W.output_hc_up);
+    reg(W.output);
+}
+
+void Qwen4Engine::replan_accel() {
+    if (!accel_) return;
+    if (verify_pending()) throw std::logic_error("Qwen4Engine::replan_accel: a verify batch is pending");
+    register_accel_rows();
+}
+
 template <class F>
 void Qwen4Engine::par_tokens(int T, F&& fn) {
     if (T == 1) {
@@ -600,7 +618,7 @@ void Qwen4Engine::add_matrix(Group& g, const TensorView& w, const trunk::Acts& a
         }
     }
     trunk::Job j = trunk::make_job(wr, &a, y, ldy, hb, he);
-    if (const for32::Matrix* fm = find_for32(w)) {
+    if (const for32::Matrix* fm = find_for32_rows(w, hb, he)) {
         j.sub[0].for32 = fm;
         j.sub[0].for32_row0 = 0;
     }
@@ -619,7 +637,7 @@ void Qwen4Engine::add_streams(Group& g, const TensorView& w, const trunk::Acts& 
     }
     trunk::Job j = trunk::make_job(wr, &a, y, ldy, 0, per);
     j.n_sub = n_streams;
-    const for32::Matrix* fm = find_for32(w);
+    const for32::Matrix* fm = find_for32_rows(w, 0, wr.n_out);
     for (int s = 0; s < n_streams; ++s)
         j.sub[s] = {static_cast<const uint8_t*>(wr.data) + static_cast<size_t>(s * per) * wr.row_bytes, y + s * per,
                     fm, s * per};
@@ -641,9 +659,9 @@ void Qwen4Engine::add_pair(Group& g, const TensorView& w0, float* y0, const Tens
     }
     trunk::Job j = trunk::make_job(r0, &a, y0, ldy);
     j.n_sub = 2;
-    j.sub[0].for32 = find_for32(w0);
+    j.sub[0].for32 = find_for32_rows(w0, 0, r0.n_out);
     j.sub[0].for32_row0 = 0;
-    j.sub[1] = {static_cast<const uint8_t*>(r1.data), y1, find_for32(w1), 0};
+    j.sub[1] = {static_cast<const uint8_t*>(r1.data), y1, find_for32_rows(w1, 0, r1.n_out), 0};
     j.epi_tag = epi_tag;
     g.jobs[g.n_jobs++] = j;
 }
@@ -1676,12 +1694,18 @@ void Qwen4Engine::ffn_layer(int T, int il, const OracleHook* hook) {
         emit(hook, name, b.wts, NEU, NEU, T, cur_pos0_);
     }
 
+    // WP-3.2: with the device computing hot experts of a multi-token chunk, the shared-expert down GEMM
+    // runs on the host inside the device window (before the MoE join) instead of after it
+    const bool shexp_overlap = moe_offload_ && T > 1 && !decode_numerics_;
     {
         TF_PROF(prof_, moe_ptq1);
         // routed experts (moe_ptq1.cpp): FWHT-512 + Q8_0 input, Xbyak PTQ1_0 gate/up + SwiGLU,
         // FWHT-512 + Q8_0 activation, down, router-weighted sum -> b.moe. T == 1 is one dispatch;
         // T > 1 decodes every used expert once for all of its tokens.
-        routed_moe(T, il);
+        if (shexp_overlap)
+            routed_moe_overlap(T, il);
+        else
+            routed_moe(T, il);
         // every used expert's gate, up and down slices are streamed once per chunk
         if (prof_) prof_->add_bytes(static_cast<uint64_t>(moe_->last_experts_used()) * moe::kExpertBytes);
     }
@@ -1696,7 +1720,31 @@ void Qwen4Engine::ffn_layer(int T, int il, const OracleHook* hook) {
     }
     // ---- shared-expert down + sigmoid shared gate, fused: blk = moe + down * sigmoid(gate) and the
     //      residual combine of the FFN, per chunk of output rows
-    {
+    const auto shexp_out = [&](int64_t r0, int64_t r1) {
+        for (int t = 0; t < T; ++t) {
+            const __m256 gv = _mm256_set1_ps(b.shg[t]);
+            const float* m = b.moe + static_cast<size_t>(t) * E;
+            const float* d = b.sdown + static_cast<size_t>(t) * E;
+            float* o = b.blk + static_cast<size_t>(t) * E;
+            int64_t i = r0;
+            for (; i + 8 <= r1; i += 8)  // sh = d * g; o = m + sh (two roundings)
+                _mm256_storeu_ps(o + i, _mm256_add_ps(_mm256_loadu_ps(m + i), _mm256_mul_ps(_mm256_loadu_ps(d + i), gv)));
+            for (; i < r1; ++i) {
+                const float sh = d[i] * b.shg[t];
+                o[i] = m[i] + sh;
+            }
+        }
+        combine_rows(T, b.blk, r0, r1);
+    };
+    if (shexp_overlap) {
+        // the down rows are final (computed during the device window): same epilogue, element for element
+        TF_PROF(prof_, moe_shexp);
+        for (int t = 0; t < T; ++t) b.shg[t] = kern::sigmoid_scalar(b.sgate[t]);
+        constexpr int64_t kStep = 64;
+        pool_.parallel_for((E + kStep - 1) / kStep, [&](int64_t c0, int64_t c1, int) {
+            for (int64_t c = c0; c < c1; ++c) shexp_out(c * kStep, std::min<int64_t>(E, (c + 1) * kStep));
+        });
+    } else {
         TF_PROF(prof_, moe_shexp);
         for (int t = 0; t < T; ++t) b.shg[t] = kern::sigmoid_scalar(b.sgate[t]);
         const trunk::Acts a = prepare(b.sact, FS, FS, T, trunk::act_need(lw.ffn_down_shexp->type));
@@ -1704,22 +1752,7 @@ void Qwen4Engine::ffn_layer(int T, int il, const OracleHook* hook) {
         add_matrix(g, *lw.ffn_down_shexp, a, b.sdown, E, kEpiShexpOut);
         set_epi_rows(g, kEpiShexpOut, E);
         if (prof_) prof_->add_bytes(group_bytes(g));
-        run_group(g, [&](int, int64_t r0, int64_t r1, int) {
-            for (int t = 0; t < T; ++t) {
-                const __m256 gv = _mm256_set1_ps(b.shg[t]);
-                const float* m = b.moe + static_cast<size_t>(t) * E;
-                const float* d = b.sdown + static_cast<size_t>(t) * E;
-                float* o = b.blk + static_cast<size_t>(t) * E;
-                int64_t i = r0;
-                for (; i + 8 <= r1; i += 8)  // sh = d * g; o = m + sh (two roundings)
-                    _mm256_storeu_ps(o + i, _mm256_add_ps(_mm256_loadu_ps(m + i), _mm256_mul_ps(_mm256_loadu_ps(d + i), gv)));
-                for (; i < r1; ++i) {
-                    const float sh = d[i] * b.shg[t];
-                    o[i] = m[i] + sh;
-                }
-            }
-            combine_rows(T, b.blk, r0, r1);
-        });
+        run_group(g, [&](int, int64_t r0, int64_t r1, int) { shexp_out(r0, r1); });
     }
     if (hook) {
         std::snprintf(name, sizeof(name), "ffn_out-%d", il);
@@ -1752,6 +1785,33 @@ void Qwen4Engine::routed_moe(int T, int il) {
     } join{accel_};
     moe_->forward_split(pool_, es, T, b.mixed, E, b.sel, b.wts, moe_on_dev_.data(), n_dev > 0 ? &Join::run : nullptr,
                         &join, moe_dev_out_.data(), b.moe, E);
+}
+
+// WP-3.2 (ADR 0007 prefill overlap): routed_moe() whose join first computes the shared-expert down GEMM
+// (b.sact -> b.sdown, host rows; no epilogue) while the device still runs the chunk's hot experts. Same
+// arithmetic as the fused path in ffn_layer (the epilogue runs afterwards over the whole row range).
+void Qwen4Engine::routed_moe_overlap(int T, int il) {
+    Buffers& b = *b_;
+    const LayerWeights& lw = model_.w.layers[static_cast<size_t>(il)];
+    const moe::ExpertSet& es = experts_[static_cast<size_t>(il)];
+    const int n_dev = accel_->submit_moe_hot_experts(il, T, b.mixed, E, b.sel, moe_on_dev_.data(), moe_dev_out_.data());
+    struct Join {
+        Qwen4Engine* eng;
+        const LayerWeights* lw;
+        int T;
+        int n_dev;
+        static void run(void* u) {
+            Join& j = *static_cast<Join*>(u);
+            Buffers& bb = *j.eng->b_;
+            const trunk::Acts a = j.eng->prepare(bb.sact, FS, FS, j.T, trunk::act_need(j.lw->ffn_down_shexp->type));
+            Group g;
+            j.eng->add_matrix(g, *j.lw->ffn_down_shexp, a, bb.sdown, E);
+            if (j.eng->prof_) j.eng->prof_->add_bytes(j.eng->group_bytes(g));
+            j.eng->run_group(g);  // host-only group (the shared expert has no device rows in any map)
+            if (j.n_dev > 0) j.eng->accel_->wait_moe_hot_experts();
+        }
+    } join{this, &lw, T, n_dev};
+    moe_->forward_split(pool_, es, T, b.mixed, E, b.sel, b.wts, moe_on_dev_.data(), &Join::run, &join, moe_dev_out_.data(), b.moe, E);
 }
 
 // ---------------------------------------------------------------------------

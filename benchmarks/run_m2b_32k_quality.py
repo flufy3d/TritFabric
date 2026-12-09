@@ -15,6 +15,12 @@ Stages (run in this order; every stage is resumable and skips work whose result 
   crosscheck  4k RULER prompt, full prefill + greedy answer on llama.cpp AND tritfabric, text compared
   baseline    3 reps (alternating order) of llama.cpp vs tritfabric at short / ctx4k / ctx8k, n=64
   report      print the markdown tables used in reports/m2b-32k-quality-g2b.md
+  compare     WP-3.2: per-item pairing of this --out run against --ref (default: the M2b host run)
+
+WP-3.2 (Gate G5 on the live FPGA 1768): ``--out runs/m5-prefill/quality`` writes a separate result tree
+(the prompts / manifest of the M2b build are copied, never regenerated), ``--tf-exe`` picks the binary,
+``--tf-extra "--fpga --fpga-images DIR ..."`` is appended to every tritfabric command, ``--tf-threads N``
+sets the decode threads (prefill stays 12). ``compare --ref runs/m2b-quality`` prints the paired table.
 
 Pre-registered protocol (fixed before any 32k run):
   * Chat framing = the GGUF's own Jinja template rendered by hand (system turn, user turn,
@@ -43,6 +49,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "runs" / "m2b-quality"
+M2B_OUT = OUT           # the M2b build (prompts, manifest, host results)
+TF_EXTRA: list[str] = []  # WP-3.2: extra tritfabric arguments (e.g. --fpga --fpga-images DIR)
+TF_THREADS = "6"        # decode threads of the quality / decode32k runs
 MODEL = ROOT / "models" / "qwen4-ternary" / "AitherZeal-35B-v2-PTQ1_0-MoTE.gguf"
 TF_EXE = ROOT / "host" / "build" / "pgo-use" / "tritfabric.exe"
 LLAMA_BIN = Path(r"E:\Projects\llama.cpp\build-tf-qsa\bin")
@@ -477,7 +486,21 @@ def run_logged(cmd: list[str], log_stem: Path) -> dict:
 
 
 def tf_cmd(*args: str) -> list[str]:
-    return [str(TF_EXE), "--model", str(MODEL), "--priority", "high", *args]
+    return [str(TF_EXE), "--model", str(MODEL), "--priority", "high", *args, *TF_EXTRA]
+
+
+def ensure_prompts(sdir: Path, spec: dict) -> None:
+    """WP-3.2: a separate --out tree reuses the M2b prompt files byte for byte (never re-tokenized)."""
+    src = M2B_OUT / spec["name"]
+    if sdir == src:
+        return
+    sdir.mkdir(parents=True, exist_ok=True)
+    names = ["prefix.txt"] + [f"{q['id']}{ext}" for q in spec["queries"] for ext in (".txt", ".full.txt")]
+    for n in names:
+        if not (sdir / n).exists():
+            (sdir / n).write_bytes((src / n).read_bytes())
+    if not (OUT / "manifest.json").exists() and (M2B_OUT / "manifest.json").exists():
+        (OUT / "manifest.json").write_bytes((M2B_OUT / "manifest.json").read_bytes())
 
 
 def parse_tf(out: str) -> dict:
@@ -485,21 +508,30 @@ def parse_tf(out: str) -> dict:
     m = re.search(r"\[tritfabric\] prefill: (\d+) tokens in ([\d.]+) ms = ([\d.]+) tok/s", out)
     if m:
         d.update(prefill_tokens=int(m[1]), prefill_ms=float(m[2]), prefill_tps=float(m[3]))
+    m = re.search(r"prefill incl\. ADR 0007 phase switches: (\d+) tokens in ([\d.]+) ms = ([\d.]+) tok/s "
+                  r"\(switch in ([\d.]+) ms \+ out ([\d.]+) ms\), peak RSS (\d+) MiB", out)
+    if m:
+        d.update(prefill_incl_switch_ms=float(m[2]), prefill_incl_switch_tps=float(m[3]), switch_in_ms=float(m[4]),
+                 switch_out_ms=float(m[5]), prefill_peak_rss_mib=int(m[6]))
+    m = re.search(r"\[fpga\] die temperature over the run: start ([\d.]+) C, min ([\d.]+) C, peak ([\d.]+) C", out)
+    if m:
+        d.update(temp_start_c=float(m[1]), temp_peak_c=float(m[3]))
     m = re.search(r"snapshot saved: \S+, (\d+) tokens, ([\d.]+) MB in ([\d.]+) ms", out)
     if m:
         d.update(snap_tokens=int(m[1]), snap_mb=float(m[2]), snap_save_ms=float(m[3]))
     m = re.search(r"snapshot loaded: \S+, (\d+) tokens, ([\d.]+) MB in ([\d.]+) ms", out)
     if m:
         d.update(snap_tokens=int(m[1]), snap_mb=float(m[2]), snap_load_ms=float(m[3]))
-    m = re.search(r"\n\n\[tritfabric\] decode: (\d+) tokens in ([\d.]+) ms = ([\d.]+) tok/s, ([\d.]+) GB/token, "
+    # WP-3.1b+ CLI: "GB/token on the host"; WP-3.2: [fpga] prefill telemetry lines precede the generated text
+    m = re.search(r"\n\n\[tritfabric\] decode: (\d+) tokens in ([\d.]+) ms = ([\d.]+) tok/s, ([\d.]+) GB/token(?: on the host)?, "
                   r"peak RSS (\d+) MiB( \(stopped at EOG\))?", out)
     if m:
         d.update(gen_tokens=int(m[1]), decode_ms=float(m[2]), decode_tps=float(m[3]), gb_per_tok=float(m[4]),
                  tf_peak_rss_mib=int(m[5]), stopped_eog=bool(m[6]))
         head = out[:m.start()]
         last = max(head.rfind("[tritfabric] prefill:"), head.rfind("[tritfabric] snapshot"),
-                   head.rfind("[tritfabric] model"))
-        nl = head.find("\n", last)
+                   head.rfind("[tritfabric] model"), head.rfind("\n[fpga]"), head.rfind("\n[tritfabric]"))
+        nl = head.find("\n", last + 1)
         d["text"] = head[nl + 2:] if nl >= 0 else ""   # CLI prints "\n" before the first generated piece
     return d
 
@@ -644,10 +676,11 @@ def stage_quality(args) -> None:
         sdir = OUT / spec["name"]
         snap = sdir / f"{spec['name']}.tfss"
         res_p = sdir / "prefill.json"
+        ensure_prompts(sdir, spec)
         if not load_json(res_p) or not snap.exists():
             print(f"[quality] {key}: prefill + snapshot save", flush=True)
             r = run_logged(tf_cmd("--prompt-file", str(sdir / "prefix.txt"), "--special", "--n-ctx", str(N_CTX_32K),
-                                  "--n-gen", "0", "--threads", "6", "--threads-prefill", "12",
+                                  "--n-gen", "0", "--threads", TF_THREADS, "--threads-prefill", "12",
                                   "--snapshot-save", str(snap)), sdir / "prefill")
             r.update(parse_tf(r["stdout"]))
             write(res_p, json.dumps(r, indent=2))
@@ -658,7 +691,7 @@ def stage_quality(args) -> None:
             print(f"[quality] {key}: {q['id']}", flush=True)
             r = run_logged(tf_cmd("--snapshot-load", str(snap), "--prompt-file", str(sdir / f"{q['id']}.txt"),
                                   "--special", "--n-ctx", str(N_CTX_32K), "--n-gen", str(N_GEN_QUALITY),
-                                  "--threads", "6", "--threads-prefill", "12"), sdir / q["id"])
+                                  "--threads", TF_THREADS, "--threads-prefill", "12"), sdir / q["id"])
             r.update(parse_tf(r["stdout"]))
             r["score"] = score(q, r.get("text", ""))
             write(qp, json.dumps(r, indent=2))
@@ -673,7 +706,7 @@ def stage_decode32k(args) -> None:
         if load_json(p):
             continue
         r = run_logged(tf_cmd("--snapshot-load", str(sdir / f"{spec['name']}.tfss"), "--n-ctx", str(N_CTX_32K),
-                              "--n-gen", "64", "--no-stop", "--quiet", "--threads", "6"), sdir / "decode64")
+                              "--n-gen", "64", "--no-stop", "--quiet", "--threads", TF_THREADS), sdir / "decode64")
         r.update(parse_tf(r["stdout"]))
         write(p, json.dumps(r, indent=2))
         print(f"[decode32k] {key}: {r.get('decode_tps')} tok/s", flush=True)
@@ -874,13 +907,55 @@ def stage_report(args) -> None:
         print(json.dumps(man, indent=1)[:6000])
 
 
+def stage_compare(args) -> None:
+    """WP-3.2: per-item pairing of this run (--out) with a reference run (--ref, default the M2b host run)."""
+    ref = Path(args.ref) if args.ref else M2B_OUT
+    print(f"## Paired quality: {OUT.relative_to(ROOT)} vs {ref.relative_to(ROOT) if ref.is_relative_to(ROOT) else ref}\n")
+    print("| Item | Kind | Reference | This run | Same verdict | This run's final answer | gen tok | decode tok/s |")
+    print("|---|---|---|---|---|---|---:|---:|")
+    tot = {"ref": 0, "run": 0, "n": 0}
+    for key in args.suites:
+        spec = SUITES[key]
+        for q in spec["queries"]:
+            a = load_json(ref / spec["name"] / f"{q['id']}.json")
+            b = load_json(OUT / spec["name"] / f"{q['id']}.json")
+            if not a or not b:
+                continue
+            sa, sb = a["score"], b["score"]
+            tot["ref"] += sa["correct"]
+            tot["run"] += sb["correct"]
+            tot["n"] += sb["total"]
+            print(f"| {q['id']} | {q['kind']} | {sa['correct']}/{sa['total']} | {sb['correct']}/{sb['total']} | "
+                  f"{'yes' if sa['pass'] == sb['pass'] else 'NO'} | `{sb['answer']}` | {b.get('gen_tokens')} | {b.get('decode_tps')} |")
+    print(f"\nitems correct: reference {tot['ref']}/{tot['n']}, this run {tot['run']}/{tot['n']}")
+    for key in args.suites:
+        spec = SUITES[key]
+        pf = load_json(OUT / spec["name"] / "prefill.json") or {}
+        print(f"{key} prefill: {pf.get('prefill_tokens')} tok in {pf.get('prefill_ms')} ms = {pf.get('prefill_tps')} tok/s; "
+              f"incl. ADR 0007 switches {pf.get('prefill_incl_switch_ms')} ms (in {pf.get('switch_in_ms')} + out "
+              f"{pf.get('switch_out_ms')} ms); peak RSS {pf.get('prefill_peak_rss_mib')} MiB, peak WS {pf.get('peak_ws_mib')} MiB")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("stage", choices=["build", "quality", "decode32k", "crosscheck", "baseline", "rescore", "diagnose", "report", "all"])
+    ap.add_argument("stage", choices=["build", "quality", "decode32k", "crosscheck", "baseline", "rescore", "diagnose", "report",
+                                      "compare", "all"])
     ap.add_argument("--suites", nargs="+", default=["A", "B", "C"], choices=["A", "B", "C"])
     ap.add_argument("--contexts", nargs="+", default=list(BASE_PROMPTS), choices=list(BASE_PROMPTS))
     ap.add_argument("--reps", type=int, default=3)
+    ap.add_argument("--out", default=None, help="WP-3.2: result tree (default runs/m2b-quality)")
+    ap.add_argument("--tf-exe", default=None, help="WP-3.2: tritfabric.exe to run (default host/build/pgo-use)")
+    ap.add_argument("--tf-extra", default="", help="WP-3.2: extra tritfabric arguments, e.g. \"--fpga --fpga-images DIR\"")
+    ap.add_argument("--tf-threads", default="6", help="WP-3.2: decode threads of the quality runs (prefill stays 12)")
+    ap.add_argument("--ref", default=None, help="WP-3.2 compare: reference result tree (default runs/m2b-quality)")
     args = ap.parse_args()
+    global OUT, TF_EXE, TF_EXTRA, TF_THREADS
+    if args.out:
+        OUT = (ROOT / args.out) if not Path(args.out).is_absolute() else Path(args.out)
+    if args.tf_exe:
+        TF_EXE = (ROOT / args.tf_exe) if not Path(args.tf_exe).is_absolute() else Path(args.tf_exe)
+    TF_EXTRA = args.tf_extra.split()
+    TF_THREADS = str(args.tf_threads)
     OUT.mkdir(parents=True, exist_ok=True)
     stages = ["build", "quality", "decode32k", "crosscheck", "baseline", "report"] if args.stage == "all" else [args.stage]
     for st in stages:

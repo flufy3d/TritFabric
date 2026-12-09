@@ -45,7 +45,7 @@
 | **M2b Qwen4 基线与 Profile** | Qwen4 全量校验、`llama.cpp` 主分支（`104431274`）、BF16 熵（26.5–31.8%）、40 层专家热度（55% 覆盖 89.5–93.0%）、3 次重复中位数与 32k 质量筛查 | ✅ **G2b 通过（含记录豁免，2026-12-07）**：检索 10/10 全过（RULER 7/7、NoLiMa 3/3）；Multi-Hop C-Q1 0/1 已在 220-tok 短上下文双引擎复现为 1.75 bpw 原模型算术组合局限，已记入 §4 已知局限 |
 | **M3 自研 Host 引擎（C++20/Clang）** | `host/` 独立 Qwen4 引擎（Clang 23.1.7 ThinLTO+PGO、Xbyak v7.46、紧凑 `kv_rows` GQA-8 FA、并行 QSA、Prefix Snapshot、无损 N-gram `B=4` 投机、独立 BPE CLI） | ✅ **G3 全部通过（2026-12-07）**：64k `B=1` **14.42 tok/s（12T）/ 12.93 tok/s（6T）**（2.52 GB/tok）、非矩阵乘地板 **7.03 / 9.65 ms**、gap **0.18 ms**、峰值 RAM **8.04 GiB**、`rel L2 = 0.0` 全链路 bit-exact（见 `reports/m3-host-engine-g3.md`） |
 | **M4 FPGA 单一矩阵核心 RTL** | Arria 10 双格式矩阵核心（ALM `PTQ1_0`+FWHT-512 + DSP `Q4_K/Q6_K/BF16` 无损指数解码、`B=1..64`、72-bit DDR4 调度） | ✅ **G4 通过（实板，2026-12-09，3/3 次重复）**：`tf_shell.sof`（SHA-256 `BBB61CDD…17EB4F`）@ 175 MHz；DDR4 持续读 **36.47 GB/s**（`lm_head` 198.9 MiB，EMIF 峰值 95%；4/4 门控向量 33.6–36.5 GB/s，`DDR_RD` 计数器实测）；78/78 golden 向量 `relL2(exact) = 0`（与 RTL DSP 模型比特精确），对 M3 max `relL2` **7.9e-7**；`OP_NOP` 中位 **2.70 µs**；双通道 60 MiB 回环 bit-exact 7.08/7.10 GB/s；时序收敛（WP-2.2b）；芯片 50.4–51.7 °C（短时负载，长时满载浸泡待 M5 前补测）（见 `reports/m4-gate-g4-onboard.md`） |
-| **M5 异构集成（Host + 1768）** | 50/50 Trunk/`lm_head` TP + 55% 热点专家 Hit/Miss 并发 + 轮询 PCIe ring + `B=4` 投机 + `B=32..256` 冷 Prefill | **G5**：64k `B=1` ≥ **16 tok/s**（目标 17.5–19）；`B=4` 投机 ≥ **28 tok/s**；32k 冷 Prefill ≤ **3 min**；PCIe 同步 < 2 ms/step；质量与 oracle 一致。🔶 **WP-3.1b 实板（2026-12-09）：Decode 侧全部通过** — 软件重平衡后 64k `B=1` **20.85 tok/s**（12T，3/3；冻结 50/50 仅 12.27，Host 独立 15.37）、PCIe 同步 **1.42 ms/step**、64k `B=4` 投机 **30.35 tok/s**（64,584-token 复读型前缀，100% 接受；普通文本无增益）、投机逐 token/逐 logits 比特无损、质量 teacher-forced ΔNLL +0.0012（95% CI 含 0）；**32k 冷 Prefill 门留待 WP-3.2**（见 `reports/m5-live-heterogeneous.md`） |
+| **M5 异构集成（Host + 1768）** | 50/50 Trunk/`lm_head` TP + 55% 热点专家 Hit/Miss 并发 + 轮询 PCIe ring + `B=4` 投机 + `B=32..256` 冷 Prefill | **G5**：64k `B=1` ≥ **16 tok/s**（目标 17.5–19）；`B=4` 投机 ≥ **28 tok/s**；32k 冷 Prefill ≤ **3 min**；PCIe 同步 < 2 ms/step；质量与 oracle 一致。🔶 **WP-3.1b 实板（2026-12-09）：Decode 侧全部通过** — 软件重平衡后 64k `B=1` **20.85 tok/s**（12T，3/3；冻结 50/50 仅 12.27，Host 独立 15.37）、PCIe 同步 **1.42 ms/step**、64k `B=4` 投机 **30.35 tok/s**（64,584-token 复读型前缀，100% 接受；普通文本无增益）、投机逐 token/逐 logits 比特无损、质量 teacher-forced ΔNLL +0.0012（95% CI 含 0）（见 `reports/m5-live-heterogeneous.md`）。🔶 **WP-3.2 实板（2026-12-09，ADR 0007 accepted）**：阶段级 Prefill 驻留切换 0.06–0.15 s/向、实板 == DSP 模型比特一致、32k RULER/NoLiMa **10/10**（质量门通过）；**32k 冷 Prefill 7.21 min（Exact）/ 6.77 min（fast-math），64k 14.4 min — 未达 ≤ 3 / 6 min 门**（Host 独立 9.85 / 19.7 min；纯 Host 算子地板 3.56 / 7.3 min，见 `reports/m5-prefill-adr0007-g5.md`） |
 | **M6 128k 扩展与硬化** | 128k Q8 KV（1.40 GiB）、prefix snapshot、一键复现、CI 与完整报告 | **G6**：128k 质量与速度建档；一键复现通过 |
 
 ## 3. 各阶段详细任务与门
@@ -135,6 +135,16 @@
 - **构建**：`release` / 重训 PGO 后 `pgo-use` 均 64/64 **0 warnings**。
 - **遗留 → WP-3.2**：32k/64k 冷 Prefill 门；decode 图下 Prefill 反而变慢（`hot_code` 4,476 tok：FPGA 18.9 vs Host 56.3 tok/s，BF16 引擎 `B>1` 逐 token 串行）→ 建议将 ADR 0007 阶段级 Prefill 驻留图转为 accepted，并在 Prefill 关闭 MoE Host 分担。
 
+**WP-3.2 状态（2026-12-09，实板，ADR 0007 → accepted，0 RTL / ABI 1.0 改动；`reports/m5-prefill-adr0007-g5.md`）：**
+- **阶段级驻留**：`plan_phase_maps` 将 decode 图与长 Prefill 图（仅 K-quant Trunk 上板，BF16 / F32 / `lm_head` 全在 Host）成对规划、**共用一块热点专家区**（`expert_base = max(两图 Trunk 末端)`）；默认 Prefill 份额 q4k 0.48 / q6k 0.45 时 decode 图（哈希、5,860 专家槽、镜像）完全不变。切换 = 清 `MAP_HASH` → 从 Host RAM Trunk 镜像经双 bank 暂存 `OP_DMA_H2D_DDR` → 抽样 D2H 回读 XXH64 → 置 `MAP_HASH` → 引擎重规划行切分：实测**入 Prefill 370.1 MiB 0.06–0.11 s（中位 0.065 s）、回 Decode 744.2 MiB 0.12–0.15 s（中位 0.119 s）**（3.5–6.8 GB/s），每个长 prompt 往返 ~0.22 s；Host RAM 驻留 1,114 MiB（3.4%）；`fpga_pack_weights --prefill / --prefill-only` 打包配套镜像。
+- **正确性**：mock（M3 数值）Prefill 图 → 切换 → Decode 与纯 Host 引擎**逐比特一致**（CTest `fpga1768_phase_switch`）；实板 == RTL DSP 模型 mock：`short` 全流程 **64/64**、`p1k`（3 个 512-token 满块，默认图）**16/16** token / logits 行比特一致；`hot_code` Prefill 图 → 切回 → 解码与新进程从快照解码（仅 decode 图）**32/32 比特一致** → 无残留状态 / DDR 踩踏。
+- **实测调优**：175 MHz 下设备 K-quant（0.164 TMAC/s）与 MoE 融合 FFN（~0.25）同 12T Host 基本等速 → ADR 原案 100% K-quant 上板反而最慢；均衡行切分 q4k 0.48 / q6k 0.45 + Prefill MoE Host 分担 K=4 最优（`hot_code` 76.7 tok/s vs Host 56.1，`fpga_wait` 0.085 ms/tok）。
+- **G5 32k 冷 Prefill（32,449 tok，3 reps）**：Exact **432.4 s = 7.21 min（75.04 tok/s）**、`--fast-math` **406.3 s = 6.77 min（79.86 tok/s）**，同会话 Host 独立 590.8 s（54.93 tok/s）→ **1.37× / 1.45×**；**≤ 3 min 门未通过**。物理地板：纯 Host 算子（BF16 `hc_gemv` 3.2、QSA FA 1.3、GDN 递推 0.8、router/shexp/misc）**6.58 ms/tok = 3.56 min**（fast-math 3.13 min）即已超门，理想跨算子流水 + 当前设备仍 ≥ 4.8–5.0 min。
+- **64k 冷 Prefill（64,584 tok，1 次实测）**：**864.2 s = 14.4 min（74.73 tok/s）**，M3 Host 19.7 min → 1.37×；≤ 6 min 门未通过（纯 Host 算子地板 7.3 min）。
+- **G5 质量（实板 32k）**：RULER 7/7 + NoLiMa 3/3 = **10/10**，逐项判定与最终答案与 M2b Host 完全一致；Prefill 图 teacher-forced ΔNLL **+0.0003**（95% CI −0.0041 … +0.0048）、argmax 一致 96.97% → **质量门通过**。芯片温度 1 Hz 全程采样：32k 峰值 59.2 °C、64k 58.5 °C。
+- **构建与测试**：`release` 与重训 PGO（新增实板 Prefill 图训练集）后的 `pgo-use` 均 64/64 **0 warnings**；CTest `release` **20/20**（含新增 `fpga1768_phase_switch`）、`pgo-use` 子集 **13/13**；64k `B=1` decode 不变（20.82 / 20.83 tok/s vs 20.85）。
+- **结论 / 下一步**：G5 除 32k/64k 冷 Prefill 时延外全部通过；该时延受 Host 侧 BF16 `hc_*` GEMM、稀疏 FA、递推的 Host 专属工作量约束，需 (a) Host BF16 GEMM 2–3× 提速 + (b) 跨算子 / 微批流水（设备每步 57% 空闲）+ (c) 更快的设备 K-quant / PTQ1_0（RTL，超出本 WP 0-RTL 范围），建议作为 WP-3.3 或据实重定 G5 Prefill 门。
+
 ### M6 — 128k 扩展与工程硬化
 
 - 128k Q8 KV（1.40 GiB）质量与速度验收；
@@ -162,7 +172,10 @@
 
 ---
 
-**当前状态（2026-12-09）：**
+**当前状态（2026-12-09，WP-3.2）：**
+- **阶段 3 WP-3.2（ADR 0007 阶段级 Prefill 驻留 + G5 Prefill / 质量）完成**（见 `reports/m5-prefill-adr0007-g5.md`）：ADR 0007 升级为 accepted 并实板落地（0 RTL / ABI 改动）——decode / prefill 成对 DDR4 图共用热点专家区，切换入 0.06–0.11 s、回 0.12–0.15 s（中位 0.065 / 0.119 s），实板与 DSP 模型 mock 全流程比特一致、切回后无残留状态；实测最优 Prefill 图为均衡切分（q4k 0.48 / q6k 0.45、MoE Host 分担 4），32k 冷 Prefill **7.21 min（Exact）/ 6.77 min（fast-math）**（Host 独立 9.85 min），64k **14.4 min**——**G5 的 32k ≤ 3 min / 64k ≤ 6 min 未达**，瓶颈为 Host 专属算子地板（32k 3.56 min）；**G5 质量门（实板 32k RULER 7/7 + NoLiMa 3/3）通过**。G5 其余各项（Decode / 投机 / PCIe / 质量）均已通过。
+
+**此前状态（2026-12-09，WP-3.1b）：**
 - **阶段 3 WP-3.1b（M5 实板异构 Decode）完成**（见 `reports/m5-live-heterogeneous.md`）：Host i7-5820K + FPGA 1768 端到端实板运行，预打包镜像 / 驻留校验启动 0.06–1.15 s；冻结 50/50 64k `B=1` 12.27 tok/s（FPGA 关键路径）→ 纯软件重平衡（0 RTL）后 **20.85 tok/s**（+36% 于 Host 独立 15.37）；PCIe 同步 1.42 ms/step；64k 复读型前缀 `B=4` 投机 30.35 tok/s（无损）；实板 == RTL DSP 数值模型比特一致，teacher-forced 质量与 oracle 一致；10.5 min 浸泡峰值 64.6 °C。G5 的 Decode / 投机 / PCIe / 质量项已通过，**32k 冷 Prefill 门转入 WP-3.2（ADR 0007）**。
 
 **此前状态（2026-12-07）：**

@@ -146,6 +146,12 @@ public:
     // Fraction of trunk / lm_head rows the host computes (1.0 without a device backend).
     const accel::RowSplit& split_of(const TensorView& w) const;
 
+    // WP-3.2 (ADR 0007): re-reads every matrix's row split from the backend after it switched its DDR4
+    // map (decode <-> long-prefill residency). Call between forward() calls only (no verify batch
+    // pending). Host FOR-32 tables stay as packed at construction; a host slice they do not cover runs
+    // the raw BF16 kernels (bit-identical by the FOR-32 contract).
+    void replan_accel();
+
 private:
     struct Buffers;
     struct Group;
@@ -189,6 +195,8 @@ private:
     void ffn_layer(int T, int il, const OracleHook* hook);
     // routed experts of layer il -> b.moe (host-only, or WP-3.1 Hit/Miss co-execution with the backend)
     void routed_moe(int T, int il);
+    // WP-3.2: same, with the shared-expert down GEMM computed inside the device window (T > 1 offload)
+    void routed_moe_overlap(int T, int il);
     void init_moe_offload();
     void output_head(const float* res_rows, int n_rows, float* logits);
 
@@ -213,6 +221,9 @@ private:
     int32_t cur_pos0_ = 0;          // position of the current chunk's first token
     ProfileStats* prof_ = nullptr;  // active profiler of the current forward() (or nullptr)
     const for32::Matrix* find_for32(const TensorView& w) const;
+    // the FOR-32 table of w only if it holds every row of [r0, r1) (WP-3.2: phase maps change host slices)
+    const for32::Matrix* find_for32_rows(const TensorView& w, int64_t r0, int64_t r1) const;
+    void register_accel_rows();  // plan_rows of every trunk / lm_head matrix (construction, replan_accel)
 
     // M5 seam: nullptr unless a device backend owns rows (NullCpuBackend is dropped here)
     accel::AcceleratorBackend* accel_ = nullptr;

@@ -16,11 +16,19 @@
 //      signature checks (split / map changes rejected), image upload into a fresh mock, BAR0 MAP_HASH
 //      residency check (+ rejected after one corrupted DDR4 word), a corrupted image byte rejected by
 //      the piece XXH64, and the engine on that map with moe_host_share = 4: greedy tokens and logits
-//      bit-identical to the host-only engine.
+//      bit-identical to the host-only engine. WP-3.2: the image directory also carries a prefill phase
+//      image (prefill partner that fits below the decode expert base -> decode map unchanged); manifest
+//      prefill record, file trunk images == live packing, and a prefill -> decode round trip on the mock
+//      after which the decode image is resident again.
+//   7. WP-3.2 ADR 0007 (with --images-dir): the rebalanced decode map + the 100% K-quant prefill map with
+//      a raised shared expert region; corrupted RAM image rejected by the switch read-back (MAP_HASH 0, no
+//      stale device region, recovery); DDR4 == prefill image and expert slots untouched after the switch;
+//      a 64-token chunk on the prefill map and prefill -> switch -> greedy decode on the decode map are
+//      bit-identical to the host-only engine (mock M3 numerics).
 //
 // Usage: test_fpga1768_backend [--model GGUF] [--golden DIR] [--oracle-dir DIR] [--hotness JSON]
 //                              [--threads N] [--n-gen N] [--skip-engine] [--skip-golden]
-//                              [--images-dir DIR] [--variant-only] [--variant-n-gen N]
+//                              [--images-dir DIR] [--variant-only] [--variant-n-gen N] [--phase-only]
 #include <algorithm>
 #include <cmath>
 #include <cstdarg>
@@ -367,14 +375,18 @@ void test_xxh64() {
 struct RefRun {
     std::vector<int32_t> tokens;
     std::vector<std::vector<float>> logits;
+    std::vector<int32_t> p64;  // 64-token prefill chunk
+    std::vector<float> ref64;  // its 64 host-only logits rows
 };
 
 void test_variant(const Qwen4Model& model, const fs::path& model_path, const fs::path& hot_path, const HotnessData& hot,
                   const std::vector<int32_t>& prompt, const RefRun& ref, const EngineOptions& eo, int threads, const fs::path& dir,
                   int n_gen);
+void test_phase(const Qwen4Model& model, const HotnessData& hot, const std::vector<int32_t>& prompt, const RefRun& ref, const EngineOptions& eo,
+                int threads, int n_gen);
 
 void test_engine(const fs::path& model_path, const fs::path& oracle_dir, const fs::path& hot_path, const fs::path& golden,
-                 int threads, int n_gen, const fs::path& images_dir, bool variant_only, int variant_n_gen) {
+                 int threads, int n_gen, const fs::path& images_dir, bool variant_only, int variant_n_gen, bool phase_only) {
     std::printf("[5] Qwen4Engine + Fpga1768Backend(mock): 50/50 trunk / lm_head TP + Hit/Miss MoE\n");
     const json::Value man = json::parse_file(oracle_dir / "manifest.json");
     const std::vector<int32_t> prompt = man.get("prompt_tokens")->ints();
@@ -424,9 +436,15 @@ void test_engine(const fs::path& model_path, const fs::path& oracle_dir, const f
     for (int i = 0; i < n_gen; ++i) same += ref.tokens[static_cast<size_t>(i)] == oracle_gen[static_cast<size_t>(i)];
     check(same == static_cast<size_t>(n_gen), fmt("host-only engine: %zu / %d greedy tokens == oracle (%.2f tok/s incl. prefill)", same, n_gen,
                                                   1000.0 * n_gen / ref.ms));
+    if (phase_only) {  // WP-3.2: the ADR 0007 phase-switch regression alone (no image files)
+        RefRun rr{ref.tokens, ref.logits, p64, ref64};
+        test_phase(model, hot, prompt, rr, eo, threads, std::min(variant_n_gen, n_gen));
+        return;
+    }
     if (!images_dir.empty()) {
-        RefRun rr{ref.tokens, ref.logits};
+        RefRun rr{ref.tokens, ref.logits, p64, ref64};
         test_variant(model, model_path, hot_path, hot, prompt, rr, eo, threads, images_dir, std::min(variant_n_gen, n_gen));
+        test_phase(model, hot, prompt, rr, eo, threads, std::min(variant_n_gen, n_gen));
     }
     if (variant_only) return;
 
@@ -565,14 +583,47 @@ void test_variant(const Qwen4Model& model, const fs::path& model_path, const fs:
     }
     check(rows_ok, "every device region holds device_rows(M, f) rows in lockstep stripes (rebalanced Q6_K: whole 3-row bundles)");
 
+    // WP-3.2 (ADR 0007): a prefill partner whose K-quant trunk fits below this decode map's own expert base
+    // leaves the decode map bit-identical (same hash); the image directory then carries both phases
+    const PhaseMaps pair = plan_phase_maps(model.w, hot, plo, prefill_split(0.5, 0.5));
+    check(pair.decode.hash == map.hash && pair.expert_base == map.expert_base && same_expert_region(pair.decode, pair.prefill) &&
+              pair.prefill.trunk_end <= map.expert_base && verify_ddr_map(pair.prefill).empty(),
+          fmt("phase pair (prefill q4k 0.5 / q6k 0.5): decode map unchanged (0x%016llX), prefill map 0x%016llX trunk end %u <= shared expert base %u",
+              static_cast<unsigned long long>(pair.decode.hash), static_cast<unsigned long long>(pair.prefill.hash), pair.prefill.trunk_end, pair.expert_base));
     const ImageSignature sig = make_image_signature(*model.gguf, model_path, hot_path, map);
-    const ImageWriteReport wr = write_fpga_images(model.w, map, hot, sig, dir, &pool);
+    const ImageWriteReport wr = write_fpga_images(model.w, map, hot, sig, dir, &pool, &pair.prefill);
     check(wr.words_per_ch == map.used_words[0] && wr.n_pieces == (wr.words_per_ch + kImagePieceWords - 1) / kImagePieceWords,
           fmt("images written: 2 x %llu words (%.3f GiB) in %llu pieces, pack %.1f s + writes %.1f s", static_cast<unsigned long long>(wr.words_per_ch),
               static_cast<double>(wr.bytes_total) / (1ull << 30), static_cast<unsigned long long>(wr.n_pieces), wr.pack_seconds, wr.write_seconds));
     const ImageManifest man = read_image_manifest(dir);
     check(image_mismatch(dir, man, sig).empty() && man.sig.map_hash == map.hash && man.ch[0].root == wr.root[0] && man.ch[1].root == wr.root[1],
           "manifest round trip: signature matches, roots match the writer");
+    check(man.prefill.present && man.prefill.map_hash == pair.prefill.hash && man.prefill.ch[0].words == pair.expert_base &&
+              prefill_image_mismatch(dir, man, pair.prefill).empty() && !prefill_image_mismatch(dir, man, pair.decode).empty(),
+          fmt("manifest prefill record: map 0x%016llX, 2 x %llu words in %zu pieces; a different map is rejected",
+              static_cast<unsigned long long>(man.prefill.map_hash), static_cast<unsigned long long>(man.prefill.ch[0].words),
+              man.prefill.ch[0].pieces.size()));
+    const uint64_t pf_words = prefill_switch_words(pair);
+    const TrunkImage pf_file = read_trunk_image(dir / man.prefill.ch[0].file, dir / man.prefill.ch[1].file, pf_words, man.prefill.ch[0].words,
+                                                man.prefill.ch[0].pieces, man.prefill.ch[1].pieces, pair.prefill.hash, &pool);
+    const TrunkImage pf_pack = pack_trunk_image(model.w, pair.prefill, pf_words, &pool);
+    check(pf_words < pair.expert_base && pf_words >= pair.prefill.trunk_end && pf_words % kImagePieceWords == 0 && pf_file.n_words == pf_words &&
+              pf_file.ch[0] == pf_pack.ch[0] && pf_file.ch[1] == pf_pack.ch[1] && pf_file.pieces[0] == pf_pack.pieces[0] &&
+              pf_file.pieces[1] == pf_pack.pieces[1],
+          fmt("prefill trunk image (switch-in range: whole pieces to the trunk end, %llu < %u words): file read (%.2f s) == live packing "
+              "(%.2f s), %.1f MiB, %llu pieces",
+              static_cast<unsigned long long>(pf_words), pair.expert_base, pf_file.seconds, pf_pack.seconds,
+              static_cast<double>(pf_file.bytes()) / 1048576.0, static_cast<unsigned long long>(pf_file.n_pieces())));
+    const TrunkImage dec_file = read_trunk_image(dir / man.ch[0].file, dir / man.ch[1].file, pair.expert_base, man.ch[0].words, man.ch[0].pieces,
+                                                 man.ch[1].pieces, map.hash, &pool);
+    const TrunkImage dec_pack = pack_trunk_image(model.w, map, map.expert_base, &pool);
+    {
+        const size_t nb = size_t{map.expert_base} * kDdrWordBytes;
+        check(dec_file.n_words >= map.expert_base && dec_file.n_words % kImagePieceWords == 0 &&
+                  std::memcmp(dec_file.ch[0].data(), dec_pack.ch[0].data(), nb) == 0 && std::memcmp(dec_file.ch[1].data(), dec_pack.ch[1].data(), nb) == 0,
+              fmt("decode trunk image: %llu words read (whole pieces, manifest-verified) == live packing below the expert base",
+                  static_cast<unsigned long long>(dec_file.n_words)));
+    }
     {
         ImageSignature s2 = sig;
         s2.split[SplitClass::Hc] = 0.30;
@@ -672,6 +723,184 @@ void test_variant(const Qwen4Model& model, const fs::path& model_path, const fs:
     for (int c = 0; c < kDevClasses; ++c) cls_desc += tel.cls[c].descriptors;
     check(cls_desc == tel.tp_descriptors + tel.moe_descriptors && tel.cls[static_cast<int>(SplitClass::F32)].descriptors == 0,
           fmt("per-class telemetry covers all %llu descriptors; no router descriptor (router host-only)", static_cast<unsigned long long>(cls_desc)));
+
+    // WP-3.2: phase round trip on this mock from the image files: prefill map, a 64-token chunk on it, back to
+    // the decode map; the decode image is then resident again (MAP_HASH + read-back incl. expert pieces)
+    {
+        const SwitchReport s1 = be.switch_map(pair.prefill, pf_file, &pool);
+        B.replan_accel();
+        be.set_moe_host_share(2);
+        check(s1.mismatches == 0 && s1.bytes == 2ull * pf_words * kDdrWordBytes && mock.read32(reg::kMapHashLo) == static_cast<uint32_t>(pair.prefill.hash) &&
+                  mock.read32(reg::kMapHashHi) == static_cast<uint32_t>(pair.prefill.hash >> 32),
+              fmt("switch -> prefill (file image): %.1f MiB in %llu H2D descriptors, %llu pieces read back, MAP_HASH = prefill map",
+                  static_cast<double>(s1.bytes) / 1048576.0, static_cast<unsigned long long>(s1.descriptors),
+                  static_cast<unsigned long long>(s1.verified_pieces)));
+        B.reset();
+        const std::span<const float> d64 = B.forward(ref.p64, 0, true);
+        size_t bd = 0;
+        const double r64 = rel_l2(d64, ref.ref64, &bd);
+        check(bd == 0, fmt("prefill map (q4k / q6k 0.5, host BF16 / F32 / lm_head, MoE host share 2): 64-token chunk, 64 logits rows bit-identical "
+                           "to host-only (rel L2 %.3g)", r64));
+        const SwitchReport s2 = be.switch_map(map, dec_file, &pool);
+        B.replan_accel();
+        be.set_moe_host_share(4);
+        UploadReport rr2;
+        const bool res2 = be.resident_matches(man, map, 4, &rr2, &pool);
+        check(s2.mismatches == 0 && res2 && rr2.mismatches == 0,
+              fmt("switch -> decode (file image, %llu words = whole pieces): the decode image is resident again (%llu pieces incl. expert slots "
+                  "read back, 0 mismatches)",
+                  static_cast<unsigned long long>(dec_file.n_words), static_cast<unsigned long long>(rr2.verified_pieces)));
+    }
+}
+
+// ---- 7. WP-3.2 (ADR 0007) phase switch with the expert region raised ------------------------------------
+void test_phase(const Qwen4Model& model, const HotnessData& hot, const std::vector<int32_t>& prompt, const RefRun& ref, const EngineOptions& eo,
+                int threads, int n_gen) {
+    std::printf("[7] WP-3.2 ADR 0007: decode <-> 100%% K-quant prefill map (shared expert region), mock M3 numerics\n");
+    ThreadPoolOptions po;
+    po.n_threads = threads;
+    po.pin_threads = false;
+    ThreadPool pool(po);
+    // the WP-3.1b rebalanced decode split + the ADR 0007 prefill map (whole K-quant trunk on the device)
+    PlanOptions plo;
+    plo.bf16_fmt = PackFmt::BF16_RAW;
+    plo.split[SplitClass::Hc] = 0.28;
+    plo.split[SplitClass::HcUp] = 0.25;
+    plo.split[SplitClass::Q4K] = 0.38;
+    plo.split[SplitClass::Q6K] = 0.47;
+    plo.split[SplitClass::LmHead] = 0.45;
+    plo.split[SplitClass::Bf16] = 0.20;
+    plo.split[SplitClass::F32] = 0.65;
+    plo.pool = &pool;
+    const DdrMap standalone = plan_ddr_map(model.w, hot, plo);
+    const PhaseMaps pm = plan_phase_maps(model.w, hot, plo, prefill_split(1.0, 1.0));
+    bool host_classes = true, kq_all = true;
+    for (const Region& r : pm.prefill.regions) {
+        if (r.kind == RegionKind::LmHead) host_classes = false;
+        if (r.kind != RegionKind::Trunk) continue;
+        if (r.type != GgmlType::Q4_K && r.type != GgmlType::Q6_K) host_classes = false;
+        if (r.fmt == PackFmt::Q4_K && r.split.dev_begin != 0) kq_all = false;                    // Q4_K: every row on the device
+        if (r.fmt == PackFmt::Q6_K && r.split.dev_end - r.split.dev_begin != r.M - r.M % 6) kq_all = false;  // Q6_K: whole 3-row bundles
+    }
+    check(verify_ddr_map(pm.decode).empty() && verify_ddr_map(pm.prefill).empty() && same_expert_region(pm.decode, pm.prefill) &&
+              pm.decode.expert_base == pm.prefill.expert_base && pm.prefill.trunk_end > standalone.expert_base && pm.decode.hash != standalone.hash &&
+              pm.decode.n_slots < standalone.n_slots && pm.decode.trunk_end == standalone.trunk_end,
+          fmt("phase pair: prefill trunk end %u > standalone decode expert base %u -> shared expert base %u, %u slots (standalone %u), both "
+              "maps valid, identical slot tables",
+              pm.prefill.trunk_end, standalone.expert_base, pm.expert_base, pm.decode.n_slots, standalone.n_slots));
+    check(host_classes && kq_all, "prefill map: only Q4_K / Q6_K trunk regions (every BF16 / F32 / lm_head row host-only), whole K-quant matrices");
+
+    MockOptions mo;
+    mo.compute_threads = 4;
+    MockFpgaTransport mock(mo);
+    Fpga1768Options bo;
+    bo.moe_host_share = 4;
+    Fpga1768Backend be(mock, bo);
+    be.open();
+    const UploadReport up = be.upload_model_weights(model.w, pm.decode, &pool);
+    check(up.mismatches == 0, fmt("paired decode map uploaded by live packing: %.3f GiB in %.2f s", static_cast<double>(up.ddr_bytes) / (1ull << 30), up.seconds));
+    const TrunkImage img_pf = pack_trunk_image(model.w, pm.prefill, prefill_switch_words(pm), &pool);
+    const TrunkImage img_dec = pack_trunk_image(model.w, pm.decode, pm.expert_base, &pool);
+    check(prefill_switch_words(pm) == pm.expert_base, "100% K-quant prefill trunk ends at the shared expert base: both directions rewrite [0, expert_base)");
+    std::vector<uint8_t> slot_before(size_t{kExpSlotWordsPerCh} * kDdrWordBytes), slot_after(slot_before.size());
+    mock.ddr_read(1, pm.expert_base, slot_before.data(), kExpSlotWordsPerCh);  // the lowest expert slot (Ch1)
+
+    EngineOptions eb = eo;
+    eb.accel = &be;
+    Qwen4Engine B(model, eb);
+    be.set_pool(&B.pool());
+    const int dev_decode = be.device_matrices();
+
+    // a corrupted RAM image is caught by the read-back; MAP_HASH stays 0 and every device region is dropped
+    {
+        TrunkImage bad = img_pf;
+        bad.ch[0][1000] ^= 0x01;  // piece 0 is always read back
+        std::string what;
+        try {
+            be.switch_map(pm.prefill, bad, &pool);
+        } catch (const std::exception& e) {
+            what = e.what();
+        }
+        check(what.find("mismatch") != std::string::npos && mock.read32(reg::kMapHashLo) == 0 && mock.read32(reg::kMapHashHi) == 0 &&
+                  be.device_matrices() == 0,
+              "corrupted trunk image rejected by the switch read-back (MAP_HASH 0, no stale device region): " + what);
+        // recover: restore the decode trunk words (the backend bound nothing; rebind via the residency check)
+        be.bind_map(pm.prefill);  // expert region identical; the trunk words are rewritten next
+        const SwitchReport rs = be.switch_map(pm.decode, img_dec, &pool);
+        B.replan_accel();
+        check(rs.mismatches == 0 && be.device_matrices() == dev_decode && be.resident_trunk_matches(pm.decode, img_dec, 1, &pool),
+              "recovered: decode trunk rewritten and fully read back (every piece), engine re-planned");
+    }
+
+    // ---- switch -> prefill: DDR4 words [0, expert_base) == the prefill image, expert slots untouched
+    be.reset_telemetry();
+    const SwitchReport s1 = be.switch_map(pm.prefill, img_pf, &pool);
+    be.set_moe_host_share(0);
+    B.replan_accel();
+    {
+        std::vector<uint8_t> got(size_t{kImagePieceWords} * kDdrWordBytes);
+        bool same = true;
+        for (int c = 0; c < 2; ++c)
+            for (uint64_t k = 0; k < img_pf.n_pieces(); k += 7) {
+                const uint64_t n = img_pf.piece_word_count(k);
+                mock.ddr_read(c, static_cast<uint32_t>(k * kImagePieceWords), got.data(), n);
+                same = same && std::memcmp(got.data(), img_pf.ch[c].data() + k * kImagePieceBytes, static_cast<size_t>(n * kDdrWordBytes)) == 0;
+            }
+        mock.ddr_read(1, pm.expert_base, slot_after.data(), kExpSlotWordsPerCh);
+        int dev_bf16 = 0;
+        for (const Region& r : pm.prefill.regions) dev_bf16 += r.kind == RegionKind::Trunk && r.type == GgmlType::BF16;
+        check(same && slot_after == slot_before && s1.bytes == 2ull * pm.expert_base * kDdrWordBytes && dev_bf16 == 0 &&
+                  mock.read32(reg::kMapHashLo) == static_cast<uint32_t>(pm.prefill.hash),
+              fmt("switch -> prefill: %.1f MiB (= [0, expert_base) x 2 ch) in %llu descriptors; DDR4 == prefill image (every 7th piece), lowest "
+                  "expert slot untouched, MAP_HASH = prefill map, %d device matrices",
+                  static_cast<double>(s1.bytes) / 1048576.0, static_cast<unsigned long long>(s1.descriptors), be.device_matrices()));
+    }
+    // prefill on the prefill map (K-quant 100% device, everything else host) == host-only, bit for bit
+    B.reset();
+    const std::span<const float> d64 = B.forward(ref.p64, 0, true);
+    size_t bd64 = 0;
+    const double r64 = rel_l2(d64, ref.ref64, &bd64);
+    const FpgaTelemetry tp = be.telemetry();
+    check(bd64 == 0 && tp.cls[static_cast<int>(SplitClass::Hc)].descriptors == 0 && tp.cls[static_cast<int>(SplitClass::HcUp)].descriptors == 0 &&
+              tp.cls[static_cast<int>(SplitClass::LmHead)].descriptors == 0 && tp.cls[static_cast<int>(SplitClass::F32)].descriptors == 0 &&
+              tp.cls[static_cast<int>(SplitClass::Q4K)].descriptors > 0 && tp.hot_expert_shared == 0,
+          fmt("prefill map, 64-token chunk: 64 logits rows bit-identical to host-only (rel L2 %.3g); device classes q4k %llu / q6k %llu / moe %llu "
+              "descriptors, 0 hc / hc_up / lm_head / f32, MoE host share 0",
+              r64, static_cast<unsigned long long>(tp.cls[static_cast<int>(SplitClass::Q4K)].descriptors),
+              static_cast<unsigned long long>(tp.cls[static_cast<int>(SplitClass::Q6K)].descriptors),
+              static_cast<unsigned long long>(tp.cls[kDevClassMoe].descriptors)));
+
+    // ---- the real flow: prefill (prefill map) -> switch -> greedy decode (decode map) == host-only
+    B.reset();
+    std::span<const float> lg = B.forward(prompt, 0);
+    std::vector<std::vector<float>> rows{std::vector<float>(lg.begin(), lg.end())};
+    const SwitchReport s2 = be.switch_map(pm.decode, img_dec, &pool);
+    be.set_moe_host_share(4);
+    B.replan_accel();
+    std::vector<int32_t> toks;
+    for (int i = 0; i < n_gen; ++i) {
+        const int32_t tok = argmax_row(rows.back());
+        toks.push_back(tok);
+        if (i + 1 == n_gen) break;
+        const int32_t one[1] = {tok};
+        lg = B.forward(std::span<const int32_t>(one, 1), B.n_past());
+        rows.emplace_back(lg.begin(), lg.end());
+    }
+    size_t same_tok = 0, rows_exact = 0;
+    double max_rel = 0;
+    for (int i = 0; i < n_gen; ++i) same_tok += toks[static_cast<size_t>(i)] == ref.tokens[static_cast<size_t>(i)];
+    for (size_t k = 0; k < rows.size() && k < ref.logits.size(); ++k) {
+        size_t bd = 0;
+        max_rel = std::max(max_rel, rel_l2(rows[k], ref.logits[k], &bd));
+        rows_exact += bd == 0;
+    }
+    check(s2.mismatches == 0 && mock.read32(reg::kMapHashLo) == static_cast<uint32_t>(pm.decode.hash) && be.device_matrices() == dev_decode,
+          fmt("switch -> decode: %.1f MiB, MAP_HASH = decode map, %d device matrices again", static_cast<double>(s2.bytes) / 1048576.0, be.device_matrices()));
+    check(same_tok == static_cast<size_t>(n_gen) && rows_exact == rows.size() && max_rel == 0.0,
+          fmt("prefill (prefill map) -> switch -> decode (decode map, host share 4): %zu / %d greedy tokens and %zu / %zu logits rows "
+              "bit-identical to host-only (max rel L2 %.3g)",
+              same_tok, n_gen, rows_exact, rows.size(), max_rel));
+    check(mock.stats().errors == 0, "no descriptor failed in the mock");
 }
 
 }  // namespace
@@ -681,7 +910,7 @@ int main(int argc, char** argv) {
     fs::path oracle = fs::path(TRITFABRIC_ORACLE_ROOT) / "short";
     fs::path hotp = fs::path(TRITFABRIC_ORACLE_ROOT) / "hotness_3domain.json";
     int threads = 6, n_gen = 64, variant_n_gen = 16;
-    bool skip_engine = false, skip_golden = false, variant_only = false;
+    bool skip_engine = false, skip_golden = false, variant_only = false, phase_only = false;
     fs::path images_dir;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -695,6 +924,7 @@ int main(int argc, char** argv) {
         else if (a == "--skip-golden") skip_golden = true;
         else if (i + 1 < argc && a == "--images-dir") images_dir = argv[++i];
         else if (a == "--variant-only") variant_only = true;
+        else if (a == "--phase-only") phase_only = true;
         else if (i + 1 < argc && a == "--variant-n-gen") variant_n_gen = std::atoi(argv[++i]);
         else {
             std::fprintf(stderr, "usage: test_fpga1768_backend [--model GGUF] [--golden DIR] [--oracle-dir DIR] [--hotness JSON]\n"
@@ -708,7 +938,7 @@ int main(int argc, char** argv) {
         test_ring();
         test_loopback();
         if (!skip_golden) test_golden(golden);
-        if (!skip_engine) test_engine(model, oracle, hotp, golden, threads, n_gen, images_dir, variant_only, variant_n_gen);
+        if (!skip_engine) test_engine(model, oracle, hotp, golden, threads, n_gen, images_dir, variant_only, variant_n_gen, phase_only);
     } catch (const std::exception& e) {
         std::printf("  [FAIL] exception: %s\n", e.what());
         ++g_fail;

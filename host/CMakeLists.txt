@@ -336,6 +336,11 @@ add_test(NAME fpga1768_images_split
     COMMAND test_fpga1768_backend --model "${TRITFABRIC_MODEL_GGUF}" --skip-golden --variant-only --n-gen 16
             --images-dir "${CMAKE_BINARY_DIR}/fpga-images-test")
 set_tests_properties(fpga1768_images_split PROPERTIES TIMEOUT 3600 LABELS long DEPENDS fpga_export_golden)
+# WP-3.2 (ADR 0007): decode <-> 100% K-quant prefill map switch on the mock (shared expert region, MAP_HASH,
+# read-back rejection, DDR4 contents); prefill on the prefill map -> switch -> decode bit-identical to host-only
+add_test(NAME fpga1768_phase_switch
+    COMMAND test_fpga1768_backend --model "${TRITFABRIC_MODEL_GGUF}" --skip-golden --phase-only --n-gen 16)
+set_tests_properties(fpga1768_phase_switch PROPERTIES TIMEOUT 3600 DEPENDS fpga_export_golden)
 
 # WP-0.2b / WP-0.3 oracle + expert-hotness extraction tool (links the external llama.cpp oracle build)
 if (TRITFABRIC_BUILD_ORACLE_TOOLS)

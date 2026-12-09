@@ -175,6 +175,7 @@ struct PlanOptions {
     uint32_t scratch_words = 8192;  // top of each channel: bring-up / compact golden vectors
     SplitConfig split;              // WP-3.1b device row shares (default = frozen 50/50)
     ThreadPool* pool = nullptr;     // optional: size the regions (FOR-32 scans) in parallel
+    uint32_t min_expert_base = 0;   // WP-3.2 (ADR 0007): the expert region starts at >= this word (paired phase maps)
 };
 
 struct DdrMap {
@@ -185,6 +186,7 @@ struct DdrMap {
     uint32_t scratch_base = 0;
     std::vector<std::array<int32_t, cfg::N_EXPERTS>> resident;  // [40][256] slot index or -1
     std::vector<LE> slots;                                      // slot -> (layer, expert)
+    uint32_t trunk_end = 0;              // first word after the header + trunk + lm_head reservations
     uint32_t used_words[2] = {0, 0};     // highest occupied word + 1 below scratch (incl. alignment)
     uint64_t payload_words[2] = {0, 0};  // exact packed words (no alignment gaps)
     // statistics
@@ -200,6 +202,30 @@ struct DdrMap {
 
 // Plans the frozen map from the bound model and the hotness counts (ranking: total counts).
 DdrMap plan_ddr_map(const Qwen4Weights& w, const HotnessData& hot, const PlanOptions& opt = {});
+
+// ---- WP-3.2 (ADR 0007) phase-level DDR4 residency ----------------------------------------------
+// Default K-quant device shares of the prefill map: the measured balance point on the live 1768 at 175 MHz
+// (the device's Q4_K / Q6_K engines run at ~0.164 TMAC/s, the 12-thread host at ~0.19: device time ==
+// host time at ~0.48 / ~0.45 with operator-level overlap; reports/m5-prefill-adr0007-g5.md, sweeps A / B).
+inline constexpr double kPrefillQ4kShare = 0.48;
+inline constexpr double kPrefillQ6kShare = 0.45;
+// The long-prefill map keeps only the K-quant trunk on the device (Q4_K / Q6_K shares q4k / q6k); every
+// BF16 (hc, hc_up, indexer, beta_alpha), F32 (router) and lm_head row stays on the host.
+SplitConfig prefill_split(double q4k = kPrefillQ4kShare, double q6k = kPrefillQ6kShare);
+struct PhaseMaps {
+    DdrMap decode;   // the decode map (split = PlanOptions::split)
+    DdrMap prefill;  // the prefill map (split = prefill_split(...))
+    uint32_t expert_base = 0;  // the shared expert region: [expert_base, expert_base + n_slots * slot words) on both maps
+    uint32_t switch_words() const { return expert_base; }  // a phase switch rewrites words [0, expert_base) of both channels
+};
+// Plans both maps with ONE hot-expert region: the identical slot table starts at expert_base =
+// max(natural decode expert base, natural prefill expert base) in both, so switching phases rewrites
+// only the trunk words below it and leaves every expert slot untouched. When the prefill trunk fits
+// below the decode map's own expert base, the decode map is identical (same hash) to
+// plan_ddr_map(w, hot, dec).
+PhaseMaps plan_phase_maps(const Qwen4Weights& w, const HotnessData& hot, const PlanOptions& dec, const SplitConfig& prefill);
+// True when both maps place the same expert slot table at the same word address (phase partners).
+bool same_expert_region(const DdrMap& a, const DdrMap& b);
 // Packs one channel of one region (trunk / lm_head) — the bytes the H2D load writes at word_addr.
 void pack_region(const Region& r, int ch, std::vector<uint8_t>& out);
 // Packs expert slot `slot` of channel ch.
