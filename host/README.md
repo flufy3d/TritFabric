@@ -1,7 +1,10 @@
 # Host inference engine
 
-> Status: architecture locked (ADR 0006, 2026-12-06); implementation pending
-> user approval of the M3 development plan.
+> Status (2026-12-09, M6): implemented and verified. M3 host-only engine (Gate G3 passed, bit-exact to the
+> `llama.cpp` oracle), M5 live heterogeneous Host + FPGA 1768 runtime (`src/fpga/`), ADR 0007 phase-level prefill,
+> WP-3.3 micro-batch Host ∥ FPGA prefill pipeline, M6 128k Q8 KV contexts and snapshot bit-identity. Build / test /
+> reproduce in one step with [`scripts/verify_tritfabric.ps1`](../scripts/verify_tritfabric.ps1); results in
+> [`reports/`](../reports).
 
 TritFabric builds its own **model-specialized C++20 inference engine** in
 `host/` targeting `AitherZeal-35B-v2-PTQ1_0-MoTE` (Qwen4-35B-A3B ternary).
@@ -123,3 +126,41 @@ strictly as the **correctness verification oracle and baseline**.
 - Prompt/suffix n-gram zero-memory speculative verification + prefix snapshot.
 - User-space polling **PCIe ring** for 50/50 heterogeneous TP and Hit/Miss
   parallel MoE with FPGA 1768 (zero weight streaming over PCIe).
+
+## CLI (`tritfabric`)
+
+```text
+tritfabric [--model <gguf>] (--prompt <str> | --prompt-file <path> | --tokens-file <json>)
+           [--n-ctx 8192] [--n-gen 64] [--threads 6] [--threads-prefill N] [--chunk 512] [--special] [--no-stop]
+           [--snapshot-save <path>] [--snapshot-load <path>] [--append-prompt-file <path>]
+           [--spec-ngram [K]] [--spec-fixed] [--profile] [--fast-math] [--priority high|normal] [--quiet]
+           [--trace-out <file>] [--trace-ref <file>] [--trace-strict] [--ppl ...] [--prefault-experts]
+           [--fpga | --fpga-mock | --fpga-mock-dsp] [--fpga-images DIR] [--fpga-prefill off|auto|on] ...
+```
+
+- Flow: map the GGUF, tokenize (standalone BPE == oracle), optional `--snapshot-load` (TFSS: the active slice of the
+  Q8_0 KV, indexer keys, f32 GDN state / conv, PLE history, last logits), prefill, optional `--snapshot-save`, optional
+  M6 `--append-prompt-file` (a second prefill segment after the snapshot point: exactly the `forward()` calls of a new
+  process running `--snapshot-load` + that file), greedy decode (`B = 1` or lossless n-gram `B = K + 1`).
+- Every run prints tok/s with bytes/token, peak RSS and (M6) `[tritfabric] memory:` peak working set + peak private
+  commit (state incl. the full Q8 KV for `--n-ctx`, workspace, host FOR-32 tables).
+- Parity: `--trace-out` writes the tokens + every logits row (TFTRACE1), `--trace-ref` compares (greedy agreement,
+  per-row rel L2, bit-identical rows), `--trace-strict` turns any difference into exit code 3.
+- FPGA (M5, `src/fpga/`): `--fpga` (live board through the Lab KMDF driver 1.1) or `--fpga-mock[-dsp]`;
+  `--fpga-images runs/fpga-images-rebal --fpga-moe-host-share 4` is the measured decode configuration;
+  `--fpga-prefill auto` adds the ADR 0007 prefill map for prompts >= 4,096 tokens (per-numerics-mode WP-3.3 split).
+
+## Build, PGO and verification
+
+```powershell
+pwsh -File scripts\verify_tritfabric.ps1 -Mode build                 # release (ThinLTO), 0-warning gate
+pwsh -File scripts\verify_tritfabric.ps1 -Mode build -Preset pgo-use # needs runs\pgo\tritfabric.profdata
+pwsh -File scripts\verify_tritfabric.ps1 -Mode test                  # CTest core (-TestSet full: everything)
+```
+
+PGO: build the `pgo-gen` preset, run the training workload (`runs/m6/pgo_train.cmd`: host benches, CLI prefill /
+decode / speculation / snapshots, live FPGA decode, ADR 0007 prefill map, micro-batch pipeline, M6 append path), merge
+with `llvm-profdata merge -output=runs/pgo/tritfabric.profdata runs/pgo/*.profraw`, then rebuild `pgo-use` from scratch.
+The profile must be retrained after any change to the core library, `main.cpp` or `bench_decode_profile.cpp`
+(otherwise `-Wprofile-instr-out-of-date` breaks the 0-warning build). PGO is worth <= 1 % on this engine (the hot
+loops are Xbyak JIT code and the trunk is DRAM-bound).

@@ -3,14 +3,21 @@
 //   tritfabric [--model <gguf>] (--prompt <str> | --prompt-file <path> | --tokens-file <json>)
 //              [--n-ctx 8192] [--n-gen 64] [--threads 6] [--threads-prefill N] [--chunk 512]
 //              [--spec-ngram [K]] [--spec-fixed] [--snapshot-save <path>] [--snapshot-load <path>]
+//              [--append-prompt-file <path>]
 //              [--profile] [--special] [--no-stop] [--priority high|normal] [--quiet]
 //              [--trace-out <file>] [--trace-ref <file>] [--fpga | --fpga-mock ...]
 //
 // Flow: map the GGUF, build the tokenizer from its metadata, tokenize the prompt (or read token
 // ids), optionally restore a TFSS prefix snapshot (the prompt, if any, is then appended after the
-// snapshot's tokens), prefill, optionally save a snapshot, then greedy-decode n-gen tokens with
-// B = 1 steps or zero-memory n-gram speculative decoding (K drafts -> B = K + 1 verify batches,
-// bit-identical output). Every run reports tok/s together with bytes/token and peak RSS.
+// snapshot's tokens), prefill, optionally save a snapshot, optionally prefill a second segment
+// (--append-prompt-file, a separate forward() call after the snapshot point), then greedy-decode
+// n-gen tokens with B = 1 steps or zero-memory n-gram speculative decoding (K drafts -> B = K + 1
+// verify batches, bit-identical output). Every run reports tok/s together with bytes/token and peak RSS.
+//
+// M6 (WP-4.0): `--prompt-file P --snapshot-save S --append-prompt-file Q` runs exactly the forward() calls of
+// `--prompt-file P --snapshot-save S` followed, in a new process, by `--snapshot-load S --prompt-file Q`, so the
+// two traces (--trace-out / --trace-ref) prove that answering from a restored snapshot is bit-identical to
+// continuing directly.
 //
 // WP-3.1b: --fpga (live FPGA 1768) / --fpga-mock run the same flow on the heterogeneous engine
 // (trunk / lm_head row split + Hit/Miss MoE, fpga_session.hpp); the DDR4 map comes from
@@ -72,6 +79,7 @@ struct Options {
     bool spec_fixed = false;  // verify every draft (no cost-aware k selection)
     std::string snap_save;
     std::string snap_load;
+    std::string append_file;  // M6: second prompt segment, prefilled after --snapshot-save
     bool profile = false;
     bool qsa_overlap = false;
     bool host_for32 = true;
@@ -82,6 +90,7 @@ struct Options {
     bool quiet = false;
     std::string trace_out;  // WP-3.1b parity traces
     std::string trace_ref;
+    bool trace_strict = false;  // M6: exit code 3 unless the run equals --trace-ref token for token and row for row
     bool prefault_experts = false;  // map every routed-expert page before decoding (fresh-process soft faults)
     bool ppl = false;               // WP-3.1b teacher-forced quality evaluation over the prompt
     int ppl_max = 0;                // evaluate at most this many prompt tokens (0 = all)
@@ -105,11 +114,25 @@ double peak_rss_mib() {
     return static_cast<double>(pmc.PeakWorkingSetSize) / (1024.0 * 1024.0);
 }
 
+// M6: peak working set (resident pages: private + mapped GGUF pages) and peak private commit (KV / state, workspace,
+// pinned FPGA buffers, RAM trunk images; the read-only GGUF mapping is never commit-charged)
+void print_memory(const Qwen4Engine& eng) {
+    PROCESS_MEMORY_COUNTERS_EX pmc{};
+    GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc));
+    std::printf("[tritfabric] memory: peak working set %.0f MiB, peak private commit %.0f MiB (state %.0f MiB incl. full Q8 KV "
+                "%.0f MiB at n_ctx %d, workspace %.0f MiB, host FOR-32 %.0f MiB)\n",
+                static_cast<double>(pmc.PeakWorkingSetSize) / 1048576.0, static_cast<double>(pmc.PeakPagefileUsage) / 1048576.0,
+                static_cast<double>(eng.state_bytes()) / 1048576.0, static_cast<double>(eng.state().kv_bytes()) / 1048576.0,
+                eng.options().max_ctx, static_cast<double>(eng.workspace_bytes()) / 1048576.0,
+                static_cast<double>(eng.for32_bytes()) / 1048576.0);
+}
+
 void usage() {
     std::fprintf(stderr,
                  "usage: tritfabric [--model <gguf>] (--prompt <str> | --prompt-file <path> | --tokens-file <json>)\n"
                  "                  [--n-ctx 8192] [--n-gen 64] [--threads 6] [--threads-prefill N] [--chunk 512]\n"
                  "                  [--spec-ngram [K=3]] [--spec-fixed] [--snapshot-save <path>] [--snapshot-load <path>]\n"
+                 "                  [--append-prompt-file <path>]\n"
                  "                  [--profile] [--qsa-overlap] [--no-for32] [--fast-math] [--special] [--no-stop] [--priority high|normal] [--quiet]\n"
                  "                  [--trace-out <file>] [--trace-ref <file>] [--prefault-experts] [--fpga | --fpga-mock | --fpga-mock-dsp ...]\n"
                  "                  [--prefill-mb 0|1|2] [--prefill-mb-min N] [--prefill-gemm 0|1] [--tb-group N] [--tb-kc N]\n"
@@ -117,10 +140,14 @@ void usage() {
                  "  --spec-ngram:  zero-memory prompt/suffix n-gram drafts, K per B = K + 1 verify batch (output\n"
                  "                 identical to B = 1); k <= K is chosen per step from measured verify cost and\n"
                  "                 learned acceptance unless --spec-fixed (always verify the full K-token draft)\n"
+                 "  --append-prompt-file: after the prompt's prefill and --snapshot-save, prefill this text as a second, separate\n"
+                 "                 segment (the forward() calls of a new process running --snapshot-load <snapshot> --prompt-file <it>),\n"
+                 "                 then decode; compare the two runs with --trace-out / --trace-ref (M6 snapshot bit-identity)\n"
                  "  --special:     parse control tokens (<|im_start|> ...) in the prompt text\n"
                  "  --no-stop:     do not stop at end-of-generation tokens\n"
                  "  --trace-out:   write the emitted tokens and every logits row (binary TFTRACE1)\n"
                  "  --trace-ref:   compare tokens / logits rows with a TFTRACE1 file (greedy agreement, rel L2, bit-identical rows)\n"
+                 "  --trace-strict: with --trace-ref, exit with code 3 unless every token and every logits row is bit-identical\n"
                  "  --prefault-experts: touch every page of the 120 routed-expert tensors (6.56 GiB) once at startup, so the\n"
                  "                 decode never takes first-touch soft faults on the mapped weights (a fresh process otherwise pays\n"
                  "                 ~0.1 ms per first-used expert)\n"
@@ -172,6 +199,7 @@ bool parse_args(int argc, char** argv, Options& o) {
         else if (a == "--spec-fixed") o.spec_fixed = true;
         else if (a == "--snapshot-save" && (v = next())) o.snap_save = v;
         else if (a == "--snapshot-load" && (v = next())) o.snap_load = v;
+        else if (a == "--append-prompt-file" && (v = next())) o.append_file = v;
         else if (a == "--profile") o.profile = true;
         else if (a == "--qsa-overlap") { o.qsa_overlap = true; o.profile = true; }
         else if (a == "--no-for32") o.host_for32 = false;
@@ -182,6 +210,7 @@ bool parse_args(int argc, char** argv, Options& o) {
         else if (a == "--priority" && (v = next())) o.high_priority = std::string(v) == "high";
         else if (a == "--trace-out" && (v = next())) o.trace_out = v;
         else if (a == "--trace-ref" && (v = next())) o.trace_ref = v;
+        else if (a == "--trace-strict") o.trace_strict = true;
         else if (a == "--prefault-experts") o.prefault_experts = true;
         else if (a == "--ppl") o.ppl = true;
         else if (a == "--ppl-max" && (v = next())) { if (!parse_int(v, o.ppl_max)) return false; }
@@ -205,6 +234,14 @@ bool parse_args(int argc, char** argv, Options& o) {
     }
     if (o.fpga.any_given && !o.fpga.active()) {
         std::fprintf(stderr, "--fpga-* options need --fpga (live board) or --fpga-mock\n");
+        return false;
+    }
+    if (!o.append_file.empty() && o.ppl) {
+        std::fprintf(stderr, "--append-prompt-file cannot be combined with --ppl\n");
+        return false;
+    }
+    if (o.trace_strict && o.trace_ref.empty()) {
+        std::fprintf(stderr, "--trace-strict needs --trace-ref\n");
         return false;
     }
     return true;
@@ -283,7 +320,8 @@ Trace read_trace(const std::string& path) {
     return t;
 }
 
-void compare_trace(const Trace& run, const Trace& ref, const std::string& ref_path) {
+// Returns true when the run equals the reference exactly: the same tokens and every logits row bit-identical.
+bool compare_trace(const Trace& run, const Trace& ref, const std::string& ref_path) {
     const size_t nt = std::min(run.tokens.size(), ref.tokens.size());
     size_t prefix = 0, equal = 0;
     while (prefix < nt && run.tokens[prefix] == ref.tokens[prefix]) ++prefix;
@@ -336,6 +374,10 @@ void compare_trace(const Trace& run, const Trace& ref, const std::string& ref_pa
                     "those: %.5f / %.5f\n",
                     prefix, run.tokens[prefix], ref.tokens[prefix], i1, b[i1], i2, b[i2], b[i1] - b[i2], a[i1], a[i2]);
     }
+    const bool identical = run.tokens == ref.tokens && run.rows() == ref.rows() && bit_rows == run.rows();
+    std::printf("[trace] verdict: %s (%zu tokens, %zu / %zu logits rows bit-identical)\n", identical ? "BIT-IDENTICAL" : "DIFFERS",
+                run.tokens.size(), bit_rows, run.rows());
+    return identical;
 }
 
 // ---- WP-3.1b teacher-forced evaluation records (TFPPL1: u32 n, then n x {f64 nll, i32 argmax}) -----------
@@ -427,6 +469,12 @@ int run(const Options& o) {
     for (const int32_t t : prompt)
         if (t < 0 || t >= tok.n_vocab()) throw std::runtime_error("prompt token id out of range");
     if (prompt.empty() && o.snap_load.empty()) throw std::runtime_error("no prompt: use --prompt, --prompt-file, --tokens-file or --snapshot-load");
+    // M6: the second segment, prefilled by its own forward() call after the snapshot point
+    std::vector<int32_t> appended;
+    if (!o.append_file.empty()) {
+        appended = tok.encode(json::read_file(o.append_file), o.special);
+        if (appended.empty()) throw std::runtime_error("--append-prompt-file: " + o.append_file + " encodes to no tokens");
+    }
 
     // ---- WP-3.1b FPGA session (declared before the engine: it must outlive it)
     std::unique_ptr<fpga::FpgaSession> fsess;
@@ -599,19 +647,20 @@ int run(const Options& o) {
         last_logits = std::move(meta.logits);
         if (prompt.empty() && last_logits.empty()) throw std::runtime_error("snapshot holds no logits row and no prompt follows");
     }
-    if (eng.n_past() + static_cast<int>(prompt.size()) + o.n_gen > o.n_ctx)
+    if (eng.n_past() + static_cast<int>(prompt.size()) + static_cast<int>(appended.size()) + o.n_gen > o.n_ctx)
         throw std::runtime_error("context overflow: " + std::to_string(eng.n_past()) + " cached + " +
-                                 std::to_string(prompt.size()) + " prompt + " + std::to_string(o.n_gen) +
-                                 " generated tokens > --n-ctx " + std::to_string(o.n_ctx));
+                                 std::to_string(prompt.size()) + " prompt + " + std::to_string(appended.size()) +
+                                 " appended + " + std::to_string(o.n_gen) + " generated tokens > --n-ctx " + std::to_string(o.n_ctx));
 
-    // ---- prefill
-    ProfileStats pprof;
-    pprof.track_qsa_overlap = o.qsa_overlap;
-    double prefill_ms = 0;
-    if (!prompt.empty()) {
+    // ---- prefill of one segment: the prompt, then (M6) the --append-prompt-file segment after the snapshot point.
+    //      Each segment is one forward() call with its own ADR 0007 map decision, FPGA telemetry and profile.
+    const auto prefill_segment = [&](const std::vector<int32_t>& seg, const char* what) {
+        ProfileStats pprof;
+        pprof.track_qsa_overlap = o.qsa_overlap;
         eng.pool().set_active(o.threads_prefill);
+        const uint64_t mb0 = eng.mb_chunks();
         // WP-3.2 (ADR 0007): a long cold prefill switches the device to the prefill map (~0.1 s each way)
-        const bool pf_map = fsess && fsess->want_prefill(static_cast<int64_t>(prompt.size()));
+        const bool pf_map = fsess && fsess->want_prefill(static_cast<int64_t>(seg.size()));
         const double sw_in_ms = pf_map ? phase_switch(true) : 0.0;
         fpga::FpgaWindow w0;
         if (fsess) {
@@ -619,35 +668,41 @@ int run(const Options& o) {
             w0 = fsess->window();
         }
         if (fsess) fsess->start_temp_sampler();  // 1 Hz die temperature through the whole prefill
-        t0 = now_ms();
-        const std::span<const float> lg = eng.forward(prompt, eng.n_past(), false, nullptr, &pprof);
-        prefill_ms = now_ms() - t0;
+        const double ts = now_ms();
+        const std::span<const float> lg = eng.forward(seg, eng.n_past(), false, nullptr, &pprof);
+        const double seg_ms = now_ms() - ts;
         if (fsess) fsess->stop_temp_sampler();
         last_logits.assign(lg.begin(), lg.end());
-        std::printf("[tritfabric] prefill: %zu tokens in %.1f ms = %.2f tok/s (%.2f GB/token touched on the host)\n", prompt.size(),
-                    prefill_ms, 1000.0 * static_cast<double>(prompt.size()) / prefill_ms,
-                    static_cast<double>(pprof.total_bytes()) / 1e9 / static_cast<double>(prompt.size()));
-        if (eng.mb_chunks() > 0)
-            std::printf("[tritfabric] WP-3.3 interleaved micro-batches: %llu of the prefill chunks (u0 / u1 Host || FPGA pipeline)\n",
-                        static_cast<unsigned long long>(eng.mb_chunks()));
+        std::printf("[tritfabric] %s: %zu tokens in %.1f ms = %.2f tok/s (%.2f GB/token touched on the host)\n", what, seg.size(), seg_ms,
+                    1000.0 * static_cast<double>(seg.size()) / seg_ms,
+                    static_cast<double>(pprof.total_bytes()) / 1e9 / static_cast<double>(seg.size()));
+        if (eng.mb_chunks() > mb0)
+            std::printf("[tritfabric] WP-3.3 interleaved micro-batches: %llu of the %s chunks (u0 / u1 Host || FPGA pipeline)\n",
+                        static_cast<unsigned long long>(eng.mb_chunks() - mb0), what);
         std::fflush(stdout);
         if (fsess) {
             fsess->backend().set_profile(nullptr);
             const fpga::FpgaWindow w1 = fsess->window();
-            fsess->sample_temp(static_cast<int64_t>(prompt.size()));
-            const double n = static_cast<double>(prompt.size());
-            fsess->print_stats("prefill", fsess->stats(w0, w1, n), static_cast<double>(pprof.total_bytes()) / 1e6 / n);
-            fsess->print_classes("prefill", w0, w1, n);
+            fsess->sample_temp(static_cast<int64_t>(seg.size()));
+            const double n = static_cast<double>(seg.size());
+            fsess->print_stats(what, fsess->stats(w0, w1, n), static_cast<double>(pprof.total_bytes()) / 1e6 / n);
+            fsess->print_classes(what, w0, w1, n);
             if (pf_map) {
                 const double sw_out_ms = phase_switch(false);
-                const double all_ms = sw_in_ms + prefill_ms + sw_out_ms;  // excludes the telemetry prints above
-                std::printf("[tritfabric] prefill incl. ADR 0007 phase switches: %zu tokens in %.1f ms = %.2f tok/s (switch in %.1f ms + out %.1f ms), "
+                const double all_ms = sw_in_ms + seg_ms + sw_out_ms;  // excludes the telemetry prints above
+                std::printf("[tritfabric] %s incl. ADR 0007 phase switches: %zu tokens in %.1f ms = %.2f tok/s (switch in %.1f ms + out %.1f ms), "
                             "peak RSS %.0f MiB\n",
-                            prompt.size(), all_ms, 1000.0 * n / all_ms, sw_in_ms, sw_out_ms, peak_rss_mib());
+                            what, seg.size(), all_ms, 1000.0 * n / all_ms, sw_in_ms, sw_out_ms, peak_rss_mib());
+                if (fsess->temp_samples() > 0)
+                    std::printf("[fpga] die temperature (session so far, 1 Hz through the %s): start %.1f C, peak %.1f C, now %.1f C "
+                                "(%llu samples)\n",
+                                what, fsess->temp_start(), fsess->temp_peak(), fsess->temp_last(),
+                                static_cast<unsigned long long>(fsess->temp_samples()));
             }
         }
-        if (o.profile) print_profile("prefill", pprof, static_cast<int64_t>(prompt.size()), clk);
-    }
+        if (o.profile) print_profile(what, pprof, static_cast<int64_t>(seg.size()), clk);
+    };
+    if (!prompt.empty()) prefill_segment(prompt, "prefill");
     if (!o.snap_save.empty()) {
         SnapshotMeta meta;
         meta.model_hash = model_hash;
@@ -658,9 +713,13 @@ int run(const Options& o) {
                     eng.n_past(), static_cast<double>(st.file_bytes) / 1e6, st.ms,
                     st.ms > 0 ? static_cast<double>(st.file_bytes) / 1e6 / st.ms : 0.0);
     }
+    if (!appended.empty()) prefill_segment(appended, "append prefill");
 
     // ---- decode
-    if (o.n_gen == 0) return 0;
+    if (o.n_gen == 0) {
+        print_memory(eng);
+        return 0;
+    }
     const bool tracing = !o.trace_out.empty() || !o.trace_ref.empty();
     if (tracing && last_logits.size() >= static_cast<size_t>(cfg::N_VOCAB))
         trace.logits.assign(last_logits.begin(), last_logits.begin() + cfg::N_VOCAB);
@@ -738,8 +797,13 @@ int run(const Options& o) {
             write_trace(o.trace_out, trace);
             std::printf("[trace] wrote %s: %zu tokens, %zu logits rows\n", o.trace_out.c_str(), trace.tokens.size(), trace.rows());
         }
-        if (!o.trace_ref.empty()) compare_trace(trace, read_trace(o.trace_ref), o.trace_ref);
+        if (!o.trace_ref.empty() && !compare_trace(trace, read_trace(o.trace_ref), o.trace_ref) && o.trace_strict) {
+            print_memory(eng);
+            std::fprintf(stderr, "tritfabric: --trace-strict: the run differs from %s\n", o.trace_ref.c_str());
+            return 3;
+        }
     }
+    print_memory(eng);
     return 0;
 }
 

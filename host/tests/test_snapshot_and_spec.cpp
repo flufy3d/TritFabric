@@ -18,9 +18,10 @@
 //         same token / logits / digest checks;
 //      f. timing: B = 1 vs spec, interleaved, --reps repetitions (median tok/s, bytes/token).
 //   3. synthetic 64k snapshot: fill a 65536-token state, save, scramble, load: digest round trip,
-//      file size and save / load times.
+//      file size and save / load times; M6 --only snap128k: the same at 131,072 tokens (the full 128k
+//      Q8 KV slice) plus the refusal of a cache whose max_ctx is smaller than the snapshot.
 //
-//   test_snapshot_and_spec [--model <gguf>] [--only tokenizer|spec|snap64k] [--cases short,ctx4k,code]
+//   test_snapshot_and_spec [--model <gguf>] [--only tokenizer|spec|snap64k|snap128k] [--cases short,ctx4k,code]
 //                          [--threads 6] [--reps 3] [--n-gen 64] [--skip-64k] [--priority high|normal]
 #include <windows.h>
 #include <psapi.h>
@@ -505,8 +506,10 @@ struct Rng {
     }
 };
 
-void test_snapshot_64k(const Qwen4Model& model, uint64_t hash, const Options& o) {
-    constexpr int kCtx = 65536;
+// kCtx 65,536 (CTest snapshot_and_spec) or 131,072 (M6, CTest snapshot_synthetic_128k, --only snap128k: the full
+// 128k Q8 KV slice, ~1.7 GB file, plus the refusal of a cache whose max_ctx is smaller than the snapshot)
+void test_snapshot_synthetic(const Qwen4Model& model, uint64_t hash, const Options& o, const int kCtx) {
+    const std::string tag = "[" + std::to_string(kCtx / 1024) + "k]";
     std::printf("\n=== synthetic %d-token snapshot ===\n", kCtx);
     Qwen4Engine eng(model, engine_opts(kCtx, o.threads, 0));
     StateCache& st = eng.state();
@@ -545,7 +548,7 @@ void test_snapshot_64k(const Qwen4Model& model, uint64_t hash, const Options& o)
     st.set_n_past(kCtx);
     const double fill_ms = now_ms() - t0;
     const uint64_t d0 = st.digest();
-    const fs::path p = fs::path(TRITFABRIC_SNAPSHOT_DIR) / "synthetic_64k.tfss";
+    const fs::path p = fs::path(TRITFABRIC_SNAPSHOT_DIR) / ("synthetic_" + std::to_string(kCtx / 1024) + "k.tfss");
     SnapshotMeta meta;
     meta.model_hash = hash;
     meta.logits.assign(NV, 0.5f);
@@ -563,12 +566,12 @@ void test_snapshot_64k(const Qwen4Model& model, uint64_t hash, const Options& o)
         SnapshotMeta lm;
         const SnapshotIoStats l = st.load_snapshot(p, hash, &lm);
         load_ms.push_back(l.ms);
-        check(st.n_past() == kCtx && st.digest() == d0, "[64k] digest after load differs (rep %d)", rep);
-        check(lm.next_token == 7 && lm.logits == meta.logits, "[64k] metadata round trip");
+        check(st.n_past() == kCtx && st.digest() == d0, "%s digest after load differs (rep %d)", tag.c_str(), rep);
+        check(lm.next_token == 7 && lm.logits == meta.logits, "%s metadata round trip", tag.c_str());
         // an immediate second load (whatever the first left in the OS file cache)
         const SnapshotIoStats l2 = st.load_snapshot(p, hash, &lm);
         load2_ms.push_back(l2.ms);
-        check(st.digest() == d0, "[64k] digest after second load differs (rep %d)", rep);
+        check(st.digest() == d0, "%s digest after second load differs (rep %d)", tag.c_str(), rep);
         std::printf("  rep %d: save %.1f ms (%.2f GB/s), load %.1f ms (%.2f GB/s), reload %.1f ms (%.2f GB/s)\n", rep, s.ms,
                     static_cast<double>(bytes) / 1e6 / s.ms, l.ms, static_cast<double>(bytes) / 1e6 / l.ms, l2.ms,
                     static_cast<double>(bytes) / 1e6 / l2.ms);
@@ -581,13 +584,26 @@ void test_snapshot_64k(const Qwen4Model& model, uint64_t hash, const Options& o)
     } catch (const std::runtime_error&) {
         refused = true;
     }
-    check(refused, "[64k] snapshot of another model hash was accepted");
-    std::printf("  64k snapshot: %.1f MB (%.3f GiB), fill %.0f ms, median save %.1f ms, median load %.1f ms, median reload "
-                "%.1f ms, digest round trip %s, foreign-model refusal %s\n",
-                static_cast<double>(bytes) / 1e6, static_cast<double>(bytes) / 1073741824.0, fill_ms, median(save_ms),
-                median(load_ms), median(load2_ms), g_failures == 0 ? "ok" : "check failures", refused ? "ok" : "MISSING");
+    check(refused, "%s snapshot of another model hash was accepted", tag.c_str());
+    // a cache with a smaller max_ctx must refuse the snapshot before touching its state
+    bool small_refused = false;
+    {
+        StateCache small(kCtx / 2);
+        try {
+            SnapshotMeta lm;
+            small.load_snapshot(p, hash, &lm);
+        } catch (const std::runtime_error&) {
+            small_refused = small.n_past() == 0;
+        }
+    }
+    check(small_refused, "%s snapshot loaded into a cache with max_ctx %d", tag.c_str(), kCtx / 2);
+    std::printf("  %s snapshot: %.1f MB (%.3f GiB), fill %.0f ms, median save %.1f ms, median load %.1f ms, median reload "
+                "%.1f ms, digest round trip %s, foreign-model refusal %s, max_ctx %d refusal %s\n",
+                tag.c_str(), static_cast<double>(bytes) / 1e6, static_cast<double>(bytes) / 1073741824.0, fill_ms, median(save_ms),
+                median(load_ms), median(load2_ms), g_failures == 0 ? "ok" : "check failures", refused ? "ok" : "MISSING", kCtx / 2,
+                small_refused ? "ok" : "MISSING");
     std::error_code ec;
-    fs::remove(p, ec);  // ~0.9 GB: not kept
+    fs::remove(p, ec);  // 0.9 GB (64k) / 1.7 GB (128k): not kept
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -691,7 +707,7 @@ int main(int argc, char** argv) {
     Options o;
     if (!parse_args(argc, argv, o)) {
         std::fprintf(stderr,
-                     "usage: test_snapshot_and_spec [--model <gguf>] [--only tokenizer|spec|snap64k] [--cases short,ctx4k,code]\n"
+                     "usage: test_snapshot_and_spec [--model <gguf>] [--only tokenizer|spec|snap64k|snap128k] [--cases short,ctx4k,code]\n"
                      "                              [--threads 6] [--reps 3] [--n-gen 64] [--skip-64k] [--priority high|normal]\n");
         return 2;
     }
@@ -734,7 +750,8 @@ int main(int argc, char** argv) {
             for (const Case& c : cases) sums.push_back(run_case(c, en, tok, hash, o));
         }
 
-        if (!o.skip_64k && (o.only.empty() || o.only == "snap64k")) test_snapshot_64k(model, hash, o);
+        if (!o.skip_64k && (o.only.empty() || o.only == "snap64k")) test_snapshot_synthetic(model, hash, o, 65536);
+        if (o.only == "snap128k") test_snapshot_synthetic(model, hash, o, 131072);  // M6: CTest snapshot_synthetic_128k
 
         if (!sums.empty()) {
             std::printf("\n=== summary (n_gen %d, %d threads, median of %d reps) ===\n", o.n_gen, o.threads, o.reps);

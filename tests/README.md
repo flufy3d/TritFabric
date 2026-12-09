@@ -1,29 +1,29 @@
 # Tests
 
-Planned contract tests. No tests are implemented yet.
+The executable tests live next to the engine in [`host/tests/`](../host/tests) and run through CTest
+(`host/CMakeLists.txt`); `scripts/verify_tritfabric.ps1 -Mode test` is the one-click entry point. Every numerical
+test is bit-exact (rel L2 = 0) against the `llama.cpp` oracle (`flufy3d/llama.cpp` `feat/qsa-sparse-decode` @
+`104431274`, dumps under `runs/oracle/`) or against the engine's own oracle-literal reference kernels.
 
-## Contracts
+| CTest | Label | What it proves |
+|---|---|---|
+| `toolchain_smoke` | | clang-cl / AVX2 / F16C / Xbyak work |
+| `gguf_and_pool` | | zero-copy GGUF loader + Qwen4 weight binding, spin-barrier thread pool |
+| `layer_oracle_short`, `layer_oracle_ctx4k`, `layer_oracle_ctx8k` | ctx4k / ctx8k: `long` | every layer's tensors and the greedy tokens == oracle dumps |
+| `qsa_kernels` | | QSA indexer scoring, exact Top-K, GQA-8 sparse FA == reference kernels; **M6: Top-K over 32,768 / 33,023 pools, FA rows up to cell 132,094, `StateCache(132096)` layout / digest** |
+| `ptq1_xbyak`, `trunk_xbyak` | | Xbyak PTQ1_0 / BF16 / F32 / Q4_K / Q6_K kernels, fused groups, TP seam == reference |
+| `bench_decode_profile_smoke` | `bench` | the decode benchmark runs |
+| `tokenizer_parity` | | standalone BPE tokenizer == oracle prompt tokens |
+| `snapshot_and_spec` | `long` | TFSS snapshot round trips, lossless n-gram `B = 4` speculation, synthetic 64k snapshot |
+| `cli_spec_snapshot_save`, `cli_snapshot_load` | | CLI snapshot save / load |
+| `cli_append_direct`, `cli_append_from_snapshot` | | **M6: answering an appended segment from a restored snapshot == continuing directly (`--append-prompt-file`, `--trace-strict`: every token and logits row)** |
+| `snapshot_synthetic_128k` | `long` | **M6: 131,072-token synthetic snapshot (1.7 GB) digest round trip, foreign-model and smaller-`max_ctx` refusals** |
+| `fpga_pack_weights`, `fpga_export_golden`, `fpga_packer` | | frozen ABI 1.0 DDR4 packers / map, golden vectors |
+| `fpga_gate_g4_mock` | | Gate G4 flow on the offline mock |
+| `fpga1768_backend` | | descriptor ring, 50/50 TP + Hit/Miss MoE on the mock == host-only |
+| `fpga1768_images_split` | `long` | pre-packed images, residency check, rebalanced split, MoE host share |
+| `fpga1768_phase_switch` | | ADR 0007 decode <-> prefill map switch, prefill -> switch -> decode == host-only |
+| `fpga1768_microbatch` | | WP-3.3 interleaved micro-batch prefill == serial == host-only |
 
-1. **Model loading**
-   - PTQ1_0 tensor decode matches reference for a fixed block.
-   - Load-time 2-bit/trit reorder is lossless (trit-for-trit).
-   - QSA indexer count = 16 layers; 80 tensors; SHA256 matches manifest.
-2. **Numerics**
-   - Host GEMV vs scalar reference: max relative error and token parity.
-   - FPGA single-layer FFN vs host: relative error or bit-exactness.
-   - QSA top-k selection vs dense top-k oracle recall.
-3. **State**
-   - GDN f32 chunkwise update vs token-by-token reference.
-   - ABCCBA replay rollback yields identical state.
-   - Q8 KV quantize/dequantize bounds.
-4. **Runtime**
-   - Prefix cache keys equal the exact token prefix.
-   - MTP verification never commits rejected tokens.
-   - PCIe ring ordering and error recovery.
-
-## Rules
-
-- Tests must be runnable without the full model where possible (synthetic
-  tensors), and with the model for parity tests.
-- Any test that needs the model must read its path from an environment variable,
-  not a hard-coded absolute path.
+Live-board checks are not CTests (they need the configured FPGA 1768): `fpga_gate_g4_verify --live --set all`
+(`-Mode gate-g4`) and the M5 / M6 end-to-end traces (`tritfabric --fpga ... --trace-out / --trace-ref`).

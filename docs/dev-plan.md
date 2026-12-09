@@ -1,6 +1,9 @@
 # TritFabric 详细开发计划（M2b – M6）
 
-> 状态（2026-12-09）：阶段 0（G2b）、阶段 1（M3 / G3）、阶段 2（M4 / G4 实板）已关闭；**阶段 3 WP-3.1a/b 完成**——实板 Host + 1768 异构 Decode：预打包镜像与驻留校验启动、50/50 → 软件重平衡（0 RTL）64k `B=1` **20.85 tok/s**、`B=4` 投机 30.35 tok/s（64k 复读型前缀）、PCIe 同步 1.42 ms/step、质量与 oracle 一致（`reports/m5-live-heterogeneous.md`）。下一步 **WP-3.2**：`B=32..256` 冷 Prefill（ADR 0007 阶段级驻留图）与 G5 Prefill 门。
+> 状态（2026-12-09，**全部阶段完成**）：阶段 0（G2b）、阶段 1（M3 / G3）、阶段 2（M4 / G4 实板）、阶段 3（M5：WP-3.1a/b、WP-3.2
+> ADR 0007、WP-3.3 微批流水；G5 除 32k / 64k 冷 Prefill 时延外通过）与 **M6 / WP-4.0（G6）** 均已关闭——实板 128k `B=1` Decode
+> 20.44 tok/s、128k 冷 Prefill 23.15 min、128k 快照 1.68 GB 恢复 0.78 s 且与直接续算逐比特一致、128k 检索 + NoLiMa 5/6、
+> 一键脚本 `scripts/verify_tritfabric.ps1`（`reports/m6-128k-and-hardening.md`）。本文件保留为立项时的开发计划原文。
 > 架构依据：[ADR 0006](decisions/0006-qwen4-specialized-engine.md)、[architecture.md](architecture.md)、[plan.md](plan.md)。
 > 实测基准：[m2-qwen4-port-assessment.md](../reports/m2-qwen4-port-assessment.md)。
 

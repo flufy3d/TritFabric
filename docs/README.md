@@ -11,6 +11,8 @@
 | [`decisions/0004-revise-g3.md`](decisions/0004-revise-g3.md) | Revised Bonsai M2 host gate & pre-RTL replay gate. |
 | [`decisions/0005-withdraw-10-14-target.md`](decisions/0005-withdraw-10-14-target.md) | Pause of Bonsai 27B dense route (2.3–3.1 tok/s ceiling). |
 | [`decisions/0006-qwen4-specialized-engine.md`](decisions/0006-qwen4-specialized-engine.md) | Active pivot: Qwen4-35B-A3B + C++20/Clang/AVX2/Xbyak host + single FPGA matrix core. |
+| [`decisions/0007-prefill-ddr4-residency.md`](decisions/0007-prefill-ddr4-residency.md) | Phase-level DDR4 residency: paired decode / long-prefill maps (accepted in WP-3.2). |
+| [`../reports/`](../reports/) | Measured milestone reports; the latest is [`m6-128k-and-hardening.md`](../reports/m6-128k-and-hardening.md) (128k, snapshots, one-click verification, end-to-end summary). |
 | [`research/qwen4-ternary.md`](research/qwen4-ternary.md) | Qwen4-35B-A3B MoTE survey and release notes. |
 | [`research/32k-extrapolation.md`](research/32k-extrapolation.md) | 32k screening and 64k extrapolation methodology. |
 | [`research/qsa.md`](research/qsa.md) | QSA graft model notes and quality/speed evidence. |

@@ -1,10 +1,11 @@
 # TritFabric 计划
 
-> 状态：架构定型（ADR 0006，2026-12-06）。主线已正式从 Bonsai 2.5 27B dense
+> 状态：**M0–M6 全部完成（2026-12-09，M6 / WP-4.0 收尾发布）**，实测总表见仓库 `README.md` 与
+> `reports/m6-128k-and-hardening.md`。架构定型于 ADR 0006（2026-12-06）：主线已正式从 Bonsai 2.5 27B dense
 > （归档于 `backup/route-27b-dense-fpga`，回放 2.3–3.1 tok/s）切换为
 > **Qwen4-35B-A3B 三值 MoE (`AitherZeal-35B-v2-PTQ1_0-MoTE`) 特化异构引擎**。
 > 严守测量纪律：任何 tok/s 必须同时记录 `bytes/token`、上下文、batch、权重格式和
-> host/FPGA 分工；未复现或未上板的数字一律标注为估算（estimate）。
+> host/FPGA 分工；未复现或未上板的数字一律标注为估算（estimate）。§0 的目标值为立项时的回放估算，实测值见 §2 各门。
 
 ## 0. 一句话目标
 
@@ -46,7 +47,7 @@
 | **M3 自研 Host 引擎（C++20/Clang）** | `host/` 独立 Qwen4 引擎（Clang 23.1.7 ThinLTO+PGO、Xbyak v7.46、紧凑 `kv_rows` GQA-8 FA、并行 QSA、Prefix Snapshot、无损 N-gram `B=4` 投机、独立 BPE CLI） | ✅ **G3 全部通过（2026-12-07）**：64k `B=1` **14.42 tok/s（12T）/ 12.93 tok/s（6T）**（2.52 GB/tok）、非矩阵乘地板 **7.03 / 9.65 ms**、gap **0.18 ms**、峰值 RAM **8.04 GiB**、`rel L2 = 0.0` 全链路 bit-exact（见 `reports/m3-host-engine-g3.md`） |
 | **M4 FPGA 单一矩阵核心 RTL** | Arria 10 双格式矩阵核心（ALM `PTQ1_0`+FWHT-512 + DSP `Q4_K/Q6_K/BF16` 无损指数解码、`B=1..64`、72-bit DDR4 调度） | ✅ **G4 通过（实板，2026-12-09，3/3 次重复）**：`tf_shell.sof`（SHA-256 `BBB61CDD…17EB4F`）@ 175 MHz；DDR4 持续读 **36.47 GB/s**（`lm_head` 198.9 MiB，EMIF 峰值 95%；4/4 门控向量 33.6–36.5 GB/s，`DDR_RD` 计数器实测）；78/78 golden 向量 `relL2(exact) = 0`（与 RTL DSP 模型比特精确），对 M3 max `relL2` **7.9e-7**；`OP_NOP` 中位 **2.70 µs**；双通道 60 MiB 回环 bit-exact 7.08/7.10 GB/s；时序收敛（WP-2.2b）；芯片 50.4–51.7 °C（短时负载，长时满载浸泡待 M5 前补测）（见 `reports/m4-gate-g4-onboard.md`） |
 | **M5 异构集成（Host + 1768）** | 50/50 Trunk/`lm_head` TP + 55% 热点专家 Hit/Miss 并发 + 轮询 PCIe ring + `B=4` 投机 + `B=32..256` 冷 Prefill | **G5**：64k `B=1` ≥ **16 tok/s**（目标 17.5–19）；`B=4` 投机 ≥ **28 tok/s**；32k 冷 Prefill ≤ **3 min**；PCIe 同步 < 2 ms/step；质量与 oracle 一致。🔶 **WP-3.1b 实板（2026-12-09）：Decode 侧全部通过** — 软件重平衡后 64k `B=1` **20.85 tok/s**（12T，3/3；冻结 50/50 仅 12.27，Host 独立 15.37）、PCIe 同步 **1.42 ms/step**、64k `B=4` 投机 **30.35 tok/s**（64,584-token 复读型前缀，100% 接受；普通文本无增益）、投机逐 token/逐 logits 比特无损、质量 teacher-forced ΔNLL +0.0012（95% CI 含 0）（见 `reports/m5-live-heterogeneous.md`）。🔶 **WP-3.2 实板（2026-12-09，ADR 0007 accepted）**：阶段级 Prefill 驻留切换 0.06–0.15 s/向、实板 == DSP 模型比特一致、32k RULER/NoLiMa **10/10**（质量门通过）；**32k 冷 Prefill 7.21 min（Exact）/ 6.77 min（fast-math），64k 14.4 min — 未达 ≤ 3 / 6 min 门**（Host 独立 9.85 / 19.7 min；纯 Host 算子地板 3.56 / 7.3 min，见 `reports/m5-prefill-adr0007-g5.md`）。🔶 **WP-3.3 实板（2026-12-09）**：Host 2×6 BF16 Prefill GEMM（Xbyak，`hc_gemv` −40%，`rel L2 = 0`）+ u0/u1 交错微批 Host ∥ FPGA 流水（设备票据，≤ 2 组在途，逐比特一致）+ 按数值模式重平衡 Prefill 图：**32k 冷 Prefill 5.49 min（Exact）/ 5.17 min（fast-math）**（1.31×，设备忙 82%），64k 11.29 min，质量 10/10，decode 无回退（20.80 / `pgo-use` 20.87 tok/s）；**≤ 3 / 6 min 门仍未达**（纯 Host 算子地板 2.89 / 5.97 min，见 `reports/m5-wp33-prefill-opt.md`） |
-| **M6 128k 扩展与硬化** | 128k Q8 KV（1.40 GiB）、prefix snapshot、一键复现、CI 与完整报告 | **G6**：128k 质量与速度建档；一键复现通过 |
+| **M6 128k 扩展与硬化** | 128k Q8 KV（1.40 GiB）、prefix snapshot、一键复现、CI 与完整报告 | **G6**：128k 质量与速度建档；一键复现通过。✅ **WP-4.0 实板（2026-12-09）**：128k `B=1` Decode **20.44 tok/s**（实板 `pgo-use`，同次 64k 20.81）/ **15.01 tok/s**（纯 Host），bytes/tok Host 1,520.8 + FPGA DDR4 889.0 + PCIe 6.90 = 2,416.7 MB，PCIe 同步 1.47 ms/step；128k 冷 Prefill **23.15 min**（Exact，92.21 tok/s）/ 21.47 min（fast-math）；128k 快照 1.68 GB 落盘 11.25 s、**恢复 0.78 s**，与直接续算逐 token / 逐 logits 行比特一致；128k 多深度检索 + NoLiMa **5/6**（精确 needle 4/4，NoLiMa 1/2，预注册门通过）；峰值 Host RAM ≤ 11.8 GiB，芯片 ≤ 68.0 °C；一键脚本 `scripts/verify_tritfabric.ps1` 实跑：`-Mode gate-g4` / `-Mode test` / `-Mode all -Preset pgo-use` 均 PASS（退出码 0）；0 RTL / ABI 改动（见 `reports/m6-128k-and-hardening.md`） |
 
 ## 3. 各阶段详细任务与门
 
@@ -162,6 +163,39 @@
 - Prefix snapshot 落盘与秒级恢复；
 - 一键构建/校验/复现脚本、CI 配置校验与完整 benchmark 发布。
 
+**门 G6：** 128k Q8 全量 KV 的质量（预注册：6 题 ≥ 5/6，精确 needle ≥ 3/4，NoLiMa ≥ 1/2，无退化输出）与速度（实板 + 纯 Host，
+bytes/token、峰值 RAM、芯片温度）建档；128k Prefix Snapshot 落盘、秒级恢复且与直接续算逐比特一致；一键构建 / 校验 / 复现脚本实跑
+通过；报告与文档归档。
+
+**WP-4.0 状态（2026-12-09，实板，0 RTL / ABI 1.0 改动；`reports/m6-128k-and-hardening.md`）：**
+- **128k 代码审计**：`StateCache` / `Engine` / `bench_decode_profile` / `tritfabric` 在 `n_ctx` 131,072 与 132,096 下逐项核查（KV /
+  indexer 偏移、TFSS 分段与 64 位文件偏移、score 缓冲与 Top-K 暂存、FA 行偏移、CLI 上下文检查）——**未发现上限 / 溢出 / 索引 bug**；
+  新增回归测试锁定：`qsa_kernels` [4]（32,768 / 33,023 池精确 Top-K、单元 132,094 处 FA、`StateCache(132096)` 布局 / digest）、
+  `snapshot_synthetic_128k`（131,072 token 合成快照 1.7 GB 往返 + 两类拒载）、`cli_append_direct` / `cli_append_from_snapshot`
+  （新 CLI `--append-prompt-file` / `--trace-strict`）。
+- **128k Decode（`pgo-use`，12T，HIGH，3 × 32 步逐步中位数）**：实板 64k → 128k **48.05 → 48.92 ms/tok（20.81 → 20.44 tok/s，
+  −1.8%）**，bytes/tok Host 1,520.8 + FPGA DDR4 889.0 + PCIe 6.90 = **2,416.7 MB**，`fpga_wait` 1.06 ms、PCIe 同步 **1.47 ms/step**；
+  纯 Host 128k **66.63 ms/tok（15.01 tok/s）**（64k 15.25）；增长几乎全部来自 `qsa_indexer`（0.85 → 1.62 ms，与评分池数线性，
+  5 点曲线 64/80/96/112/128k），`qsa_topk` +0.06、`qsa_fa` +0.05 ms（QSA 每层只读 ~2,049 行）；132,096 上下文冒烟通过。
+- **128k 冷 Prefill（实板 ADR 0007 Prefill 图 + WP-3.3 微批流水，128,063 tok，页缓存预热后）**：**Exact 1,388.8 s = 23.15 min
+  （92.21 tok/s）**、`--fast-math` 1,288.4 s = 21.47 min（99.40 tok/s）；10.85 ms/tok（64k 10.49，增量 0.41 ms 来自 indexer），设备忙
+  76%，bytes/tok Host 33.4 + DDR4 60.9 + PCIe 5.49 = 99.7 MB；芯片 1 Hz 采样峰值 **68.0 °C**（fast-math 67.3 °C）。
+- **128k Prefix Snapshot**：`runs/snapshots/m6_128k.tfss` **1,678.7 MB**，落盘 **11.25 s**（E: HDD 写入受限），新进程恢复
+  **756 / 781 / 785 ms（中位 0.78 s）**；Q1 自快照作答与同进程直接续算（`--append-prompt-file`）**61 / 61 token 与 logits 行比特一致**，
+  同一快照在 132,096 与 131,072 引擎中 66 / 66 比特一致，第二遍 6 题答案文本完全一致。
+- **128k 多深度检索 + NoLiMa（实板，自快照逐题作答）**：128,063 token G2b 风格背景，needle 位于 5.0 / 35.0 / 65.0 / 94.9%，NoLiMa
+  线索位于 5.5% 与 65.4%（与问题零实词重叠，已审计），10 条干扰项；结果 **5/6**——精确 needle **4/4**，NoLiMa **1/2**（65% 素食 →
+  奶酪通过；5% 卫城 → 雅典未通过：答案逐一列出 6 位人物及其线索，说明 121k token 外的线索已被 QSA 检索到，但模型在 low 推理强度下
+  未完成隐含推理；去掉 128k 背景后 TritFabric 与 `llama.cpp` oracle 在 low / high 下均答对；纯 Host 128k Prefill + 作答与实板答案逐字相同，说明是模型在 121k 距离上的隐含推理局限而非 FPGA / 引擎数值问题）→
+  **预注册 G6 质量门通过**（记录 1 项未通过）；作答 decode 19.99–20.66 tok/s（页缓存温），2,376–2,393 MB/tok。
+- **内存**：128k 全量 Q8 KV 存储 1.54 GiB（Q8_0 K+V 1.33 GiB = 1.43 GB，即计划所写「1.40 GiB」，+ indexer 键 0.21 GiB）；
+  decode 基准峰值工作集 4.96 GiB（实板）/ 6.07 GiB（纯 Host），128k Prefill + 作答进程 10.7 GiB（fast-math 11.8 GiB），
+  均远低于 24 GiB 上限。
+- **一键脚本 `scripts/verify_tritfabric.ps1`**（自动导入 VS 2022 vcvars64 + LLVM 23.1.7 版本门 + CMake/Ninja；`-Mode build | test
+  | gate-g4 | bench | all`，结构化 PASS/FAIL 表 + `summary.md/json`）：实跑 `-Mode gate-g4`（release）**退出码 0**：78/78 `rel L2(exact) = 0`、门控向量 DDR4 读最低 33.57 GB/s（`lm_head` 36.49 GB/s）、`OP_NOP` 中位 2.70 µs、回环比特一致；`-Mode test`（release 核心回归 19 项）**19/19、退出码 0**；`-Mode all -Preset pgo-use` **退出码 0**（clean 构建 0 警告 → CTest 19/19 → 实板 G4 → 64k 20.85 / 128k 20.46 tok/s → 32k ADR 0007 冷 Prefill 5.49 min，与 WP-3.3 一致）。
+- **构建与测试**：M6 改动后重训 PGO（`runs/m6/pgo_train.cmd`），`release` 与 `pgo-use` 经脚本 clean 重建均 **64/64、0 warnings**；
+  CTest `release` 全量 **24/24**（新增 `cli_append_direct` / `cli_append_from_snapshot` / `snapshot_synthetic_128k`；oracle short / ctx4k / ctx8k `rel L2 = 0`），核心 19 项在 `release` 与 `pgo-use` 上均 19/19。
+
 ## 4. 风险与回退
 
 | 风险 | 触发条件 | 回退方案 |
@@ -181,9 +215,21 @@
 - `bytes/token`、`tok/s`（至少 3 次重复中位数）、峰值 Host RAM、FPGA DDR 利用率；
 - 质量：RULER/NoLiMa 与 oracle 配对差。
 
+一键复现（M6）：`pwsh -File scripts\verify_tritfabric.ps1 -Mode all [-Preset pgo-use]`（构建 0 警告 → CTest → 实板 Gate G4 →
+64k / 128k Decode 与 32k ADR 0007 Prefill 回归门，结构化 PASS/FAIL 表）；128k 质量与快照：`benchmarks/run_m6_128k_quality.py`
+（`build / warmup / prefill / restore / quality / prefill-fast / report`）。脚本从不烧录 / 改写 Flash / 重启板卡。
+
 ---
 
-**当前状态（2026-12-09，WP-3.3）：**
+**当前状态（2026-12-09，M6 / WP-4.0 —— 全部里程碑完成）：**
+- **M6（128k 扩展与工程硬化）完成**（见 `reports/m6-128k-and-hardening.md`）：0 RTL / ABI 改动；128k 代码审计无上限 / 溢出 / 索引
+  bug（新增 128k 回归测试）；实板 128k `B=1` Decode **20.44 tok/s**（64k 20.81，−1.8%，仅 QSA indexer 随上下文线性增长）、纯 Host
+  15.01 tok/s；128k 冷 Prefill **23.15 min**（Exact）/ 21.47 min（fast-math）；128k 快照 1.68 GB、恢复 **0.78 s** 且与直接续算逐比特
+  一致；128k 检索 + NoLiMa **5/6**（预注册门通过）；峰值 RAM ≤ 11.8 GiB、芯片 ≤ 68.0 °C；一键脚本 `scripts/verify_tritfabric.ps1`
+  实跑 `-Mode gate-g4` / `-Mode test` / `-Mode all` 全部 PASS。**G2b / G3 / G4 / G6 通过，G5 除 32k / 64k 冷 Prefill 时延（5.49 / 11.29 min vs ≤ 3 / 6 min）外全部通过**——该项受
+  Host 专属算子地板（2.89 / 5.97 min）约束，建议据实重定为本机实测 ~5.2–5.5 min（32k）或另立 RTL 工作包。
+
+**此前状态（2026-12-09，WP-3.3）：**
 - **阶段 3 WP-3.3（Host BF16 Prefill GEMM + 交错微批 Host ∥ FPGA Prefill 流水）完成**（见 `reports/m5-wp33-prefill-opt.md`）：0 RTL / ABI 改动；Xbyak 2×6 tinyBLAS 序 BF16 / F32 GEMM 达 FMA 上限（llvm-mca port 0/1 100%），`hc_gemv` 3.30 → 1.99 ms/tok，默认 Exact 路径 `rel L2 = 0`；u0/u1 微批流水 + 设备票据 + arena 环，与串行引擎逐比特一致（mock 与实板）；按数值模式的 Prefill 图默认（Exact 0.60 / out 0.85 / K 0，fast-math 0.55 / 0.80 / K 1）。**32k 冷 Prefill 7.21 → 5.49 min（Exact）、6.77 → 5.17 min（fast-math）**，64k 14.4 → 11.29 min，设备利用率 43% → 82%；G5 质量 10/10、decode 无回退（`release` 20.80 / `pgo-use` 20.87 tok/s）；**G5 的 32k ≤ 3 min / 64k ≤ 6 min 仍未达**（纯 Host 算子地板 2.89 / 5.97 min），建议据实重定该门。
 
 **此前状态（2026-12-09，WP-3.2）：**

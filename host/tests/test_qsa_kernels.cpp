@@ -9,16 +9,22 @@
 //   3. GQA-8 sparse FA: the row-tiled single-thread kernel, the 3-phase decode split
 //      (K pass / softmax / V pass over C = 1..6 slices) and the engine's dynamic decode
 //      layout (shuffled row chunks, separate S items, per-block V items) ==
-//      fa_q8_sparse_head per head.
+//      fa_q8_sparse_head per head;
+//   4. M6 128k contexts (n_ctx 131,072 / 132,096): exact Top-K over 32,768 / 33,023 pools
+//      with 1 / 6 / 12 slices, FA over rows up to cell 132,094, StateCache(132,096) layout
+//      (bounds, disjoint slices, linear offsets past 2^16 / 2^17 cells, digest of the last cell).
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <stdexcept>
 #include <vector>
 
+#include "tritfabric/config.hpp"
 #include "tritfabric/kernels.hpp"
+#include "tritfabric/state_cache.hpp"
 
 using namespace tritfabric;
 using namespace tritfabric::kern;
@@ -223,6 +229,11 @@ struct KvCache {
     std::vector<BlockQ8_0> k, v;  // [cell][2 heads][8 blocks]
 };
 
+// One FA case: the per-head reference vs (a) the row-tiled kernel, (b) the 3-phase decode split with C = 1..6 slices,
+// (c) the engine's dynamic decode layout (CA = 7 / 12 chunks); rows ascending and unique. Returns mismatching outputs.
+int fa_check_rows(const KvCache& kv, const std::vector<int32_t>& rows, const std::vector<float>& q, std::mt19937& rng,
+                  AlignedF& scratch, int& cases);
+
 void test_fa(std::mt19937& rng) {
     std::printf("[3] GQA-8 sparse FA vs per-head reference\n");
     std::normal_distribution<float> nd(0.0f, 1.0f);
@@ -254,6 +265,49 @@ void test_fa(std::mt19937& rng) {
         std::sort(rows.begin(), rows.end());
         std::vector<float> q(16 * 256);
         for (auto& x : q) x = nd(rng) * 3.0f;
+        mism += fa_check_rows(kv, rows, q, rng, scratch, cases);
+    }
+    std::printf("    %d FA cases (tiled, 3-phase C=1..6, dynamic CA=7/12 layout) bit-identical: %s\n", cases,
+                mism == 0 ? "yes" : "NO");
+
+    // Opt-in fast_math accuracy check (including -INFINITY initial max)
+    {
+        const int n = 257;
+        std::vector<int32_t> rows(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) rows[static_cast<size_t>(i)] = i * 3;
+        std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+        std::vector<float> q(16 * 256);
+        for (float& v : q) v = dist(rng);
+        std::vector<float> o_ref(16 * 256), o_fm(16 * 256);
+        AlignedF scr(kFaThreadFloats);
+        for (int g = 0; g < 2; ++g) {
+            fa_q8_sparse_gqa8(q.data() + g * 2048, kv.k.data() + g * 8, kv.v.data() + g * 8, CS, rows.data(), n, scale,
+                              o_ref.data() + g * 2048, scr.p, false);
+            fa_q8_sparse_gqa8(q.data() + g * 2048, kv.k.data() + g * 8, kv.v.data() + g * 8, CS, rows.data(), n, scale,
+                              o_fm.data() + g * 2048, scr.p, true);
+        }
+        double err2 = 0.0, ref2 = 0.0;
+        int nans = 0;
+        for (size_t i = 0; i < o_ref.size(); ++i) {
+            if (!std::isfinite(o_fm[i])) ++nans;
+            const double d = static_cast<double>(o_fm[i]) - static_cast<double>(o_ref[i]);
+            err2 += d * d;
+            ref2 += static_cast<double>(o_ref[i]) * static_cast<double>(o_ref[i]);
+        }
+        const double rl2 = ref2 > 0 ? std::sqrt(err2 / ref2) : std::sqrt(err2);
+        CHECK(nans == 0 && rl2 < 1e-6, "fa_q8_sparse_gqa8 fast_math: nans=%d rel_l2=%.3e", nans, rl2);
+        std::printf("    fa_q8_sparse_gqa8 fast_math vs exact: nans=%d rel_l2=%.3e (%s)\n", nans, rl2,
+                    (nans == 0 && rl2 < 1e-6) ? "ok" : "FAIL");
+    }
+}
+
+int fa_check_rows(const KvCache& kv, const std::vector<int32_t>& rows, const std::vector<float>& q, std::mt19937& rng,
+                  AlignedF& scratch, int& cases) {
+    const size_t CS = 16;
+    const float scale = 1.0f / 16.0f;
+    const int n = static_cast<int>(rows.size());
+    int mism = 0;
+    {
         // reference: per head
         std::vector<float> ref(16 * 256);
         for (int h = 0; h < 16; ++h) {
@@ -368,37 +422,188 @@ void test_fa(std::mt19937& rng) {
             ++cases;
         }
     }
-    std::printf("    %d FA cases (tiled, 3-phase C=1..6, dynamic CA=7/12 layout) bit-identical: %s\n", cases,
-                mism == 0 ? "yes" : "NO");
+    return mism;
+}
 
-    // Opt-in fast_math accuracy check (including -INFINITY initial max)
+// ---------------------------------------------------------------------------------------------
+// [4] M6 (WP-4.0): 128k contexts (n_ctx 131,072 and 132,096). Every index the decode / prefill paths derive from the
+// position must stay exact past 65,536 cells / 16,384 pools: exact Top-K over 32,768 / 33,023 pools (1 / 6 / 12
+// slices, the engine's 12-thread decode split), GQA-8 FA over rows up to cell 132,094 of a 132,096-cell Q8_0 cache, and
+// the StateCache layout at max_ctx 132,096 (every slice in bounds and disjoint, contiguous across 2^16 / 2^17 cells,
+// digest covering the last cell).
+// ---------------------------------------------------------------------------------------------
+
+void test_128k(std::mt19937& rng) {
+    std::printf("[4] 128k context: Top-K over 32,768 / 33,023 pools, FA rows up to cell 132,094, StateCache(132,096)\n");
+    // ---- (a) exact Top-K at the 128k pool counts (decode token at pos: nv = (pos + 1) / 4 complete pools + the tail)
     {
-        const int n = 257;
-        std::vector<int32_t> rows(static_cast<size_t>(n));
-        for (int i = 0; i < n; ++i) rows[static_cast<size_t>(i)] = i * 3;
-        std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+        std::uniform_real_distribution<float> ud(0.0f, 10.0f);
+        int checked = 0, fallbacks = 0, replays = 0;
+        for (const int pos : {131071, 132094}) {  // n_ctx 131,072: nv 32,768, no tail; 132,096: nv 33,023 + 3 tail cells
+            const int nv = (pos + 1) / 4;
+            const int n_pool_pad = kpool_pad(nv);
+            const int n_top = std::min(n_pool_pad, 512);
+            for (int kind = 0; kind < 4; ++kind) {  // continuous, coarse ties, zero-heavy, +inf + ties
+                for (int rep = 0; rep < 3; ++rep) {
+                    std::vector<float> sc(static_cast<size_t>(n_pool_pad), -INFINITY);
+                    for (int p = 0; p < nv; ++p) {
+                        float v = ud(rng);
+                        if (kind == 1) v = std::floor(v * 20.0f) / 20.0f;
+                        if (kind == 2) v = (rng() % 4u) ? 0.0f : v;
+                        if (kind == 3) v = (rng() % 200u == 0) ? INFINITY : std::floor(v * 100.0f);  // ~165 +inf < k
+                        sc[static_cast<size_t>(p)] = v;
+                    }
+                    // finite winners around the 2^16 / 2^17-cell boundaries and at the very end (kept in every kind)
+                    for (int p : {0, 16383, 16384, 32767, nv - 1}) sc[static_cast<size_t>(p)] = 1e30f;
+                    std::vector<int32_t> ref_rows(static_cast<size_t>(4 * 512 + 8)), idx(static_cast<size_t>(n_pool_pad));
+                    std::vector<float> sc_ref = sc;
+                    const int n_ref = qsa_select_rows(sc_ref.data(), n_pool_pad, n_top, pos, 4, idx.data(), ref_rows.data());
+                    CHECK(n_ref == 4 * n_top + (pos + 1) % 4, "128k reference row count %d (pos %d)", n_ref, pos);
+                    CHECK(ref_rows[static_cast<size_t>(n_ref - 1)] == (nv - 1) * 4 + 3 + (pos + 1) % 4,
+                          "128k: last row %d is not the last cell (pos %d)", ref_rows[static_cast<size_t>(n_ref - 1)], pos);
+                    for (bool scalar : {false, true}) {
+                        std::vector<int32_t> rows(static_cast<size_t>(4 * 512 + 8), -1), heap(static_cast<size_t>(n_top + 1));
+                        std::vector<uint64_t> bits(static_cast<size_t>(nv / 64 + 2));
+                        const int n = qsa_topk_replay(sc.data(), nv, n_top, pos, 4, scalar, heap.data(), bits.data(), rows.data());
+                        bool eq = n == n_ref;
+                        for (int i = 0; eq && i < n; ++i) eq = rows[static_cast<size_t>(i)] == ref_rows[static_cast<size_t>(i)];
+                        CHECK(eq, "128k replay differs (pos %d, kind %d, scalar %d)", pos, kind, scalar ? 1 : 0);
+                        ++replays;
+                    }
+                    for (int S : {1, 6, 12}) {
+                        std::vector<int32_t> rows(static_cast<size_t>(4 * 512 + 8), -1);
+                        bool bad = false;
+                        const int n = fast_select(sc, nv, n_top, pos, S, rows, bad);
+                        ++checked;
+                        CHECK(!bad, "128k: valid scores flagged bad (pos %d, kind %d)", pos, kind);
+                        if (n < 0) {  // legal only when a tie straddles the k-th score (then the engine replays)
+                            ++fallbacks;
+                            std::vector<float> v(sc.begin(), sc.begin() + nv);
+                            std::nth_element(v.begin(), v.begin() + (n_top - 1), v.end(), std::greater<float>());
+                            const float kth = v[static_cast<size_t>(n_top - 1)];
+                            const int ge = static_cast<int>(std::count_if(sc.begin(), sc.begin() + nv, [kth](float x) { return x >= kth; }));
+                            CHECK(ge > n_top, "128k: spurious fallback (pos %d, kind %d, S %d)", pos, kind, S);
+                            continue;
+                        }
+                        bool eq = n == n_ref;
+                        for (int i = 0; eq && i < n; ++i) eq = rows[static_cast<size_t>(i)] == ref_rows[static_cast<size_t>(i)];
+                        CHECK(eq, "128k row set differs (pos %d, kind %d, S %d): %d vs %d rows", pos, kind, S, n, n_ref);
+                    }
+                }
+            }
+        }
+        std::printf("    Top-K: %d fast-path selections (%d legal tie fallbacks), %d exact replays == partial_sort reference\n",
+                    checked, fallbacks, replays);
+    }
+    // ---- (b) GQA-8 FA over a 132,096-cell cache: 512 complete pools around the 2^16 / 2^17 cell boundaries + 3 tail cells
+    {
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        constexpr int kCells = 132096;
+        constexpr size_t CS = 16;
+        KvCache kv;
+        kv.n_cells = kCells;
+        kv.k.assign(static_cast<size_t>(kCells) * CS, BlockQ8_0{});
+        kv.v.assign(static_cast<size_t>(kCells) * CS, BlockQ8_0{});
+        std::vector<int32_t> pools = {0, 16383, 16384, 32767, 32768, 33022};
+        while (pools.size() < 512) {
+            const int32_t p = static_cast<int32_t>(rng() % 33023u);
+            if (std::find(pools.begin(), pools.end(), p) == pools.end()) pools.push_back(p);
+        }
+        std::sort(pools.begin(), pools.end());
+        std::vector<int32_t> rows;
+        for (int32_t p : pools)
+            for (int k = 0; k < 4; ++k) rows.push_back(p * 4 + k);
+        for (int32_t c : {132092, 132093, 132094}) rows.push_back(c);  // the tail of the token at pos 132,094
+        std::vector<float> tmp(256);
+        for (int32_t c : rows)
+            for (int h = 0; h < 2; ++h) {
+                for (auto& x : tmp) x = nd(rng);
+                quantize_row_q8_0(tmp.data(), kv.k.data() + static_cast<size_t>(c) * CS + h * 8, 256);
+                for (auto& x : tmp) x = nd(rng) * 2.0f;
+                quantize_row_q8_0(tmp.data(), kv.v.data() + static_cast<size_t>(c) * CS + h * 8, 256);
+            }
         std::vector<float> q(16 * 256);
-        for (float& v : q) v = dist(rng);
-        std::vector<float> o_ref(16 * 256), o_fm(16 * 256);
-        AlignedF scr(kFaThreadFloats);
-        for (int g = 0; g < 2; ++g) {
-            fa_q8_sparse_gqa8(q.data() + g * 2048, kv.k.data() + g * 8, kv.v.data() + g * 8, CS, rows.data(), n, scale,
-                              o_ref.data() + g * 2048, scr.p, false);
-            fa_q8_sparse_gqa8(q.data() + g * 2048, kv.k.data() + g * 8, kv.v.data() + g * 8, CS, rows.data(), n, scale,
-                              o_fm.data() + g * 2048, scr.p, true);
+        for (auto& x : q) x = nd(rng) * 3.0f;
+        AlignedF scratch(kFaThreadFloats);
+        int cases = 0;
+        const int mism = fa_check_rows(kv, rows, q, rng, scratch, cases);
+        std::printf("    FA: %zu rows (cells %d .. %d), %d layouts bit-identical to the per-head reference: %s\n", rows.size(), rows.front(),
+                    rows.back(), cases, mism == 0 ? "yes" : "NO");
+    }
+    // ---- (c) StateCache at max_ctx 132,096: layout, bounds, digest over the last cell
+    {
+        constexpr int kCtx = 132096;
+        StateCache sc(kCtx);
+        CHECK(sc.max_ctx() == kCtx && sc.max_pools() == kCtx / 4, "StateCache(132096): max_pools %d", sc.max_pools());
+        const size_t kv_expect = 2ull * cfg::N_QSA_LAYERS * kCtx * StateCache::kKvBlocksPerCell * sizeof(BlockQ8_0);
+        CHECK(sc.kv_bytes() == kv_expect, "StateCache(132096): kv_bytes %zu != %zu", sc.kv_bytes(), kv_expect);
+        struct Range {
+            const char* name;
+            int layer;
+            uintptr_t b, e;
+        };
+        std::vector<Range> rs;
+        auto add = [&rs](const char* name, int layer, const void* b, size_t bytes) {
+            rs.push_back({name, layer, reinterpret_cast<uintptr_t>(b), reinterpret_cast<uintptr_t>(b) + bytes});
+        };
+        const size_t cell_bytes = StateCache::kKvBlocksPerCell * sizeof(BlockQ8_0);
+        const size_t idx_bytes = StateCache::kIdxBlocks * sizeof(BlockQ8_0);
+        for (int L = 0; L < cfg::N_QSA_LAYERS; ++L) {
+            add("K", L, sc.k_cell(L, 0), static_cast<size_t>(kCtx) * cell_bytes);
+            add("V", L, sc.v_cell(L, 0), static_cast<size_t>(kCtx) * cell_bytes);
+            add("idx_raw", L, sc.idx_raw(L, 0), static_cast<size_t>(kCtx) * idx_bytes);
+            add("idx_pooled", L, sc.idx_pooled(L, 0), static_cast<size_t>(sc.max_pools()) * idx_bytes);
+            // the last cell / pool sits exactly where the slice ends, across the 2^16 / 2^17 cell boundaries
+            for (int c : {65535, 65536, 131071, 131072, kCtx - 1}) {
+                CHECK(reinterpret_cast<uintptr_t>(sc.k_cell(L, c)) == reinterpret_cast<uintptr_t>(sc.k_cell(L, 0)) + static_cast<size_t>(c) * cell_bytes,
+                      "K cell %d of layer %d is not at its linear offset", c, L);
+                CHECK(reinterpret_cast<uintptr_t>(sc.idx_raw(L, c)) == reinterpret_cast<uintptr_t>(sc.idx_raw(L, 0)) + static_cast<size_t>(c) * idx_bytes,
+                      "indexer cell %d of layer %d is not at its linear offset", c, L);
+            }
+            CHECK(reinterpret_cast<uintptr_t>(sc.idx_pooled(L, sc.max_pools() - 1)) + idx_bytes == rs.back().e, "last pool of layer %d", L);
         }
-        double err2 = 0.0, ref2 = 0.0;
-        int nans = 0;
-        for (size_t i = 0; i < o_ref.size(); ++i) {
-            if (!std::isfinite(o_fm[i])) ++nans;
-            const double d = static_cast<double>(o_fm[i]) - static_cast<double>(o_ref[i]);
-            err2 += d * d;
-            ref2 += static_cast<double>(o_ref[i]) * static_cast<double>(o_ref[i]);
+        add("gdn_state", -1, sc.gdn_state(0), static_cast<size_t>(cfg::N_GDN_LAYERS) * StateCache::kGdnStateFloats * sizeof(float));
+        add("gdn_conv", -1, sc.gdn_conv(0), static_cast<size_t>(cfg::N_GDN_LAYERS) * StateCache::kGdnConvFloats * sizeof(float));
+        add("ple_hist", -1, sc.ple_hist(), static_cast<size_t>(StateCache::kPleHistFloats) * sizeof(float));
+        add("tokens", -1, sc.tokens(), static_cast<size_t>(kCtx) * sizeof(int32_t));
+        std::sort(rs.begin(), rs.end(), [](const Range& a, const Range& b) { return a.b < b.b; });
+        int overlaps = 0;
+        for (size_t i = 0; i + 1 < rs.size(); ++i) overlaps += rs[i].e > rs[i + 1].b;
+        CHECK(overlaps == 0, "StateCache(132096): %d overlapping slices", overlaps);
+        CHECK(rs.back().e - rs.front().b <= sc.bytes(), "StateCache(132096): slices span %zu bytes > arena %zu",
+              static_cast<size_t>(rs.back().e - rs.front().b), sc.bytes());
+        // the last cell of every cache is writable and part of the digest
+        const int last = kCtx - 1;
+        for (int L = 0; L < cfg::N_QSA_LAYERS; ++L) {
+            std::memset(sc.k_cell(L, last), 0x11 + L, cell_bytes);
+            std::memset(sc.v_cell(L, last), 0x21 + L, cell_bytes);
+            std::memset(sc.idx_raw(L, last), 0x31 + L, idx_bytes);
+            std::memset(sc.idx_pooled(L, sc.max_pools() - 1), 0x41 + L, idx_bytes);
         }
-        const double rl2 = ref2 > 0 ? std::sqrt(err2 / ref2) : std::sqrt(err2);
-        CHECK(nans == 0 && rl2 < 1e-6, "fa_q8_sparse_gqa8 fast_math: nans=%d rel_l2=%.3e", nans, rl2);
-        std::printf("    fa_q8_sparse_gqa8 fast_math vs exact: nans=%d rel_l2=%.3e (%s)\n", nans, rl2,
-                    (nans == 0 && rl2 < 1e-6) ? "ok" : "FAIL");
+        sc.tokens()[last] = 248000;
+        sc.set_n_past(kCtx);
+        const uint64_t d0 = sc.digest();
+        reinterpret_cast<uint8_t*>(sc.v_cell(cfg::N_QSA_LAYERS - 1, last))[cell_bytes - 1] ^= 0x80;
+        const uint64_t d1 = sc.digest();
+        reinterpret_cast<uint8_t*>(sc.v_cell(cfg::N_QSA_LAYERS - 1, last))[cell_bytes - 1] ^= 0x80;
+        reinterpret_cast<uint8_t*>(sc.idx_pooled(cfg::N_QSA_LAYERS - 1, sc.max_pools() - 1))[0] ^= 0x01;
+        const uint64_t d2 = sc.digest();
+        reinterpret_cast<uint8_t*>(sc.idx_pooled(cfg::N_QSA_LAYERS - 1, sc.max_pools() - 1))[0] ^= 0x01;
+        const uint64_t d3 = sc.digest();
+        CHECK(d1 != d0 && d2 != d0 && d3 == d0, "StateCache(132096): digest does not cover the last V cell / pool");
+        sc.rewind_to(131072);
+        CHECK(sc.n_past() == 131072 && sc.digest() != d0, "StateCache(132096): rewind_to(131072)");
+        bool threw = false;
+        try {
+            sc.rewind_to(131073);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        CHECK(threw, "StateCache: rewind past n_past was accepted");
+        std::printf("    StateCache(132096): %zu slices in bounds and disjoint, KV %.1f MiB (Q8_0 K+V), arena %.1f MiB, "
+                    "digest covers the last cell / pool: %s\n",
+                    rs.size(), static_cast<double>(sc.kv_bytes()) / 1048576.0, static_cast<double>(sc.bytes()) / 1048576.0,
+                    (d1 != d0 && d2 != d0 && d3 == d0) ? "yes" : "NO");
     }
 }
 
@@ -409,6 +614,7 @@ int main() {
     test_scoring(rng);
     test_topk(rng);
     test_fa(rng);
+    test_128k(rng);
     std::printf("%s (%d failures)\n", g_fail == 0 ? "ALL PASS" : "FAILED", g_fail);
     return g_fail == 0 ? 0 : 1;
 }

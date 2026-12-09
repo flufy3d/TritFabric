@@ -130,6 +130,14 @@ double peak_ws_mib() {
     return static_cast<double>(pmc.PeakWorkingSetSize) / (1024.0 * 1024.0);
 }
 
+// M6: peak private commit (KV / state for the whole max_ctx, workspace, FPGA pinned buffers; the mapped GGUF is not
+// commit-charged), next to the peak working set (resident private + mapped weight pages)
+double peak_commit_mib() {
+    PROCESS_MEMORY_COUNTERS_EX pmc{};
+    GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc));
+    return static_cast<double>(pmc.PeakPagefileUsage) / (1024.0 * 1024.0);
+}
+
 double median(std::vector<double> v) {
     if (v.empty()) return 0.0;
     std::sort(v.begin(), v.end());
@@ -304,8 +312,8 @@ void print_ctx(const CtxResult& r, int steps) {
     std::printf("  %-16s %9.3f\n", "total_step", tot);
     std::printf("  %-16s %9.3f (%.2f%%, median of per-step total - sum)\n", "unaccounted_gap", r.gap_ms(),
                 100.0 * r.gap_ms() / tot);
-    std::printf("  qsa_indexer+qsa_topk %.3f ms   qsa_fa %.3f ms   peak working set %.0f MiB\n", idx_topk_ms(r),
-                r.op_ms(static_cast<int>(ProfOp::qsa_fa)), peak_ws_mib());
+    std::printf("  qsa_indexer+qsa_topk %.3f ms   qsa_fa %.3f ms   peak working set %.0f MiB   peak private commit %.0f MiB\n",
+                idx_topk_ms(r), r.op_ms(static_cast<int>(ProfOp::qsa_fa)), peak_ws_mib(), peak_commit_mib());
     if (g_fpga) {
         double tmin = 1e9, tmax = -1e9, tfirst = 0, tlast = 0;
         for (const auto& rr : r.reps)

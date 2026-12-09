@@ -229,6 +229,23 @@ add_test(NAME cli_snapshot_load
             --n-ctx 512 --n-gen 16 --no-stop --profile)
 set_tests_properties(cli_spec_snapshot_save cli_snapshot_load PROPERTIES TIMEOUT 900)
 set_tests_properties(cli_snapshot_load PROPERTIES DEPENDS cli_spec_snapshot_save)
+# M6 (WP-4.0): answering an appended question from a restored snapshot == continuing directly in one process
+# (prompt -> --snapshot-save -> --append-prompt-file segment -> decode), every token and logits row (--trace-strict)
+add_test(NAME cli_append_direct
+    COMMAND tritfabric --model "${TRITFABRIC_MODEL_GGUF}" --prompt-file "${TRITFABRIC_PROMPTS_DIR}/short.txt"
+            --n-ctx 512 --n-gen 12 --no-stop --snapshot-save "${TRITFABRIC_SNAPSHOT_DIR}/cli_append.tfss"
+            --append-prompt-file "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/append_question.txt"
+            --trace-out "${TRITFABRIC_SNAPSHOT_DIR}/cli_append_direct.trace")
+add_test(NAME cli_append_from_snapshot
+    COMMAND tritfabric --model "${TRITFABRIC_MODEL_GGUF}" --snapshot-load "${TRITFABRIC_SNAPSHOT_DIR}/cli_append.tfss"
+            --prompt-file "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/append_question.txt" --n-ctx 512 --n-gen 12 --no-stop
+            --trace-ref "${TRITFABRIC_SNAPSHOT_DIR}/cli_append_direct.trace" --trace-strict)
+set_tests_properties(cli_append_direct cli_append_from_snapshot PROPERTIES TIMEOUT 900)
+set_tests_properties(cli_append_from_snapshot PROPERTIES DEPENDS cli_append_direct)
+# M6: synthetic 131,072-token snapshot (the full 128k Q8 KV slice, ~1.7 GB on disk): digest round trip, foreign-model
+# and smaller-max_ctx refusals
+add_test(NAME snapshot_synthetic_128k COMMAND test_snapshot_and_spec --only snap128k --reps 2)
+set_tests_properties(snapshot_synthetic_128k PROPERTIES TIMEOUT 3600 LABELS long)
 
 # WP-2.1 frozen FPGA 1768 ABI: 72-byte DDR4 packers, 4.50 GiB DDR4 map, golden vectors
 set(TRITFABRIC_GOLDEN_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../runs/fpga-golden"
