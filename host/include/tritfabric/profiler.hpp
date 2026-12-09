@@ -106,6 +106,17 @@ struct ProfileStats {
     uint64_t qsa_w32_refs = 0, qsa_w32_uniq = 0;  // per 32-tok window
     uint64_t qsa_w64_refs = 0, qsa_w64_uniq = 0;  // per 64-tok window
 
+    // WP-3.1b M5 accelerator attribution per bucket (filled by a device backend bound with
+    // Fpga1768Backend::set_profile(); all zero on the host-only path). Bucket ticks above stay the
+    // wall time of the scope (host compute + these link / wait shares).
+    int64_t  acc_wait_ticks[kProfOps] = {};   // host blocked in the completion poll (FPGA critical path)
+    int64_t  acc_link_ticks[kProfOps] = {};   // activation staging + doorbell + output copy-out
+    uint64_t acc_cycles[kProfOps] = {};       // device core cycles (completion records)
+    uint64_t acc_descs[kProfOps] = {};        // device descriptors
+    uint64_t acc_doorbells[kProfOps] = {};
+    uint64_t acc_ddr_bytes[kProfOps] = {};    // device DDR4 bytes streamed (core_stream_words x 72)
+    uint64_t acc_pcie_bytes[kProfOps] = {};   // PCIe payload: activations up + outputs down
+
     void reset() noexcept { *this = ProfileStats{}; }
     void add_bytes(uint64_t n) noexcept { bytes[static_cast<int>(cur)] += n; }
 
@@ -122,6 +133,18 @@ struct ProfileStats {
         for (int i = 0; i < kProfOps; ++i) s += bytes[i];
         return s;
     }
+    static int64_t sum_of(const int64_t (&a)[kProfOps]) noexcept {
+        int64_t s = 0;
+        for (int i = 0; i < kProfOps; ++i) s += a[i];
+        return s;
+    }
+    static uint64_t sum_of(const uint64_t (&a)[kProfOps]) noexcept {
+        uint64_t s = 0;
+        for (int i = 0; i < kProfOps; ++i) s += a[i];
+        return s;
+    }
+    double acc_wait_ms() const noexcept { return qpc_to_ms(sum_of(acc_wait_ticks)); }
+    double acc_link_ms() const noexcept { return qpc_to_ms(sum_of(acc_link_ticks)); }
 };
 
 // RAII bucket timer. Scopes must not nest (the gap accounting relies on it).

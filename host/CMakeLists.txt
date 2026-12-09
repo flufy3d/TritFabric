@@ -179,7 +179,7 @@ target_link_libraries(bench_qsa_kernels PRIVATE tritfabric_core)
 add_executable(bench_decode_profile
     tests/bench_decode_profile.cpp
 )
-target_link_libraries(bench_decode_profile PRIVATE tritfabric_core)
+target_link_libraries(bench_decode_profile PRIVATE tritfabric_core)  # + tritfabric_fpga1768 (WP-3.1b, below)
 if (WIN32)
     target_link_libraries(bench_decode_profile PRIVATE psapi)
 endif()
@@ -192,7 +192,7 @@ set_tests_properties(bench_decode_profile_smoke PROPERTIES TIMEOUT 1800 LABELS b
 add_executable(tritfabric
     src/main.cpp
 )
-target_link_libraries(tritfabric PRIVATE tritfabric_core)
+target_link_libraries(tritfabric PRIVATE tritfabric_core)  # + tritfabric_fpga1768 (WP-3.1b, below)
 if (WIN32)
     target_link_libraries(tritfabric PRIVATE psapi)
 endif()
@@ -235,6 +235,8 @@ set(TRITFABRIC_GOLDEN_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../runs/fpga-golden"
     CACHE PATH "WP-2.1 DDR4 map + golden vector output (runs/fpga-golden)")
 add_library(tritfabric_fpga STATIC
     src/fpga_packer.cpp
+    # WP-3.1b pre-packed DDR4 images (ch0.bin / ch1.bin / manifest.json, XXH64 piece hashes)
+    src/fpga_image.cpp
 )
 target_link_libraries(tritfabric_fpga PUBLIC tritfabric_core)
 
@@ -289,6 +291,8 @@ add_library(tritfabric_fpga1768 STATIC
     src/fpga/transport_mock.cpp
     src/fpga/fpga1768_backend.cpp
     src/fpga/gate_g4.cpp
+    # WP-3.1b CLI integration (--fpga / --fpga-mock / --fpga-images, telemetry, temperature)
+    src/fpga/fpga_session.cpp
 )
 target_link_libraries(tritfabric_fpga1768 PUBLIC tritfabric_fpga)
 if (EXISTS "${TRITFABRIC_LAB_DIR}/projects/02_pcie_pio/driver/pcie_bar.h")
@@ -296,6 +300,12 @@ if (EXISTS "${TRITFABRIC_LAB_DIR}/projects/02_pcie_pio/driver/pcie_bar.h")
     target_compile_definitions(tritfabric_fpga1768 PRIVATE TRITFABRIC_HAVE_PCIE_BAR_H)
     target_link_libraries(tritfabric_fpga1768 PUBLIC setupapi)
 endif()
+
+# WP-3.1b: the CLI and the decode benchmark drive the FPGA backend (--fpga / --fpga-mock / --fpga-images)
+foreach(_t tritfabric bench_decode_profile)
+    target_link_libraries(${_t} PRIVATE tritfabric_fpga1768)
+    target_compile_definitions(${_t} PRIVATE "TRITFABRIC_ORACLE_ROOT=\"${TRITFABRIC_ORACLE_ROOT}\"")
+endforeach()
 
 add_executable(fpga_gate_g4_verify
     tools/fpga_gate_g4_verify.cpp
@@ -320,6 +330,12 @@ add_test(NAME fpga_gate_g4_mock COMMAND fpga_gate_g4_verify --mock)
 add_test(NAME fpga1768_backend COMMAND test_fpga1768_backend --model "${TRITFABRIC_MODEL_GGUF}")
 set_tests_properties(fpga_gate_g4_mock fpga1768_backend PROPERTIES TIMEOUT 3600)
 set_tests_properties(fpga_gate_g4_mock fpga1768_backend PROPERTIES DEPENDS fpga_export_golden)
+# WP-3.1b: rebalanced split + pre-packed images (writes ~4.8 GB to the build dir) + residency check +
+# MoE host share on the mock, bit-identical to the host-only engine
+add_test(NAME fpga1768_images_split
+    COMMAND test_fpga1768_backend --model "${TRITFABRIC_MODEL_GGUF}" --skip-golden --variant-only --n-gen 16
+            --images-dir "${CMAKE_BINARY_DIR}/fpga-images-test")
+set_tests_properties(fpga1768_images_split PROPERTIES TIMEOUT 3600 LABELS long DEPENDS fpga_export_golden)
 
 # WP-0.2b / WP-0.3 oracle + expert-hotness extraction tool (links the external llama.cpp oracle build)
 if (TRITFABRIC_BUILD_ORACLE_TOOLS)

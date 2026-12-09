@@ -11,9 +11,16 @@
 //      full 4.50 GiB map upload (read-back verified), oracle "short" prompt prefill + 64 greedy
 //      tokens == oracle generated_tokens and logits bit-identical (rel L2 == 0) to the host-only
 //      engine at every step; B = 64 prefill chunk and B = 4 speculative verify bit-identical too.
+//   6. WP-3.1b (--images-dir DIR): XXH64 test vectors; a rebalanced split (hc 0.25, hc_up 0.125, q4k
+//      0.375, lm_head 0.45, router host-only) planned in parallel, written as pre-packed images (ch0 / ch1 / manifest),
+//      signature checks (split / map changes rejected), image upload into a fresh mock, BAR0 MAP_HASH
+//      residency check (+ rejected after one corrupted DDR4 word), a corrupted image byte rejected by
+//      the piece XXH64, and the engine on that map with moe_host_share = 4: greedy tokens and logits
+//      bit-identical to the host-only engine.
 //
 // Usage: test_fpga1768_backend [--model GGUF] [--golden DIR] [--oracle-dir DIR] [--hotness JSON]
 //                              [--threads N] [--n-gen N] [--skip-engine] [--skip-golden]
+//                              [--images-dir DIR] [--variant-only] [--variant-n-gen N]
 #include <algorithm>
 #include <cmath>
 #include <cstdarg>
@@ -29,6 +36,7 @@
 #include "tritfabric/engine.hpp"
 #include "tritfabric/fpga1768_backend.hpp"
 #include "tritfabric/fpga_gate_g4.hpp"
+#include "tritfabric/fpga_image.hpp"
 #include "tritfabric/fpga_packer.hpp"
 #include "tritfabric/fpga_transport.hpp"
 #include "tritfabric/json_lite.hpp"
@@ -330,8 +338,43 @@ void print_tel(const char* what, const FpgaTelemetry& t, double n_tok) {
                 static_cast<unsigned long long>(t.flushes));
 }
 
+// ---- 6. WP-3.1b ------------------------------------------------------------------------------
+void test_xxh64() {
+    // libxxhash 0.8.4 reference values (python-xxhash 4.1.0); the xsum sanity buffer exercises the 8-byte tail
+    // (14 bytes) and the 32-byte stripes (222 bytes)
+    {
+        std::vector<uint8_t> sb(222);
+        uint64_t g = 2654435761ull;
+        for (auto& b : sb) {
+            b = static_cast<uint8_t>(g >> 56);
+            g *= 11400714785074694797ull;
+        }
+        check(xxh64(sb.data(), 14) == 0x8282DCC4994E35C8ull && xxh64(sb.data(), 14, 2654435761ull) == 0xC3BD6BF63DEB6DF0ull &&
+                  xxh64(sb.data(), 222) == 0xB641AE8CB691C174ull && xxh64(sb.data(), 222, 2654435761ull) == 0x20CB8AB7AE10C14Aull,
+              fmt("XXH64 xsum sanity buffer: len 14 = 0x%016llX, len 222 = 0x%016llX (want 0x8282DCC4994E35C8 / 0xB641AE8CB691C174)",
+                  static_cast<unsigned long long>(xxh64(sb.data(), 14)), static_cast<unsigned long long>(xxh64(sb.data(), 222))));
+    }
+    const char* s1 = "Nobody inspects the spammish repetition";
+    check(xxh64("", 0) == 0xEF46DB3751D8E999ull, fmt("XXH64(\"\") = 0x%016llX (want 0xEF46DB3751D8E999)", static_cast<unsigned long long>(xxh64("", 0))));
+    check(xxh64(s1, std::strlen(s1)) == 0xFBCEA83C8A378BF1ull,
+          fmt("XXH64(\"%s\") = 0x%016llX (want 0xFBCEA83C8A378BF1)", s1, static_cast<unsigned long long>(xxh64(s1, std::strlen(s1)))));
+    check(xxh64("xxhash", 6) == 0x32DD38952C4BC720ull, fmt("XXH64(\"xxhash\") = 0x%016llX (want 0x32DD38952C4BC720)",
+                                                           static_cast<unsigned long long>(xxh64("xxhash", 6))));
+    check(xxh64("xxhash", 6, 20141025) == 0xB559B98D844E0635ull, fmt("XXH64(\"xxhash\", seed 20141025) = 0x%016llX (want 0xB559B98D844E0635)",
+                                                                     static_cast<unsigned long long>(xxh64("xxhash", 6, 20141025))));
+}
+
+struct RefRun {
+    std::vector<int32_t> tokens;
+    std::vector<std::vector<float>> logits;
+};
+
+void test_variant(const Qwen4Model& model, const fs::path& model_path, const fs::path& hot_path, const HotnessData& hot,
+                  const std::vector<int32_t>& prompt, const RefRun& ref, const EngineOptions& eo, int threads, const fs::path& dir,
+                  int n_gen);
+
 void test_engine(const fs::path& model_path, const fs::path& oracle_dir, const fs::path& hot_path, const fs::path& golden,
-                 int threads, int n_gen) {
+                 int threads, int n_gen, const fs::path& images_dir, bool variant_only, int variant_n_gen) {
     std::printf("[5] Qwen4Engine + Fpga1768Backend(mock): 50/50 trunk / lm_head TP + Hit/Miss MoE\n");
     const json::Value man = json::parse_file(oracle_dir / "manifest.json");
     const std::vector<int32_t> prompt = man.get("prompt_tokens")->ints();
@@ -381,6 +424,11 @@ void test_engine(const fs::path& model_path, const fs::path& oracle_dir, const f
     for (int i = 0; i < n_gen; ++i) same += ref.tokens[static_cast<size_t>(i)] == oracle_gen[static_cast<size_t>(i)];
     check(same == static_cast<size_t>(n_gen), fmt("host-only engine: %zu / %d greedy tokens == oracle (%.2f tok/s incl. prefill)", same, n_gen,
                                                   1000.0 * n_gen / ref.ms));
+    if (!images_dir.empty()) {
+        RefRun rr{ref.tokens, ref.logits};
+        test_variant(model, model_path, hot_path, hot, prompt, rr, eo, threads, images_dir, std::min(variant_n_gen, n_gen));
+    }
+    if (variant_only) return;
 
     // ---- mock FPGA: upload the full 4.50 GiB map
     MockOptions mo;
@@ -475,14 +523,166 @@ void test_engine(const fs::path& model_path, const fs::path& oracle_dir, const f
     check(ms.errors == 0, "no descriptor failed in the mock");
 }
 
+void test_variant(const Qwen4Model& model, const fs::path& model_path, const fs::path& hot_path, const HotnessData& hot,
+                  const std::vector<int32_t>& prompt, const RefRun& ref, const EngineOptions& eo, int threads, const fs::path& dir,
+                  int n_gen) {
+    std::printf("[6] WP-3.1b: rebalanced split + pre-packed images + residency check + MoE host share (mock)\n");
+    test_xxh64();
+    ThreadPoolOptions po;
+    po.n_threads = threads;
+    po.pin_threads = false;
+    ThreadPool pool(po);
+    const DdrMap frozen = plan_ddr_map(model.w, hot);
+    {
+        PlanOptions p2;
+        p2.pool = &pool;
+        check(plan_ddr_map(model.w, hot, p2).hash == frozen.hash, "parallel planner (default split) reproduces the frozen map hash");
+    }
+    SplitConfig sp;
+    sp[SplitClass::Hc] = 0.25;
+    sp[SplitClass::HcUp] = 0.125;
+    sp[SplitClass::Q4K] = 0.375;
+    sp[SplitClass::LmHead] = 0.45;
+    sp[SplitClass::F32] = 0.0;  // router entirely on the host (no DDR4 region)
+    PlanOptions plo;
+    plo.split = sp;
+    plo.pool = &pool;
+    const DdrMap map = plan_ddr_map(model.w, hot, plo);
+    const std::string verr = verify_ddr_map(map);
+    check(verr.empty(), "rebalanced map invariants" + (verr.empty() ? std::string() : ": " + verr));
+    check(map.hash != frozen.hash && map.n_slots > frozen.n_slots && map.host_only.size() == frozen.host_only.size() + 40,
+          fmt("rebalanced map {%s}: hash 0x%016llX != frozen, %u expert slots (frozen %u, +%u), %zu host-only matrices (+40 routers)",
+              map.split.describe().c_str(), static_cast<unsigned long long>(map.hash), map.n_slots, frozen.n_slots, map.n_slots - frozen.n_slots,
+              map.host_only.size()));
+    bool rows_ok = true;
+    for (const Region& r : map.regions) {
+        if (r.kind != RegionKind::Trunk && r.kind != RegionKind::LmHead) continue;
+        const double f = map.split[split_class_of(r.name, r.type, r.kind == RegionKind::LmHead)];
+        const int64_t D = r.split.dev_end - r.split.dev_begin;
+        // rebalanced Q6_K stripes are whole 3-row bundles; classes left at 0.5 keep the frozen split (tail bundles allowed)
+        rows_ok = rows_ok && D == device_rows(r.M, f, r.fmt) && D % 2 == 0 && r.split.ch_rows[0] == r.split.ch_rows[1] &&
+                  (r.fmt != PackFmt::Q6_K || f == 0.5 || r.split.ch_rows[0] % 3 == 0);
+    }
+    check(rows_ok, "every device region holds device_rows(M, f) rows in lockstep stripes (rebalanced Q6_K: whole 3-row bundles)");
+
+    const ImageSignature sig = make_image_signature(*model.gguf, model_path, hot_path, map);
+    const ImageWriteReport wr = write_fpga_images(model.w, map, hot, sig, dir, &pool);
+    check(wr.words_per_ch == map.used_words[0] && wr.n_pieces == (wr.words_per_ch + kImagePieceWords - 1) / kImagePieceWords,
+          fmt("images written: 2 x %llu words (%.3f GiB) in %llu pieces, pack %.1f s + writes %.1f s", static_cast<unsigned long long>(wr.words_per_ch),
+              static_cast<double>(wr.bytes_total) / (1ull << 30), static_cast<unsigned long long>(wr.n_pieces), wr.pack_seconds, wr.write_seconds));
+    const ImageManifest man = read_image_manifest(dir);
+    check(image_mismatch(dir, man, sig).empty() && man.sig.map_hash == map.hash && man.ch[0].root == wr.root[0] && man.ch[1].root == wr.root[1],
+          "manifest round trip: signature matches, roots match the writer");
+    {
+        ImageSignature s2 = sig;
+        s2.split[SplitClass::Hc] = 0.30;
+        const std::string why = image_mismatch(dir, man, s2);
+        check(!why.empty(), "a different split is rejected: " + why);
+        const std::string why2 = image_mismatch(dir, man, make_image_signature(*model.gguf, model_path, hot_path, frozen));
+        check(!why2.empty(), "the frozen map's signature is rejected: " + why2);
+    }
+
+    MockOptions mo;
+    mo.compute_threads = 4;
+    MockFpgaTransport mock(mo);
+    Fpga1768Options bo;
+    bo.moe_host_share = 4;
+    Fpga1768Backend be(mock, bo);
+    be.open();
+    check(!be.resident_matches(man, map, 16, nullptr, &pool), "a fresh mock DDR4 is not resident (MAP_HASH 0)");
+    const UploadReport up = be.upload_images(dir, man, map, &pool);
+    check(up.mismatches == 0 && up.verified_pieces > 2 && up.descriptors == man.n_pieces(),
+          fmt("image upload: %.3f GiB in %llu H2D descriptors, %.2f s (file reads %.2f s, xxh64 %.2f s), %llu pieces read back, 0 mismatches",
+              static_cast<double>(up.ddr_bytes) / (1ull << 30), static_cast<unsigned long long>(up.descriptors), up.seconds, up.read_seconds,
+              up.hash_seconds, static_cast<unsigned long long>(up.verified_pieces)));
+    {  // the image bytes in DDR4 == pack_slot / pack_region of the same map
+        std::vector<uint8_t> want, got(size_t{kExpSlotWordsPerCh} * kDdrWordBytes);
+        const uint32_t sl = map.n_slots - 1;
+        pack_slot(model.w, map, sl, 0, want);
+        mock.ddr_read(0, map.expert_base + sl * kExpSlotWordsPerCh, got.data(), kExpSlotWordsPerCh);
+        check(want == got, "last expert slot (Ch0) in mock DDR4 == pack_slot");
+    }
+    UploadReport rr;
+    const bool resident = be.resident_matches(man, map, 16, &rr, &pool);
+    check(resident && rr.mismatches == 0 && rr.verified_pieces > 2,
+          fmt("resident: MAP_HASH == map and %llu read-back pieces match (%.3f s)", static_cast<unsigned long long>(rr.verified_pieces), rr.seconds));
+    {
+        uint8_t w[kDdrWordBytes];
+        mock.ddr_read(1, 100, w, 1);
+        w[7] ^= 0x10;
+        mock.ddr_write(1, 100, w, 1);
+        check(!be.resident_matches(man, map, 16, nullptr, &pool), "one flipped DDR4 bit in piece 0 (Ch1) -> not resident");
+        w[7] ^= 0x10;
+        mock.ddr_write(1, 100, w, 1);
+    }
+    {  // a corrupted image byte is caught by its piece hash before it is sent
+        const fs::path f1 = dir / man.ch[1].file;
+        const uint64_t off = 3 * kImagePieceBytes + 12345;
+        FILE* f = _wfopen(f1.c_str(), L"r+b");
+        uint8_t b = 0;
+        _fseeki64(f, static_cast<int64_t>(off), SEEK_SET);
+        std::fread(&b, 1, 1, f);
+        const uint8_t nb = static_cast<uint8_t>(b ^ 0x5A);
+        _fseeki64(f, static_cast<int64_t>(off), SEEK_SET);
+        std::fwrite(&nb, 1, 1, f);
+        std::fclose(f);
+        std::string what;
+        try {
+            be.upload_images(dir, man, map, &pool);
+        } catch (const std::exception& e) {
+            what = e.what();
+        }
+        check(what.find("XXH64") != std::string::npos, "corrupted image byte rejected: " + what);
+        check(mock.read32(reg::kMapHashLo) == 0 && mock.read32(reg::kMapHashHi) == 0, "MAP_HASH stays 0 after the failed load");
+        f = _wfopen(f1.c_str(), L"r+b");
+        _fseeki64(f, static_cast<int64_t>(off), SEEK_SET);
+        std::fwrite(&b, 1, 1, f);
+        std::fclose(f);
+        const UploadReport up2 = be.upload_images(dir, man, map, &pool);
+        check(up2.mismatches == 0, "restored image uploads again");
+    }
+
+    EngineOptions eb = eo;
+    eb.accel = &be;
+    Qwen4Engine B(model, eb);
+    check(be.supports_moe_offload() && be.device_matrices() > 250,
+          fmt("engine on the rebalanced map: device rows of %d matrices, host FOR-32 %.1f MiB", be.device_matrices(),
+              static_cast<double>(B.for32_bytes()) / 1048576.0));
+    be.reset_telemetry();
+    const Trace dev = greedy(B, prompt, n_gen);
+    const FpgaTelemetry tel = be.telemetry();
+    size_t tok_same = 0, rows_exact = 0, bd_total = 0;
+    double max_rel = 0;
+    for (int i = 0; i < n_gen; ++i) tok_same += dev.tokens[static_cast<size_t>(i)] == ref.tokens[static_cast<size_t>(i)];
+    const size_t nr = std::min(dev.logits.size(), std::min(ref.logits.size(), static_cast<size_t>(n_gen)));
+    for (size_t k = 0; k < nr; ++k) {
+        size_t bd = 0;
+        max_rel = std::max(max_rel, rel_l2(dev.logits[k], ref.logits[k], &bd));
+        bd_total += bd;
+        rows_exact += bd == 0;
+    }
+    check(tok_same == static_cast<size_t>(n_gen) && rows_exact == nr && max_rel == 0.0,
+          fmt("rebalanced + host share: %zu / %d greedy tokens and %zu / %zu logits rows bit-identical to host-only (max rel L2 %.3g, %zu differing floats)",
+              tok_same, n_gen, rows_exact, nr, max_rel, bd_total));
+    print_tel("rebalanced decode run", tel, static_cast<double>(prompt.size()) + n_gen);
+    check(tel.hot_expert_shared > 0 && tel.hot_expert_hits > 0 && tel.flushes == 0,
+          fmt("host share active: %llu resident slots on the host, %llu on the device, 0 arena flushes",
+              static_cast<unsigned long long>(tel.hot_expert_shared), static_cast<unsigned long long>(tel.hot_expert_hits)));
+    uint64_t cls_desc = 0;
+    for (int c = 0; c < kDevClasses; ++c) cls_desc += tel.cls[c].descriptors;
+    check(cls_desc == tel.tp_descriptors + tel.moe_descriptors && tel.cls[static_cast<int>(SplitClass::F32)].descriptors == 0,
+          fmt("per-class telemetry covers all %llu descriptors; no router descriptor (router host-only)", static_cast<unsigned long long>(cls_desc)));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     fs::path model = TRITFABRIC_MODEL_GGUF, golden = TRITFABRIC_GOLDEN_DIR;
     fs::path oracle = fs::path(TRITFABRIC_ORACLE_ROOT) / "short";
     fs::path hotp = fs::path(TRITFABRIC_ORACLE_ROOT) / "hotness_3domain.json";
-    int threads = 6, n_gen = 64;
-    bool skip_engine = false, skip_golden = false;
+    int threads = 6, n_gen = 64, variant_n_gen = 16;
+    bool skip_engine = false, skip_golden = false, variant_only = false;
+    fs::path images_dir;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (i + 1 < argc && a == "--model") model = argv[++i];
@@ -493,9 +693,13 @@ int main(int argc, char** argv) {
         else if (i + 1 < argc && a == "--n-gen") n_gen = std::atoi(argv[++i]);
         else if (a == "--skip-engine") skip_engine = true;
         else if (a == "--skip-golden") skip_golden = true;
+        else if (i + 1 < argc && a == "--images-dir") images_dir = argv[++i];
+        else if (a == "--variant-only") variant_only = true;
+        else if (i + 1 < argc && a == "--variant-n-gen") variant_n_gen = std::atoi(argv[++i]);
         else {
             std::fprintf(stderr, "usage: test_fpga1768_backend [--model GGUF] [--golden DIR] [--oracle-dir DIR] [--hotness JSON]\n"
-                                 "                             [--threads N] [--n-gen N] [--skip-engine] [--skip-golden]\n");
+                                 "                             [--threads N] [--n-gen N] [--skip-engine] [--skip-golden]\n"
+                                 "                             [--images-dir DIR] [--variant-only] [--variant-n-gen N]\n");
             return 2;
         }
     }
@@ -504,7 +708,7 @@ int main(int argc, char** argv) {
         test_ring();
         test_loopback();
         if (!skip_golden) test_golden(golden);
-        if (!skip_engine) test_engine(model, oracle, hotp, golden, threads, n_gen);
+        if (!skip_engine) test_engine(model, oracle, hotp, golden, threads, n_gen, images_dir, variant_only, variant_n_gen);
     } catch (const std::exception& e) {
         std::printf("  [FAIL] exception: %s\n", e.what());
         ++g_fail;

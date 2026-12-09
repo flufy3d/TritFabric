@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -14,6 +15,7 @@
 #include "tritfabric/json_lite.hpp"
 #include "tritfabric/kernels.hpp"
 #include "tritfabric/moe_ptq1.hpp"
+#include "tritfabric/thread_pool.hpp"
 
 namespace tritfabric::fpga {
 
@@ -422,6 +424,70 @@ ChannelSplit device_split(int64_t M) {
     return s;
 }
 
+ChannelSplit device_split_rows(int64_t M, int64_t D) {
+    if (M < 0 || D < 0 || D > M || D % 2 != 0)
+        throw std::invalid_argument("fpga_packer: device_split_rows: D = " + std::to_string(D) + " of M = " + std::to_string(M) +
+                                    " (need an even D in [0, M])");
+    ChannelSplit s;
+    s.M = M;
+    s.host_begin = 0;
+    s.host_end = M - D;
+    s.dev_begin = s.host_end;
+    s.dev_end = M;
+    s.ch_rows[0] = s.ch_rows[1] = D / 2;
+    s.ch_begin[0] = s.dev_begin;
+    s.ch_begin[1] = s.dev_begin + D / 2;
+    return s;
+}
+
+const char* split_class_name(SplitClass c) {
+    switch (c) {
+        case SplitClass::Hc: return "hc";
+        case SplitClass::Q4K: return "q4k";
+        case SplitClass::Q6K: return "q6k";
+        case SplitClass::LmHead: return "lm_head";
+        case SplitClass::Bf16: return "bf16";
+        case SplitClass::F32: return "f32";
+        case SplitClass::HcUp: return "hc_up";
+    }
+    return "?";
+}
+
+SplitClass split_class_of(const std::string& n, GgmlType t, bool lm_head) {
+    if (lm_head) return SplitClass::LmHead;
+    if (t == GgmlType::BF16) {
+        if (n.find("hc_") == std::string::npos) return SplitClass::Bf16;
+        return n.find("_up.weight") != std::string::npos ? SplitClass::HcUp : SplitClass::Hc;
+    }
+    if (t == GgmlType::Q4_K) return SplitClass::Q4K;
+    if (t == GgmlType::Q6_K) return SplitClass::Q6K;
+    return SplitClass::F32;
+}
+
+bool SplitConfig::is_default() const {
+    for (double f : frac)
+        if (f != 0.5) return false;
+    return true;
+}
+
+std::string SplitConfig::describe() const {
+    std::string s;
+    char b[48];
+    for (int i = 0; i < kNumSplitClasses; ++i) {
+        std::snprintf(b, sizeof(b), "%s%s=%.3f", i ? " " : "", split_class_name(static_cast<SplitClass>(i)), frac[i]);
+        s += b;
+    }
+    return s;
+}
+
+int64_t device_rows(int64_t M, double f, PackFmt fmt) {
+    if (!(f >= 0.0 && f <= 1.0)) throw std::invalid_argument("fpga_packer: device row fraction outside [0, 1]");
+    if (f == 0.5) return M - M / 2;  // the frozen split (device_split)
+    const int64_t g = fmt == PackFmt::Q6_K ? 2 * int64_t{kQ6kBundleRows} : 2;
+    const int64_t D = static_cast<int64_t>(std::llround(static_cast<double>(M) * f / static_cast<double>(g))) * g;
+    return std::clamp<int64_t>(D, 0, M - M % g);
+}
+
 void pack_expert(const uint8_t* gate, const uint8_t* up, const uint8_t* down, int ch, std::vector<uint8_t>& out) {
     constexpr int64_t kGuNb = cfg::N_EMBD / QK_PTQ1_0, kDnNb = cfg::FFN_EXP / QK_PTQ1_0;
     constexpr size_t gurb = kGuNb * kPtq1BlockBytes, dnrb = kDnNb * kPtq1BlockBytes;
@@ -573,7 +639,7 @@ PackFmt fmt_of(GgmlType t, PackFmt bf16_fmt, const std::string& name) {
     }
 }
 
-Region make_region(RegionKind kind, const TensorView& t, int layer, PackFmt bf16_fmt, For32Stats* st) {
+Region make_region(RegionKind kind, const TensorView& t, int layer, PackFmt bf16_fmt, For32Stats* st, const ChannelSplit& split) {
     Region r;
     r.kind = kind;
     r.name = std::string(t.name);
@@ -584,7 +650,7 @@ Region make_region(RegionKind kind, const TensorView& t, int layer, PackFmt bf16
     r.K = t.ne[0];
     r.M = t.n_dims >= 2 ? t.ne[1] : 1;
     r.tensor = &t;
-    r.split = device_split(r.M);
+    r.split = split;
     const size_t rb = ggml_row_bytes(t.type, r.K);
     for (int ch = 0; ch < 2; ++ch) {
         const int64_t rows = r.split.ch_rows[ch];
@@ -625,14 +691,78 @@ DdrMap plan_ddr_map(const Qwen4Weights& w, const HotnessData& hot, const PlanOpt
     cur += hdr.reserved;
     m.regions.push_back(hdr);
 
+    m.split = opt.split;
+    m.bf16_fmt = opt.bf16_fmt;
+    const auto host_region = [](const TensorView* t, int layer) {
+        Region h;
+        h.kind = RegionKind::Trunk;
+        h.name = std::string(t->name);
+        h.layer = layer;
+        h.type = t->type;
+        h.K = t->ne[0];
+        h.M = t->n_dims >= 2 ? t->ne[1] : 1;
+        h.split = ChannelSplit{h.M, 0, h.M, h.M, h.M, {h.M, h.M}, {0, 0}};
+        h.tensor = t;
+        return h;
+    };
+    // entries in map order; host_only entries keep their position (shared expert after its layer)
+    struct Entry {
+        RegionKind kind;
+        const TensorView* t;
+        int layer;
+        bool host_only;
+        ChannelSplit split;
+        Region r;
+        For32Stats st;
+    };
+    std::vector<Entry> ents;
     const auto add = [&](RegionKind kind, const TensorView* t, int layer) {
         if (!t) return;
-        Region r = make_region(kind, *t, layer, opt.bf16_fmt, &m.for32);
+        const std::string nm(t->name);
+        const int64_t M = t->n_dims >= 2 ? t->ne[1] : 1;
+        const PackFmt f = fmt_of(t->type, opt.bf16_fmt, nm);
+        const double frac = opt.split[split_class_of(nm, t->type, kind == RegionKind::LmHead)];
+        Entry e{kind, t, layer, false, {}, {}, {}};
+        if (frac == 0.5) {
+            e.split = device_split(M);  // frozen WP-2.1 split
+        } else {
+            const int64_t D = device_rows(M, frac, f);
+            e.host_only = D == 0;
+            if (D > 0) e.split = device_split_rows(M, D);
+        }
+        ents.push_back(std::move(e));
+    };
+    for (int il = 0; il < cfg::N_LAYERS; ++il) {
+        const LayerWeights& lw = w.layers[static_cast<size_t>(il)];
+        for (const TensorView* t : fpga_trunk(lw)) add(RegionKind::Trunk, t, il);
+        for (const TensorView* t : host_trunk(lw))
+            if (t) ents.push_back(Entry{RegionKind::Trunk, t, il, true, {}, {}, {}});
+    }
+    add(RegionKind::Trunk, w.output_hc_down, cfg::N_LAYERS);
+    add(RegionKind::Trunk, w.output_hc_up, cfg::N_LAYERS);
+    add(RegionKind::LmHead, w.output, cfg::N_LAYERS);
+    // size every device region (FOR-32 word counts scan the device rows; independent -> parallel)
+    const auto size_one = [&](int64_t i) {
+        Entry& e = ents[static_cast<size_t>(i)];
+        if (!e.host_only) e.r = make_region(e.kind, *e.t, e.layer, opt.bf16_fmt, &e.st, e.split);
+    };
+    if (opt.pool)
+        opt.pool->parallel_for(static_cast<int64_t>(ents.size()), [&](int64_t b, int64_t e, int) {
+            for (int64_t i = b; i < e; ++i) size_one(i);
+        });
+    else
+        for (int64_t i = 0; i < static_cast<int64_t>(ents.size()); ++i) size_one(i);
+    for (Entry& e : ents) {
+        if (e.host_only) {
+            m.host_only.push_back(host_region(e.t, e.layer));
+            continue;
+        }
+        Region& r = e.r;
         r.word_addr = cur;
         cur += r.reserved;
         const uint64_t src = r.src_bytes[0] + r.src_bytes[1];
         const uint64_t pk = (uint64_t{r.words[0]} + r.words[1]) * kDdrWordBytes;
-        if (kind == RegionKind::LmHead) {
+        if (r.kind == RegionKind::LmHead) {
             m.lm_src_bytes += src;
             m.lm_packed_bytes += pk;
         } else {
@@ -643,28 +773,11 @@ DdrMap plan_ddr_map(const Qwen4Weights& w, const HotnessData& hot, const PlanOpt
             m.bf16_src_bytes += src;
             m.bf16_packed_bytes += pk;
         }
+        m.for32.blocks += e.st.blocks;
+        m.for32.stream_bits += e.st.stream_bits;
+        for (uint32_t k = 0; k <= kFor32MaxWidth; ++k) m.for32.width_hist[k] += e.st.width_hist[k];
         m.regions.push_back(std::move(r));
-    };
-    for (int il = 0; il < cfg::N_LAYERS; ++il) {
-        const LayerWeights& lw = w.layers[static_cast<size_t>(il)];
-        for (const TensorView* t : fpga_trunk(lw)) add(RegionKind::Trunk, t, il);
-        for (const TensorView* t : host_trunk(lw)) {
-            if (!t) continue;
-            Region h;
-            h.kind = RegionKind::Trunk;
-            h.name = std::string(t->name);
-            h.layer = il;
-            h.type = t->type;
-            h.K = t->ne[0];
-            h.M = t->n_dims >= 2 ? t->ne[1] : 1;
-            h.split = ChannelSplit{h.M, 0, h.M, h.M, h.M, {h.M, h.M}, {0, 0}};
-            h.tensor = t;
-            m.host_only.push_back(std::move(h));
-        }
     }
-    add(RegionKind::Trunk, w.output_hc_down, cfg::N_LAYERS);
-    add(RegionKind::Trunk, w.output_hc_up, cfg::N_LAYERS);
-    add(RegionKind::LmHead, w.output, cfg::N_LAYERS);
     m.bf16_stream_bits = m.for32.stream_bits;
 
     // experts: hottest (layer, expert) pairs by total invocations fill everything below scratch
@@ -719,6 +832,15 @@ DdrMap plan_ddr_map(const Qwen4Weights& w, const HotnessData& hot, const PlanOpt
     for (const LE& s : m.slots) {
         const int32_t rec[2] = {s.layer, s.expert};
         h = fnv1a64(rec, sizeof(rec), h);
+    }
+    if (!opt.split.is_default()) {  // WP-3.1b: the row split itself (the frozen 50/50 hash is unchanged)
+        h = fnv1a64("SPLIT/1", 7, h);
+        for (const Region& r : m.regions)
+            if (r.kind == RegionKind::Trunk || r.kind == RegionKind::LmHead) {
+                const int64_t he = r.split.host_end;
+                h = fnv1a64(&he, sizeof(he), h);
+            }
+        for (const Region& r : m.host_only) h = fnv1a64(r.name.data(), r.name.size(), h);
     }
     m.hash = h;
     return m;
@@ -801,6 +923,10 @@ void write_ddr_map_json(const DdrMap& m, const HotnessData& hot, const std::file
     std::fprintf(f, "{\n\"tool\":\"fpga_pack_weights\",\"abi_version\":\"0x%08X\",\"map_hash\":\"0x%016llX\",\n", kAbiVersion,
                  static_cast<unsigned long long>(m.hash));
     std::fprintf(f, "\"model\":%s,\n\"hotness\":%s,\n", jstr(model_path).c_str(), jstr(hot_path).c_str());
+    std::fprintf(f, "\"split\":{\"default_50_50\":%s", m.split.is_default() ? "true" : "false");
+    for (int i = 0; i < kNumSplitClasses; ++i)
+        std::fprintf(f, ",\"%s\":%.6f", split_class_name(static_cast<SplitClass>(i)), m.split.frac[i]);
+    std::fprintf(f, "},\"bf16_fmt\":\"%s\",\n", pack_fmt_name(m.bf16_fmt));
     std::fprintf(f,
                  "\"geometry\":{\"channels\":2,\"word_bytes\":%u,\"words_per_ch\":%u,\"bytes_per_ch\":%llu,\"bytes_total\":%llu,"
                  "\"burst_align_words\":%u,\"expert_slot_words_per_ch\":%u},\n",

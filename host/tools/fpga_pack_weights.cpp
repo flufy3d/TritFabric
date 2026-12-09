@@ -9,9 +9,19 @@
 //   --images DIR      also write the full channel images DIR/ddr4_ch0.bin / ddr4_ch1.bin
 //                     (2,304 MiB each: exactly what the startup H2D load writes)
 //   --bf16-raw        plan with BF16_RAW instead of FOR-32 (comparison only)
+//   --out-dir DIR     WP-3.1b startup cache: DIR/ch0.bin, DIR/ch1.bin (words [0, used_words) of each
+//                     channel, ~2.3 GB each), DIR/manifest.json (signature + XXH64 of every 2 MiB piece)
+//                     and DIR/ddr4_map.json; tritfabric / bench_decode_profile load it with
+//                     --fpga-images DIR (fpga_image.hpp)
+//   --hc-fpga-frac F (both HC classes) --hc-down-fpga-frac F --hc-up-fpga-frac F --q4k-fpga-frac F
+//   --q6k-fpga-frac F --lm-fpga-frac F --bf16-fpga-frac F --f32-fpga-frac F
+//                     WP-3.1b software rebalancing: FPGA share of the rows per weight class (default
+//                     0.5 = the frozen WP-2.1 map; 0 keeps a class on the host, freeing DDR4 for experts)
+// The frozen runs/fpga-golden/ddr4_map.json is only (re)written for the frozen 50/50 FOR-32 plan
+// without --out-dir, or when --out is given explicitly.
 //
 // Usage: fpga_pack_weights [--model GGUF] [--hotness JSON] [--out JSON] [--verify] [--images DIR]
-//                          [--threads N] [--bf16-raw]
+//                          [--out-dir DIR] [--<class>-fpga-frac F ...] [--threads N] [--bf16-raw]
 #include <windows.h>
 
 #include <atomic>
@@ -25,6 +35,7 @@
 #include <vector>
 
 #include "tritfabric/config.hpp"
+#include "tritfabric/fpga_image.hpp"
 #include "tritfabric/fpga_packer.hpp"
 #include "tritfabric/gguf_loader.hpp"
 #include "tritfabric/thread_pool.hpp"
@@ -49,10 +60,24 @@ struct Options {
     std::filesystem::path hotness = std::filesystem::path(TRITFABRIC_ORACLE_ROOT) / "hotness_3domain.json";
     std::filesystem::path out = std::filesystem::path(TRITFABRIC_GOLDEN_DIR) / "ddr4_map.json";
     std::filesystem::path images;
+    std::filesystem::path out_dir;  // WP-3.1b image cache
+    bool out_given = false;
     bool verify = false;
     bool bf16_raw = false;
     int threads = 6;
+    SplitConfig split;
+    double hc_all = -1, hc_down = -1, hc_up = -1;
 };
+
+double parse_frac(const std::string& name, const std::string& v) {
+    char* e = nullptr;
+    const double f = std::strtod(v.c_str(), &e);
+    if (v.empty() || *e || !(f >= 0.0 && f <= 1.0)) {
+        std::fprintf(stderr, "%s needs a fraction in [0, 1], got '%s'\n", name.c_str(), v.c_str());
+        std::exit(2);
+    }
+    return f;
+}
 
 double gib(double b) { return b / (1024.0 * 1024.0 * 1024.0); }
 double mib(double b) { return b / (1024.0 * 1024.0); }
@@ -170,40 +195,70 @@ int main(int argc, char** argv) {
         };
         if (a == "--model") o.model = next();
         else if (a == "--hotness") o.hotness = next();
-        else if (a == "--out") o.out = next();
-        else if (a == "--images") o.images = next();
+        else if (a == "--out") {
+            o.out = next();
+            o.out_given = true;
+        } else if (a == "--images") o.images = next();
+        else if (a == "--out-dir") o.out_dir = next();
         else if (a == "--verify") o.verify = true;
         else if (a == "--bf16-raw") o.bf16_raw = true;
         else if (a == "--threads") o.threads = std::atoi(next().c_str());
+        else if (a == "--hc-fpga-frac") o.hc_all = parse_frac(a, next());
+        else if (a == "--hc-down-fpga-frac") o.hc_down = parse_frac(a, next());
+        else if (a == "--hc-up-fpga-frac") o.hc_up = parse_frac(a, next());
+        else if (a == "--q4k-fpga-frac") o.split[SplitClass::Q4K] = parse_frac(a, next());
+        else if (a == "--q6k-fpga-frac") o.split[SplitClass::Q6K] = parse_frac(a, next());
+        else if (a == "--lm-fpga-frac") o.split[SplitClass::LmHead] = parse_frac(a, next());
+        else if (a == "--bf16-fpga-frac") o.split[SplitClass::Bf16] = parse_frac(a, next());
+        else if (a == "--f32-fpga-frac") o.split[SplitClass::F32] = parse_frac(a, next());
         else {
-            std::fprintf(stderr, "usage: fpga_pack_weights [--model GGUF] [--hotness JSON] [--out JSON] [--verify] [--images DIR] [--threads N] [--bf16-raw]\n");
+            std::fprintf(stderr,
+                         "usage: fpga_pack_weights [--model GGUF] [--hotness JSON] [--out JSON] [--verify] [--images DIR] [--out-dir DIR]\n"
+                         "                         [--hc-fpga-frac F] [--hc-down-fpga-frac F] [--hc-up-fpga-frac F] [--q4k-fpga-frac F]\n"
+                         "                         [--q6k-fpga-frac F] [--lm-fpga-frac F]\n"
+                         "                         [--bf16-fpga-frac F] [--f32-fpga-frac F] [--threads N] [--bf16-raw]\n");
             return 2;
         }
     }
+    if (o.hc_all >= 0) o.split[SplitClass::Hc] = o.split[SplitClass::HcUp] = o.hc_all;
+    if (o.hc_down >= 0) o.split[SplitClass::Hc] = o.hc_down;
+    if (o.hc_up >= 0) o.split[SplitClass::HcUp] = o.hc_up;
     try {
         const auto t0 = std::chrono::steady_clock::now();
         GgufFile gguf(o.model);
         const Qwen4Weights w = bind_qwen4_weights(gguf);
         const HotnessData hot = load_hotness(o.hotness);
+        ThreadPoolOptions tpo;
+        tpo.n_threads = o.threads;
+        ThreadPool pool(tpo);
         PlanOptions po;
         if (o.bf16_raw) po.bf16_fmt = PackFmt::BF16_RAW;
+        po.split = o.split;
+        po.pool = &pool;
+        const auto tpl = std::chrono::steady_clock::now();
         const DdrMap m = plan_ddr_map(w, hot, po);
+        const double plan_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tpl).count();
         const std::string err = verify_ddr_map(m);
         if (!err.empty()) {
             std::fprintf(stderr, "[FAIL] DDR map invariant: %s\n", err.c_str());
             return 1;
         }
-        write_ddr_map_json(m, hot, o.out, o.model.string(), o.hotness.string());
-
-        std::printf("[fpga_pack_weights] map 0x%016llX (%s BF16)  -> %s\n", static_cast<unsigned long long>(m.hash),
-                    pack_fmt_name(po.bf16_fmt), o.out.string().c_str());
+        // never overwrite the frozen golden map with a rebalanced / BF16_RAW plan unless asked to
+        const bool frozen = po.split.is_default() && !o.bf16_raw;
+        const bool write_json = o.out_given || (frozen && o.out_dir.empty());
+        if (write_json) write_ddr_map_json(m, hot, o.out, o.model.string(), o.hotness.string());
+        const std::string json_dst = write_json ? o.out.string()
+                                                : (o.out_dir.empty() ? std::string("(map JSON not written)") : (o.out_dir / "ddr4_map.json").string());
+        std::printf("[fpga_pack_weights] map 0x%016llX (%s BF16, split {%s}, planned in %.2f s)  -> %s\n", static_cast<unsigned long long>(m.hash),
+                    pack_fmt_name(po.bf16_fmt), m.split.describe().c_str(), plan_s, json_dst.c_str());
         for (int ch = 0; ch < 2; ++ch)
             std::printf("  Ch%d: used %u / %u words (%.4f%%), payload %llu words (%.4f%%), scratch %u words @ %u\n", ch,
                         m.used_words[ch], kDdrWordsPerCh, 100.0 * m.used_words[ch] / kDdrWordsPerCh,
                         static_cast<unsigned long long>(m.payload_words[ch]), 100.0 * static_cast<double>(m.payload_words[ch]) / kDdrWordsPerCh,
                         kDdrWordsPerCh - m.scratch_base, m.scratch_base);
-        std::printf("  trunk  : %.2f MiB src -> %.2f MiB packed (FPGA 50%% of %zu matrices)\n", mib(static_cast<double>(m.trunk_src_bytes)),
-                    mib(static_cast<double>(m.trunk_packed_bytes)), m.regions.size() - 4);
+        std::printf("  trunk  : %.2f MiB src -> %.2f MiB packed (device rows of %zu matrices; %zu matrices host-only)\n",
+                    mib(static_cast<double>(m.trunk_src_bytes)), mib(static_cast<double>(m.trunk_packed_bytes)), m.regions.size() - 4,
+                    m.host_only.size());
         std::printf("  lm_head: %.2f MiB src -> %.2f MiB packed\n", mib(static_cast<double>(m.lm_src_bytes)), mib(static_cast<double>(m.lm_packed_bytes)));
         std::printf("  BF16   : %.2f MiB src -> %.2f MiB packed (ratio %.4f, stream-only %.4f, %.4f exp bits/elem)\n",
                     mib(static_cast<double>(m.bf16_src_bytes)), mib(static_cast<double>(m.bf16_packed_bytes)),
@@ -214,12 +269,10 @@ int main(int argc, char** argv) {
                     100.0 * m.n_slots / (cfg::N_LAYERS * cfg::N_EXPERTS), gib(static_cast<double>(m.expert_packed_bytes)));
         std::printf("  hit rate: prefill %.6f  decode %.6f  total %.6f\n", hit_rate(m.resident, hot.prefill),
                     hit_rate(m.resident, hot.decode), hit_rate(m.resident, hot.total));
-        std::printf("  host-only matrices: %zu (shared expert + its gate)\n", m.host_only.size());
+        std::printf("  host-only matrices: %zu (shared expert + its gate%s)\n", m.host_only.size(),
+                    m.host_only.size() > 160 ? " + classes at FPGA share 0" : "");
 
         if (o.verify || !o.images.empty()) {
-            ThreadPoolOptions tpo;
-            tpo.n_threads = o.threads;
-            ThreadPool pool(tpo);
             if (o.verify) {
                 uint64_t checked = 0;
                 const uint64_t bad = verify_all(w, m, pool, &checked);
@@ -228,6 +281,18 @@ int main(int argc, char** argv) {
                 if (bad) return 1;
             }
             if (!o.images.empty()) write_images(w, m, o.images);
+        }
+        if (!o.out_dir.empty()) {
+            const ImageSignature sig = make_image_signature(gguf, o.model, o.hotness, m);
+            const ImageWriteReport r = write_fpga_images(w, m, hot, sig, o.out_dir, &pool);
+            std::printf("  images: %s/{ch0,ch1}.bin = 2 x %llu words (%.3f GiB total, %llu pieces of %u words / channel), root xxh64 "
+                        "0x%016llX / 0x%016llX; pack %.1f s, disk writes %.1f s, total %.1f s\n",
+                        o.out_dir.string().c_str(), static_cast<unsigned long long>(r.words_per_ch), gib(static_cast<double>(r.bytes_total)),
+                        static_cast<unsigned long long>(r.n_pieces), kImagePieceWords, static_cast<unsigned long long>(r.root[0]),
+                        static_cast<unsigned long long>(r.root[1]), r.pack_seconds, r.write_seconds, r.total_seconds);
+            std::printf("  manifest: %s (model %llu B, fingerprint 0x%016llX; hotness xxh64 0x%016llX)\n", (o.out_dir / "manifest.json").string().c_str(),
+                        static_cast<unsigned long long>(sig.model_bytes), static_cast<unsigned long long>(sig.model_fingerprint),
+                        static_cast<unsigned long long>(sig.hotness_xxh64));
         }
         const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         std::printf("  done in %.1f s\n", s);

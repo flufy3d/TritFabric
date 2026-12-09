@@ -246,6 +246,9 @@ public:
     RingResult wait(const RingTicket& tk);
     // Convenience: enqueue one, doorbell, wait.
     RingResult run1(const TfFpgaDesc& d, const RefHint* hint = nullptr);
+    // Core cycles in the completion record of free-running ring index `index` (valid once the
+    // ticket holding it completed; per-descriptor records need RingConfig::status_per_desc).
+    uint64_t record_cycles(uint32_t index) const;
     // Diagnostics (MMIO reads; never on the hot path).
     uint32_t read_err_flags();
     void clear_errors();

@@ -242,8 +242,13 @@ int build_uniform(const Job* jobs, int n_jobs, int T, int nth, uint64_t group_by
 void set_dispatch_options(const DispatchOptions& o) { g_dopt = o; }
 const DispatchOptions& dispatch_options() { return g_dopt; }
 
-void run(ThreadPool& pool, const Job* jobs, int n_jobs, EpiFn epi, void* epi_ctx) {
-    if (n_jobs <= 0) return;
+namespace {
+
+void run_impl(ThreadPool& pool, const Job* jobs, int n_jobs, EpiFn epi, void* epi_ctx, PreFn pre, void* pre_ctx) {
+    if (n_jobs <= 0) {
+        if (pre) pre(pre_ctx);
+        return;
+    }
     if (n_jobs > kMaxJobs) {
         std::fprintf(stderr, "trunk::run: too many jobs (%d)\n", n_jobs);
         std::abort();
@@ -257,7 +262,10 @@ void run(ThreadPool& pool, const Job* jobs, int n_jobs, EpiFn epi, void* epi_ctx
     const bool guided = jobs[0].acts->n_total == 1 && g_dopt.mode == DispatchOptions::kGuided;
     const int total = guided ? build_guided(jobs, n_jobs, nth, group_bytes, table)
                              : build_uniform(jobs, n_jobs, T, nth, group_bytes, table);
-    if (total == 0) return;
+    if (total == 0) {
+        if (pre) pre(pre_ctx);
+        return;
+    }
     const Chunk* tab = table;
     auto start_of = [&](int c) -> const uint8_t* {
         if (c >= total) return nullptr;
@@ -269,6 +277,9 @@ void run(ThreadPool& pool, const Job* jobs, int n_jobs, EpiFn epi, void* epi_ctx
     const uint64_t ahead_max = static_cast<uint64_t>(g_dopt.claim_ahead_kib) << 10;
     std::atomic<int> next{0};
     pool.run([&](int tid, int) {
+        // M5: the dispatching thread starts the device half here, once the other threads already
+        // claim chunks (a slow doorbell IOCTL then overlaps their rows)
+        if (pre && tid == 0) pre(pre_ctx);
         // claim-ahead (small chunks only): the next chunk is known while the current one runs,
         // so the kernel's prefetch stream continues into it; a large chunk is not held ahead
         // (a thread slowed by foreign load would sit on two of them)
@@ -287,6 +298,16 @@ void run(ThreadPool& pool, const Job* jobs, int n_jobs, EpiFn epi, void* epi_ctx
             c = cn >= 0 ? cn : next.fetch_add(1, std::memory_order_relaxed);
         }
     });
+}
+
+}  // namespace
+
+void run(ThreadPool& pool, const Job* jobs, int n_jobs, EpiFn epi, void* epi_ctx) {
+    run_impl(pool, jobs, n_jobs, epi, epi_ctx, nullptr, nullptr);
+}
+
+void run_pre(ThreadPool& pool, const Job* jobs, int n_jobs, PreFn pre, void* pre_ctx, EpiFn epi, void* epi_ctx) {
+    run_impl(pool, jobs, n_jobs, epi, epi_ctx, pre, pre_ctx);
 }
 
 }  // namespace tritfabric::trunk

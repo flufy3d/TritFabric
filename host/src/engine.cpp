@@ -104,6 +104,9 @@ void run_dynamic(ThreadPool& pool, int n_items, F&& fn) {
     });
 }
 
+// WP-3.1b: starts a projection group's deferred device half from the dispatching thread (trunk::run_pre).
+void kick_accel(void* backend) { static_cast<accel::AcceleratorBackend*>(backend)->kick(); }
+
 // Out-of-line cold helper for --qsa-overlap so hot engine.cpp functions keep unchanged layout/inlining.
 #if defined(__clang__) || defined(__GNUC__)
 __attribute__((noinline))
@@ -593,8 +596,8 @@ void Qwen4Engine::add_matrix(Group& g, const TensorView& w, const trunk::Acts& a
             d.type = w.type;
             d.weight_host = w.data;
             d.n_out_full = wr.n_out;
+            if (epi_tag >= 0) g.post_epi = true;  // device rows arrive after wait(): epilogue after the dispatch
         }
-        if (epi_tag >= 0) g.post_epi = true;
     }
     trunk::Job j = trunk::make_job(wr, &a, y, ldy, hb, he);
     if (const for32::Matrix* fm = find_for32(w)) {
@@ -610,7 +613,7 @@ void Qwen4Engine::add_streams(Group& g, const TensorView& w, const trunk::Acts& 
     const kern::WeightRef wr = kern::weight_ref(w);
     const int64_t per = wr.n_out / n_streams;
     set_epi_rows(g, epi_tag, per);
-    if (accel_) {  // the device slice cuts across streams: plain matrix, epilogue after wait()
+    if (accel_ && split_of(w).device_owns_rows()) {  // the device slice cuts across streams: plain matrix, epilogue after wait()
         add_matrix(g, w, a, y, ldy, epi_tag);
         return;
     }
@@ -629,7 +632,8 @@ void Qwen4Engine::add_pair(Group& g, const TensorView& w0, float* y0, const Tens
     const kern::WeightRef r0 = kern::weight_ref(w0);
     const kern::WeightRef r1 = kern::weight_ref(w1);
     set_epi_rows(g, epi_tag, r0.n_out);
-    if (accel_ || r0.type != r1.type || r0.n_in != r1.n_in || r0.n_out != r1.n_out) {
+    if ((accel_ && (split_of(w0).device_owns_rows() || split_of(w1).device_owns_rows())) || r0.type != r1.type ||
+        r0.n_in != r1.n_in || r0.n_out != r1.n_out) {
         add_matrix(g, w0, a, y0, ldy, -1);
         add_matrix(g, w1, a, y1, ldy, -1);
         g.post_epi = true;
@@ -659,14 +663,17 @@ uint64_t Qwen4Engine::group_bytes(const Group& g) const {
 
 template <class Epi>
 void Qwen4Engine::run_group(Group& g, Epi&& epi) {
-    if (accel_ && g.n_dev > 0) accel_->submit(g.dev, g.n_dev);
+    const bool dev = accel_ && g.n_dev > 0;
+    if (dev) accel_->submit(g.dev, g.n_dev);
+    // the device half starts (kick) from this thread once the host half is dispatched
+    const trunk::PreFn pre = dev ? &kick_accel : nullptr;
     if (!g.post_epi) {
-        trunk::run(pool_, g.jobs, g.n_jobs, epi);
+        trunk::run_pre(pool_, g.jobs, g.n_jobs, pre, accel_, epi);
     } else {
         for (int i = 0; i < g.n_jobs; ++i) g.jobs[i].epi_tag = -1;
-        trunk::run(pool_, g.jobs, g.n_jobs);
+        trunk::run_pre(pool_, g.jobs, g.n_jobs, pre, accel_);
     }
-    if (accel_ && g.n_dev > 0) accel_->wait();
+    if (dev) accel_->wait();
     if (g.post_epi) {
         // every row of the group is final: the epilogues run over their whole ranges
         for (int e = 0; e < g.n_epi; ++e) {

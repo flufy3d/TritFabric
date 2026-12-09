@@ -171,6 +171,9 @@ G4NopResult g4_nop_latency(FpgaRing& ring, int iters, double gate_us) {
 std::vector<G4LoopResult> g4_loopback(FpgaRing& ring, uint32_t word_addr, uint64_t seed) {
     std::vector<G4LoopResult> out;
     const uint32_t clk = ring.transport().read32(reg::kClkHz);
+    // the loopback overwrites DDR4 words: no weight map is resident afterwards (WP-3.1b residency check)
+    ring.transport().write32(reg::kMapHashLo, 0);
+    ring.transport().write32(reg::kMapHashHi, 0);
     const uint64_t n = uint64_t{ring.n_chunks() - 1} * kPieceWords;
     std::vector<uint8_t> src(static_cast<size_t>(n) * kDdrWordBytes), back(src.size());
     for (int ch = 0; ch < 2; ++ch) {
@@ -208,6 +211,9 @@ G4GoldenReport g4_golden(FpgaRing& ring, const G4Options& opt) {
     G4GoldenReport rep;
     FpgaTransport& t = ring.transport();
     rep.clk_hz = t.read32(reg::kClkHz);
+    // the golden vectors overwrite DDR4 words: no weight map is resident afterwards (WP-3.1b residency check)
+    t.write32(reg::kMapHashLo, 0);
+    t.write32(reg::kMapHashHi, 0);
     const fs::path mp = opt.vectors_dir / "manifest.json";
     if (!fs::exists(mp)) throw std::runtime_error("g4_golden: " + mp.string() + " missing (run fpga_export_golden)");
     const json::Value man = json::parse_file(mp);

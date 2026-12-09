@@ -30,6 +30,10 @@
 #include "tritfabric/gguf_loader.hpp"
 #include "tritfabric/tensor_types.hpp"
 
+namespace tritfabric {
+class ThreadPool;
+}
+
 namespace tritfabric::fpga {
 
 enum class PackFmt : uint8_t { PTQ1_0 = 0, Q4_K = 1, Q6_K = 2, BF16_FOR32 = 3, BF16_RAW = 4, F32 = 5 };
@@ -82,7 +86,37 @@ struct ChannelSplit {
     int64_t ch_begin[2] = {0, 0};
     int64_t ch_rows[2] = {0, 0};
 };
-ChannelSplit device_split(int64_t M);
+ChannelSplit device_split(int64_t M);  // the frozen WP-2.1 50/50 split
+// The device owns the last D rows [M - D, M) (D even: lockstep Ch0 / Ch1 stripes of D / 2 rows).
+ChannelSplit device_split_rows(int64_t M, int64_t D);
+
+// ---- WP-3.1b software rebalancing (0 RTL / ABI changes) ---------------------------------------
+// FPGA share of the rows of every FPGA-capable trunk / lm_head matrix, by weight class. All 0.5 =
+// the frozen WP-2.1 map (bit-identical regions and map hash). A class at 0 keeps its matrices on the
+// host (no DDR4 reservation); every word freed below scratch becomes additional hot-expert slots.
+enum class SplitClass : uint8_t {
+    Hc = 0,      // BF16 Hyper-Connection down / inject matrices (K = 8192): hc_{attn,ffn}_down_inject, output_hc_down
+    Q4K = 1,     // Q4_K trunk (attn_qkv_gate / ssm_out / attn_q,k,v,output / ple_key,value of Q4_K type)
+    Q6K = 2,     // Q6_K trunk (lm_head excluded)
+    LmHead = 3,  // output.weight (Q6_K)
+    Bf16 = 4,    // other BF16 trunk (indexer q / k, ssm_beta_alpha)
+    F32 = 5,     // router (ffn_gate_inp)
+    HcUp = 6,    // BF16 Hyper-Connection up matrices (K = 256): hc_{attn,ffn}_up, output_hc_up
+};
+inline constexpr int kNumSplitClasses = 7;
+const char* split_class_name(SplitClass c);  // "hc", "q4k", "q6k", "lm_head", "bf16", "f32", "hc_up"
+SplitClass split_class_of(const std::string& tensor_name, GgmlType type, bool lm_head);
+struct SplitConfig {
+    double frac[kNumSplitClasses] = {0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5};
+    double& operator[](SplitClass c) { return frac[static_cast<int>(c)]; }
+    double operator[](SplitClass c) const { return frac[static_cast<int>(c)]; }
+    bool is_default() const;
+    std::string describe() const;  // "hc=0.500 q4k=0.500 q6k=0.500 lm_head=0.500 bf16=0.500 f32=0.500 hc_up=0.500"
+};
+// Device rows of an M-row matrix at FPGA fraction f in [0, 1]: exactly M / 2 at f = 0.5 (frozen map),
+// otherwise round(M * f) to a multiple of 2 (Q6_K: 6, i.e. whole 3-row bundles on both channels),
+// clamped to [0, M - M % g].
+int64_t device_rows(int64_t M, double f, PackFmt fmt);
 
 // ---- Routed expert slot (4800 words per channel) -------------------------------------------
 // gate / up: 512 rows x 16 blocks, down: 2048 rows x 4 blocks (GGML bytes of one expert).
@@ -139,6 +173,8 @@ struct PlanOptions {
     PackFmt bf16_fmt = PackFmt::BF16_FOR32;
     uint32_t header_words = 8;
     uint32_t scratch_words = 8192;  // top of each channel: bring-up / compact golden vectors
+    SplitConfig split;              // WP-3.1b device row shares (default = frozen 50/50)
+    ThreadPool* pool = nullptr;     // optional: size the regions (FOR-32 scans) in parallel
 };
 
 struct DdrMap {
@@ -157,7 +193,9 @@ struct DdrMap {
     uint64_t bf16_src_bytes = 0, bf16_packed_bytes = 0, bf16_stream_bits = 0;
     For32Stats for32;
     uint64_t expert_src_bytes = 0, expert_packed_bytes = 0;
-    uint64_t hash = 0;  // FNV-1a-64 over every region / slot record
+    uint64_t hash = 0;  // FNV-1a-64 over every region / slot record (+ the split rows when not 50/50)
+    SplitConfig split;  // the device row shares this map was planned with
+    PackFmt bf16_fmt = PackFmt::BF16_FOR32;
 };
 
 // Plans the frozen map from the bound model and the hotness counts (ranking: total counts).

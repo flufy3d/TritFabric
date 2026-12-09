@@ -1,6 +1,6 @@
 # TritFabric 详细开发计划（M2b – M6）
 
-> 状态：**阶段 0（G2b 含记录豁免）与阶段 1（M3 门 G3）已全部关闭并推送**（2026-12-07）；当前正在执行 **阶段 2 WP-2.0（1768 板卡硬件前置实测）**。
+> 状态（2026-12-09）：阶段 0（G2b）、阶段 1（M3 / G3）、阶段 2（M4 / G4 实板）已关闭；**阶段 3 WP-3.1a/b 完成**——实板 Host + 1768 异构 Decode：预打包镜像与驻留校验启动、50/50 → 软件重平衡（0 RTL）64k `B=1` **20.85 tok/s**、`B=4` 投机 30.35 tok/s（64k 复读型前缀）、PCIe 同步 1.42 ms/step、质量与 oracle 一致（`reports/m5-live-heterogeneous.md`）。下一步 **WP-3.2**：`B=32..256` 冷 Prefill（ADR 0007 阶段级驻留图）与 G5 Prefill 门。
 > 架构依据：[ADR 0006](decisions/0006-qwen4-specialized-engine.md)、[architecture.md](architecture.md)、[plan.md](plan.md)。
 > 实测基准：[m2-qwen4-port-assessment.md](../reports/m2-qwen4-port-assessment.md)。
 

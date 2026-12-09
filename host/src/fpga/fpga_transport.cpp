@@ -274,6 +274,11 @@ RingResult FpgaRing::run1(const TfFpgaDesc& d, const RefHint* hint) {
     return wait(doorbell());
 }
 
+uint64_t FpgaRing::record_cycles(uint32_t index) const {
+    const TfFpgaStatus& s = *status_slot(index);
+    return (static_cast<uint64_t>(s.cycles_hi) << 32) | s.cycles_lo;
+}
+
 uint32_t FpgaRing::read_err_flags() { return t_ ? t_->read32(reg::kErrFlags) : 0; }
 
 void FpgaRing::clear_errors() {

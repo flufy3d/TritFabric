@@ -128,6 +128,20 @@ void run(ThreadPool& pool, const Job* jobs, int n_jobs, F&& epi) {
         const_cast<void*>(static_cast<const void*>(&epi)));
 }
 
+// WP-3.1b: run() with a hook that the dispatching thread (tid 0) calls right after the dispatch is
+// published, before it claims its first chunk (or once, directly, when there is nothing to compute).
+// The M5 engine starts the device half of a projection group there (AcceleratorBackend::kick).
+using PreFn = void (*)(void* ctx);
+void run_pre(ThreadPool& pool, const Job* jobs, int n_jobs, PreFn pre, void* pre_ctx, EpiFn epi = nullptr, void* epi_ctx = nullptr);
+
+template <class F>
+void run_pre(ThreadPool& pool, const Job* jobs, int n_jobs, PreFn pre, void* pre_ctx, F&& epi) {
+    using Fn = std::remove_reference_t<F>;
+    run_pre(pool, jobs, n_jobs, pre, pre_ctx,
+            [](void* c, int tag, int64_t r0, int64_t r1, int tid) { (*static_cast<Fn*>(c))(tag, r0, r1, tid); },
+            const_cast<void*>(static_cast<const void*>(&epi)));
+}
+
 // Single-thread worker (tests / reference comparisons): rows [r0, r1) of one job, all tokens.
 void run_rows(const Job& j, int64_t r0, int64_t r1, const void* pf_next = nullptr);
 

@@ -79,8 +79,12 @@ public:
     // Called once per trunk / lm_head matrix at engine construction. `name` is the GGUF tensor
     // name, `matrix_id` the engine's index for it (echoed in descriptors).
     virtual RowSplit plan_rows(const char* name, int32_t matrix_id, GgmlType type, int64_t n_rows, int64_t n_in) = 0;
-    // Starts the device slices of one projection group (asynchronous on real hardware).
+    // Starts the device slices of one projection group (asynchronous on real hardware). A backend
+    // may defer the start until kick() (WP-3.1b: the engine kicks from its dispatching thread right
+    // after the host half's dispatch is published, so a slow doorbell overlaps the host rows).
     virtual void submit(const MatmulDescriptor* descs, int n) = 0;
+    // Starts a submit() whose start was deferred (no-op otherwise; wait() kicks if still needed).
+    virtual void kick() {}
     // Blocks until every submitted descriptor's outputs are in host memory.
     virtual void wait() = 0;
 

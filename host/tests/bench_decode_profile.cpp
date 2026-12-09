@@ -25,9 +25,16 @@
 // over the same tokens (PLE table pages resident), --prefill-reps times, and prints the per-op
 // breakdown (median ms over reps, share, GB/s) and prefill tok/s.
 //
+// WP-3.1b --fpga / --fpga-mock [--fpga-images DIR ...] (fpga_session.hpp): the same protocol on the
+// heterogeneous engine (FPGA 1768 trunk / lm_head row split + Hit/Miss MoE). Every step's FPGA link
+// time (staging + doorbell + copy-out = pcie_sync), blocked wait (fpga_wait), device busy time
+// (completion-record cycles), descriptors and DDR4 / PCIe bytes are attributed to the profiler bucket
+// that issued them; the die temperature is read after every step (outside the timed region).
+//
 // Usage: bench_decode_profile [--model PATH] [--ctx 2048,8192,16384,32768,65536] [--steps 32]
 //                             [--reps 3] [--warmup 8] [--threads 6] [--seed N] [--csv FILE]
 //                             [--priority high|normal] [--prefill N] [--chunk 512] [--prefill-reps 2]
+//                             [--fpga | --fpga-mock ...]
 #include <windows.h>
 #include <psapi.h>
 
@@ -41,12 +48,18 @@
 #include <string>
 #include <vector>
 
+#include <memory>
+
 #include "tritfabric/config.hpp"
 #include "tritfabric/engine.hpp"
+#include "tritfabric/fpga_session.hpp"
 #include "tritfabric/profiler.hpp"
 
 #ifndef TRITFABRIC_MODEL_GGUF
 #define TRITFABRIC_MODEL_GGUF "E:/Projects/TritFabric/models/qwen4-ternary/AitherZeal-35B-v2-PTQ1_0-MoTE.gguf"
+#endif
+#ifndef TRITFABRIC_ORACLE_ROOT
+#define TRITFABRIC_ORACLE_ROOT "E:/Projects/TritFabric/runs/oracle"
 #endif
 
 using namespace tritfabric;
@@ -68,9 +81,12 @@ struct Options {
     int prefill_reps = 2;
     bool host_for32 = true;
     bool fast_math = false;
+    fpga::FpgaCliOptions fpga;  // WP-3.1b
 };
 
-constexpr int kPre = 16;  // real prefill length (multiple of the pool size 4)
+constexpr int kPre = 16;
+
+fpga::FpgaSession* g_fpga = nullptr;  // WP-3.1b: the FPGA session of this run (nullptr = host only)  // real prefill length (multiple of the pool size 4)
 
 // xoshiro256** (deterministic, per work item)
 struct Rng {
@@ -164,6 +180,7 @@ struct RepResult {
     std::vector<double> step_ms;          // wall time of each forward() (QPC, caller side)
     std::vector<ProfileStats> step_prof;  // per-step profile
     std::vector<int32_t> tokens;
+    std::vector<double> temp;             // FPGA die temperature after each step (WP-3.1b)
 };
 
 struct CtxResult {
@@ -171,6 +188,7 @@ struct CtxResult {
     std::vector<RepResult> reps;
     double fill_ms = 0;
     bool replay_identical = true;
+    fpga::FpgaWindow w0, w1;  // FPGA telemetry around the measured repetitions
 
     template <class F>
     std::vector<double> samples(F&& f) const {  // one value per profiled step, all reps
@@ -198,6 +216,36 @@ struct CtxResult {
     }
     double total_bytes() const {
         return median(samples([](const ProfileStats& p) { return static_cast<double>(p.total_bytes()); }));
+    }
+    // WP-3.1b per-step medians of the accelerator attribution (whole step, or one bucket)
+    double acc_wait_ms(int i = -1) const {
+        return median(samples([i](const ProfileStats& p) { return i < 0 ? p.acc_wait_ms() : qpc_to_ms(p.acc_wait_ticks[i]); }));
+    }
+    double acc_link_ms(int i = -1) const {
+        return median(samples([i](const ProfileStats& p) { return i < 0 ? p.acc_link_ms() : qpc_to_ms(p.acc_link_ticks[i]); }));
+    }
+    double acc_busy_ms(double clk, int i = -1) const {
+        return clk > 0 ? median(samples([i, clk](const ProfileStats& p) {
+                   return static_cast<double>(i < 0 ? ProfileStats::sum_of(p.acc_cycles) : p.acc_cycles[i]) / clk * 1e3;
+               }))
+                       : 0.0;
+    }
+    double acc_descs(int i = -1) const {
+        return median(samples([i](const ProfileStats& p) {
+            return static_cast<double>(i < 0 ? ProfileStats::sum_of(p.acc_descs) : p.acc_descs[i]);
+        }));
+    }
+    double acc_doorbells() const {
+        return median(samples([](const ProfileStats& p) { return static_cast<double>(ProfileStats::sum_of(p.acc_doorbells)); }));
+    }
+    double acc_ddr_mb(int i = -1) const {
+        return median(samples([i](const ProfileStats& p) {
+                   return static_cast<double>(i < 0 ? ProfileStats::sum_of(p.acc_ddr_bytes) : p.acc_ddr_bytes[i]);
+               })) /
+               1e6;
+    }
+    double acc_pcie_mb() const {
+        return median(samples([](const ProfileStats& p) { return static_cast<double>(ProfileStats::sum_of(p.acc_pcie_bytes)); })) / 1e6;
     }
 };
 
@@ -237,13 +285,20 @@ void print_ctx(const CtxResult& r, int steps) {
                 static_cast<double>(rows) / static_cast<double>(n * cfg::N_QSA_LAYERS),
                 static_cast<double>(pools) / static_cast<double>(n * cfg::N_QSA_LAYERS),
                 static_cast<unsigned long long>(fb), static_cast<unsigned long long>(sel));
-    std::printf("  %-16s %9s %7s %10s %8s %9s\n", "op (median)", "ms/tok", "%", "MB/tok", "GB/s", "calls/tok");
+    const double clk = g_fpga ? g_fpga->clk_hz() : 0.0;
+    std::printf("  %-16s %9s %7s %10s %8s %9s", "op (median)", "ms/tok", "%", "MB/tok", "GB/s", "calls/tok");
+    if (g_fpga) std::printf(" %10s %10s %10s %8s %10s", "fpga_wait", "pcie_sync", "dev_busy", "desc", "dev MB");
+    std::printf("\n");
     const ProfileStats& p0 = r.reps.front().step_prof.front();
     for (int i = 0; i < kProfOps; ++i) {
         const double m = r.op_ms(i);
         const double mb = r.bytes(i) / 1e6;
-        std::printf("  %-16s %9.3f %6.1f%% %10.2f %8.2f %9.1f\n", kProfOpNames[i], m, 100.0 * m / tot, mb,
+        std::printf("  %-16s %9.3f %6.1f%% %10.2f %8.2f %9.1f", kProfOpNames[i], m, 100.0 * m / tot, mb,
                     m > 0 ? mb / m : 0.0, static_cast<double>(p0.calls[i]));
+        if (g_fpga)
+            std::printf(" %10.3f %10.3f %10.3f %8.1f %10.2f", r.acc_wait_ms(i), r.acc_link_ms(i), r.acc_busy_ms(clk, i), r.acc_descs(i),
+                        r.acc_ddr_mb(i));
+        std::printf("\n");
     }
     std::printf("  %-16s %9.3f\n", "sum(medians)", sum_of_op_medians(r));
     std::printf("  %-16s %9.3f\n", "total_step", tot);
@@ -251,6 +306,24 @@ void print_ctx(const CtxResult& r, int steps) {
                 100.0 * r.gap_ms() / tot);
     std::printf("  qsa_indexer+qsa_topk %.3f ms   qsa_fa %.3f ms   peak working set %.0f MiB\n", idx_topk_ms(r),
                 r.op_ms(static_cast<int>(ProfOp::qsa_fa)), peak_ws_mib());
+    if (g_fpga) {
+        double tmin = 1e9, tmax = -1e9, tfirst = 0, tlast = 0;
+        for (const auto& rr : r.reps)
+            for (double t : rr.temp) {
+                if (tmin > 1e8) tfirst = t;
+                tmin = std::min(tmin, t);
+                tmax = std::max(tmax, t);
+                tlast = t;
+            }
+        std::printf("  FPGA per step (medians): fpga_wait %.3f ms | pcie_sync %.3f ms | dev_busy %.3f ms | %.1f desc, %.1f doorbells | "
+                    "dev DDR %.1f MB | PCIe %.2f MB\n",
+                    r.acc_wait_ms(), r.acc_link_ms(), r.acc_busy_ms(clk), r.acc_descs(), r.acc_doorbells(), r.acc_ddr_mb(), r.acc_pcie_mb());
+        const double n = static_cast<double>(r.reps.size() * static_cast<size_t>(steps));
+        const fpga::FpgaPhaseStats fs = g_fpga->stats(r.w0, r.w1, n);
+        g_fpga->print_stats("window mean", fs, r.total_bytes() / 1e6);
+        g_fpga->print_classes("window", r.w0, r.w1, n);
+        std::printf("  FPGA TEMP over the measured steps: first %.1f C, min %.1f C, peak %.1f C, last %.1f C\n", tfirst, tmin, tmax, tlast);
+    }
     std::fflush(stdout);
 }
 
@@ -275,6 +348,21 @@ void print_summary(const std::vector<CtxResult>& all, const Options& o) {
     row("MB/tok", [](const CtxResult& r) { return r.total_bytes() / 1e6; });
     row("qsa MB/tok (idx)", [](const CtxResult& r) { return r.bytes(static_cast<int>(ProfOp::qsa_indexer)) / 1e6; });
     row("qsa MB/tok (fa)", [](const CtxResult& r) { return r.bytes(static_cast<int>(ProfOp::qsa_fa)) / 1e6; });
+    if (g_fpga) {
+        const double clk = g_fpga->clk_hz();
+        row("fpga_wait ms", [](const CtxResult& r) { return r.acc_wait_ms(); });
+        row("pcie_sync ms", [](const CtxResult& r) { return r.acc_link_ms(); });
+        row("dev_busy ms", [clk](const CtxResult& r) { return r.acc_busy_ms(clk); });
+        row("desc/tok", [](const CtxResult& r) { return r.acc_descs(); });
+        row("FPGA DDR MB/tok", [](const CtxResult& r) { return r.acc_ddr_mb(); });
+        row("PCIe MB/tok", [](const CtxResult& r) { return r.acc_pcie_mb(); });
+        row("all MB/tok", [](const CtxResult& r) { return r.total_bytes() / 1e6 + r.acc_ddr_mb() + r.acc_pcie_mb(); });
+        row("hot_hit %", [](const CtxResult& r) {
+            return g_fpga->stats(r.w0, r.w1, static_cast<double>(r.reps.size() * r.reps.front().step_ms.size())).hot_hit_pct;
+        });
+        std::printf("  FPGA: %s; TEMP start %.1f C, peak %.1f C, last %.1f C\n", g_fpga->describe().c_str(), g_fpga->temp_start(),
+                    g_fpga->temp_peak(), g_fpga->temp_last());
+    }
     std::fflush(stdout);
 }
 
@@ -286,7 +374,8 @@ void write_csv(const std::vector<CtxResult>& all, const std::string& path) {
     }
     std::fprintf(f, "n_kv,rep,step,token,wall_ms,total_step_ms");
     for (int i = 0; i < kProfOps; ++i) std::fprintf(f, ",%s_ms", kProfOpNames[i]);
-    std::fprintf(f, ",gap_ms,bytes,qsa_rows,topk_fallbacks\n");
+    std::fprintf(f, ",gap_ms,bytes,qsa_rows,topk_fallbacks,fpga_wait_ms,pcie_sync_ms,dev_busy_ms,descs,doorbells,dev_ddr_bytes,pcie_bytes,temp_c\n");
+    const double clk = g_fpga ? g_fpga->clk_hz() : 0.0;
     for (const auto& r : all)
         for (size_t k = 0; k < r.reps.size(); ++k) {
             const auto& rr = r.reps[k];
@@ -294,9 +383,16 @@ void write_csv(const std::vector<CtxResult>& all, const std::string& path) {
                 const ProfileStats& p = rr.step_prof[s];
                 std::fprintf(f, "%d,%zu,%zu,%d,%.4f,%.4f", r.n_kv, k, s, rr.tokens[s], rr.step_ms[s], p.total_ms());
                 for (int i = 0; i < kProfOps; ++i) std::fprintf(f, ",%.4f", qpc_to_ms(p.ticks[i]));
-                std::fprintf(f, ",%.4f,%llu,%llu,%llu\n", p.gap_ms(), static_cast<unsigned long long>(p.total_bytes()),
+                std::fprintf(f, ",%.4f,%llu,%llu,%llu", p.gap_ms(), static_cast<unsigned long long>(p.total_bytes()),
                              static_cast<unsigned long long>(p.qsa_rows),
                              static_cast<unsigned long long>(p.qsa_topk_fallbacks));
+                std::fprintf(f, ",%.4f,%.4f,%.4f,%llu,%llu,%llu,%llu,%.2f\n", p.acc_wait_ms(), p.acc_link_ms(),
+                             clk > 0 ? static_cast<double>(ProfileStats::sum_of(p.acc_cycles)) / clk * 1e3 : 0.0,
+                             static_cast<unsigned long long>(ProfileStats::sum_of(p.acc_descs)),
+                             static_cast<unsigned long long>(ProfileStats::sum_of(p.acc_doorbells)),
+                             static_cast<unsigned long long>(ProfileStats::sum_of(p.acc_ddr_bytes)),
+                             static_cast<unsigned long long>(ProfileStats::sum_of(p.acc_pcie_bytes)),
+                             s < rr.temp.size() ? rr.temp[s] : 0.0);
             }
         }
     std::fclose(f);
@@ -307,6 +403,12 @@ bool parse_args(int argc, char** argv, Options& o) {
         const std::string a = argv[i];
         auto next = [&]() -> const char* { return i + 1 < argc ? argv[++i] : nullptr; };
         const char* v = nullptr;
+        try {
+            if (fpga::parse_fpga_option(argc, argv, i, o.fpga)) continue;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "%s\n", e.what());
+            return false;
+        }
         if (a == "--model" && (v = next())) {
             o.model = v;
         } else if (a == "--ctx" && (v = next())) {
@@ -355,6 +457,10 @@ bool parse_args(int argc, char** argv, Options& o) {
             std::fprintf(stderr, "--ctx values must be multiples of 4 and >= %d\n", 4 * kPre);
             return false;
         }
+    if (o.fpga.any_given && !o.fpga.active()) {
+        std::fprintf(stderr, "--fpga-* options need --fpga (live board) or --fpga-mock\n");
+        return false;
+    }
     return o.steps > 0 && o.reps > 0 && !o.ctx.empty() && o.prefill >= 0 && o.chunk > 0 && o.prefill_reps > 0;
 }
 
@@ -374,9 +480,14 @@ void profile_prefill(Qwen4Engine& eng, const Options& o) {
     }
     for (int k = 0; k < o.prefill_reps; ++k) {
         eng.reset();
+        if (g_fpga) g_fpga->backend().set_profile(&ps[static_cast<size_t>(k)]);
         const double t0 = now_ms();
         eng.forward(toks, 0, false, nullptr, &ps[static_cast<size_t>(k)]);
         wall.push_back(now_ms() - t0);
+        if (g_fpga) {
+            g_fpga->backend().set_profile(nullptr);
+            g_fpga->sample_temp();
+        }
     }
     const double ms = median(wall);
     std::printf("\n=== prefill %d tokens, ubatch %d, %d reps: median %.1f ms = %.2f tok/s  [reps:", o.prefill,
@@ -390,7 +501,17 @@ void profile_prefill(Qwen4Engine& eng, const Options& o) {
         const double m = median(v);
         const double mb = static_cast<double>(ps.front().bytes[i]) / 1e6;
         sum += m;
-        std::printf("  %-16s %10.1f %6.1f%% %10.1f %8.2f\n", kProfOpNames[i], m, 100.0 * m / ms, mb, m > 0 ? mb / m : 0.0);
+        std::printf("  %-16s %10.1f %6.1f%% %10.1f %8.2f", kProfOpNames[i], m, 100.0 * m / ms, mb, m > 0 ? mb / m : 0.0);
+        if (g_fpga) {
+            std::vector<double> wv, lv, bv;
+            for (const auto& p : ps) {
+                wv.push_back(qpc_to_ms(p.acc_wait_ticks[i]));
+                lv.push_back(qpc_to_ms(p.acc_link_ticks[i]));
+                bv.push_back(static_cast<double>(p.acc_cycles[i]) / g_fpga->clk_hz() * 1e3);
+            }
+            std::printf("  fpga_wait %9.1f  pcie_sync %8.1f  dev_busy %9.1f", median(wv), median(lv), median(bv));
+        }
+        std::printf("\n");
     }
     std::printf("  %-16s %10.1f\n  %-16s %10.1f\n", "sum(medians)", sum, "wall", ms);
     std::fflush(stdout);
@@ -404,7 +525,8 @@ int main(int argc, char** argv) {
         std::fprintf(stderr,
                      "usage: bench_decode_profile [--model PATH] [--ctx 2048,8192,...] [--steps 32] [--reps 3]"
                      " [--warmup 8] [--threads 6] [--seed N] [--csv FILE] [--priority high|normal]"
-                     " [--prefill N] [--chunk 512] [--prefill-reps 2] [--no-for32] [--fast-math]\n");
+                     " [--prefill N] [--chunk 512] [--prefill-reps 2] [--no-for32] [--fast-math] [--fpga | --fpga-mock ...]\n%s",
+                     fpga::fpga_options_usage());
         return 2;
     }
     std::setvbuf(stdout, nullptr, _IOLBF, 1 << 16);
@@ -415,6 +537,17 @@ int main(int argc, char** argv) {
         Qwen4Model model(opt.model);
         std::printf("model %s: %u tensors bound in %.0f ms\n", opt.model.string().c_str(), model.w.n_bound, now_ms() - tl);
 
+        // WP-3.1b FPGA session (declared before the engine: it must outlive it)
+        std::unique_ptr<fpga::FpgaSession> fsess;
+        if (opt.fpga.active()) {
+            const double tf = now_ms();
+            const std::filesystem::path hot =
+                opt.fpga.hotness.empty() ? fpga::default_hotness_path(TRITFABRIC_ORACLE_ROOT) : opt.fpga.hotness;
+            fsess = std::make_unique<fpga::FpgaSession>(opt.fpga, model, opt.model, hot, opt.threads);
+            g_fpga = fsess.get();
+            std::printf("fpga: ready in %.0f ms: %s\n", now_ms() - tf, fsess->describe().c_str());
+        }
+
         const int max_kv = std::max(*std::max_element(opt.ctx.begin(), opt.ctx.end()), opt.prefill);
         EngineOptions eo;
         eo.max_ctx = ((max_kv + std::max(opt.steps, opt.warmup) + 8 + 3) / 4) * 4;
@@ -423,6 +556,7 @@ int main(int argc, char** argv) {
         eo.n_threads = opt.threads;
         eo.host_for32 = opt.host_for32;
         eo.fast_math = opt.fast_math;
+        eo.accel = fsess ? fsess->accel() : nullptr;
         const double te = now_ms();
         Qwen4Engine eng(model, eo);
         std::printf("engine: max_ctx %d, threads %d, workspace %.1f MiB, state %.1f MiB (KV %.1f MiB), "
@@ -462,25 +596,34 @@ int main(int argc, char** argv) {
                 int32_t tok = tok0;
                 for (int s = 0; s < steps; ++s) {
                     ProfileStats ps;
+                    if (g_fpga) g_fpga->backend().set_profile(rr ? &ps : nullptr);
                     const double t0 = now_ms();
                     std::span<const float> l =
                         eng.forward(std::span<const int32_t>(&tok, 1), n_kv + s, false, nullptr, rr ? &ps : nullptr);
                     const double dt = now_ms() - t0;
+                    double temp = 0;
+                    if (g_fpga) {
+                        g_fpga->backend().set_profile(nullptr);
+                        temp = g_fpga->sample_temp(s);  // one BAR0 read, outside the timed region
+                    }
                     tok = static_cast<int32_t>(argmax(l));
                     if (rr) {
                         rr->step_ms.push_back(dt);
                         rr->step_prof.push_back(ps);
                         rr->tokens.push_back(tok);
+                        if (g_fpga) rr->temp.push_back(temp);
                     }
                 }
             };
             if (opt.warmup > 0) run(opt.warmup, nullptr);
+            if (g_fpga) cr.w0 = g_fpga->window();
             for (int r = 0; r < opt.reps; ++r) {
                 RepResult rr;
                 run(opt.steps, &rr);
                 if (!cr.reps.empty() && rr.tokens != cr.reps.front().tokens) cr.replay_identical = false;
                 cr.reps.push_back(std::move(rr));
             }
+            if (g_fpga) cr.w1 = g_fpga->window();
             print_ctx(cr, opt.steps);
             all.push_back(std::move(cr));
         }
