@@ -177,6 +177,72 @@ pwsh -File scripts\verify_tritfabric.ps1 -Mode all -Preset pgo-use
 | [`configs/`](configs/) | Model and hardware manifests |
 | `models/`, `runs/` | Local weights and outputs (git-ignored) |
 
+## FAQ
+
+**Do I need the FPGA?**
+No. `start_server.ps1` falls back to the host-only engine when the board is not there (`-Backend host` forces it).
+Host-only was measured at 15.30 tok/s (64k decode); the FPGA adds about a third on decode (20.87 tok/s) and cuts cold
+prefill time by about 40 % (32k: 9.05 -> 5.49 min).
+
+**The FPGA 1768 runs hot on my desk. Is that normal?**
+The card is passively cooled and was built for server-chassis airflow; in a desktop case it has to get its own fan.
+We run it with the 40 mm fan shroud from the Hardware Lab, which is open source and printable:
+[`MS-FPGA1768-Hardware-Lab/hardware/cooling`](https://github.com/flufy3d/MS-FPGA1768-Hardware-Lab/tree/main/hardware/cooling)
+(FreeCAD source, STEP, STL, fitting notes). On our card, cooled that way, the die stayed at or below 68.0 °C through
+the 128k campaign and at 55 – 63 °C under the server. Watch it yourself: `GET /stats` reports `fpga_die_temp_c` and every request line
+in the server log ends with the die temperature. Do not run long prefills on a card without airflow.
+
+**The server answers, but far below ~21 tok/s. Why?**
+We hit every one of these while bringing the server up; the request line in `runs\server\server-*.log` names the
+three most expensive engine buckets and tells them apart.
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| ~5 tok/s, every bucket inflated | 12 decode threads at normal priority: another busy process preempts a spinning pool thread and every parallel phase waits for it | the defaults: `-Threads 6 -Priority high` (20.7 – 21.0 tok/s; 12 threads only with high priority) |
+| ~3 tok/s, `ple` ~260 ms/step | cold file cache: each token reads 16 rows of the 13.1 GiB PLE table at random offsets, 16 disk seeks on an HDD | wait for `PLE n-gram table: ... read into the file cache` in the log (~1 min after start); do not pass `--no-warm-ple` |
+| 9 – 13 tok/s on new text, `ple` 25 – 45 ms/step | 32 GB cannot hold the whole model next to other applications, so n-grams not touched recently still fault | close memory-heavy applications, add RAM, or put the GGUF on an SSD; repeated text reaches ~21 tok/s |
+| first long prompt stalls for minutes, process at 0 % CPU | hot weights read through page faults (7 MB/s from an HDD) | the defaults read and pin them at startup; do not pass `--no-prefault` / `--no-lock-weights` |
+| prompts are processed at ~13 tok/s instead of ~95 | the FPGA stayed on its decode map during prefill | `start_server.ps1` passes `--fpga-prefill auto`; do the same when starting `tritfabric_server.exe` by hand |
+| prompts at ~38 tok/s | 6 prefill threads | the default `-PrefillThreads 12` |
+
+**The first request of a coding agent takes two minutes, later ones are instant. Why?**
+The agent's system prompt and tool definitions (~10k tokens for opencode) are computed once, at ~95 tok/s, and saved
+as a prefix snapshot; later sessions restore it in ~0.1 s, also after a server restart. The same happens once per
+reasoning effort, because the effort is written at the very start of the prompt. See
+[Prefix cache](docs/server.md#prefix-cache-what-is-not-recomputed).
+
+**How large does the cache get?**
+`runs\server-cache` is capped at 8 GiB by default (`-CacheGb`); a 10k-token snapshot is 193 MB. When a save goes over
+the cap the least recently used snapshots are deleted. Deleting the directory is always safe.
+
+**After a reboot the server starts host-only.**
+The bitstream is loaded over JTAG and is volatile: after a power cycle the board no longer enumerates as PCI
+`1172:E003`. Program `tf_shell.sof` again with the Hardware Lab scripts (step 2 of
+[Build, program, reproduce](#build-program-reproduce)) and `-Restart` the server.
+
+**The model called a tool with a missing argument / repeated itself.**
+That is the model, not the transport: `--dump-dir <dir>` writes every request and the raw generated text, and the
+tool calls we checked were parsed exactly as generated. Agents normally recover on the next turn (the tool error goes
+back to the model). A lower reasoning effort makes slips more likely; `high` is the default for a reason.
+
+**Can it run another model, or on Linux?**
+No. Engine, RTL and DDR4 map are specialized end to end for this one GGUF (ADR 0006), and the host side is Win32
+(thread pool, memory mapping, FPGA driver, server sockets).
+
+## Acknowledgements
+
+- **The Qwen team** (Alibaba Cloud) for the base model, [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)
+  ([QwenLM on GitHub](https://github.com/QwenLM)), released under Apache-2.0.
+- **Aitherium** for the ternary quantization this project is built around: `AitherZeal-35B-v2-PTQ1_0-MoTE`, published
+  in [Aitherium/aitherkvcache](https://github.com/Aitherium/aitherkvcache)
+  ([release `aitherzeal-35b-v2-ptq1-mote`](https://github.com/Aitherium/aitherkvcache/releases/tag/aitherzeal-35b-v2-ptq1-mote)).
+- **[MS-FPGA1768-Hardware-Lab](https://github.com/flufy3d/MS-FPGA1768-Hardware-Lab)**, our own open board-support
+  project for the Microsoft FPGA 1768: pinout and bring-up notes, the KMDF PCIe driver, JTAG programming scripts and
+  the cooling shroud that this engine depends on.
+- [llama.cpp](https://github.com/ggml-org/llama.cpp) (our pinned fork:
+  [flufy3d/llama.cpp](https://github.com/flufy3d/llama.cpp)) as the numerical oracle every host kernel is checked
+  against, and [Xbyak](https://github.com/herumi/xbyak) for the JIT assembler.
+
 ## License
 
 Original TritFabric code and docs are MIT-licensed (see [`LICENSE`](LICENSE)).
