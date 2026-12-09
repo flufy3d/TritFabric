@@ -44,7 +44,7 @@
 | **M1–M2a 27B 探索与评估** | Host STREAM/GEMV、Bonsai 64k QSA 稀疏、事后复盘（ADR 0005） | ✅ 闭环并归档于 `backup/route-27b-dense-fpga` |
 | **M2b Qwen4 基线与 Profile** | Qwen4 全量校验、`llama.cpp` 主分支（`104431274`）、BF16 熵（26.5–31.8%）、40 层专家热度（55% 覆盖 89.5–93.0%）、3 次重复中位数与 32k 质量筛查 | ✅ **G2b 通过（含记录豁免，2026-12-07）**：检索 10/10 全过（RULER 7/7、NoLiMa 3/3）；Multi-Hop C-Q1 0/1 已在 220-tok 短上下文双引擎复现为 1.75 bpw 原模型算术组合局限，已记入 §4 已知局限 |
 | **M3 自研 Host 引擎（C++20/Clang）** | `host/` 独立 Qwen4 引擎（Clang 23.1.7 ThinLTO+PGO、Xbyak v7.46、紧凑 `kv_rows` GQA-8 FA、并行 QSA、Prefix Snapshot、无损 N-gram `B=4` 投机、独立 BPE CLI） | ✅ **G3 全部通过（2026-12-07）**：64k `B=1` **14.42 tok/s（12T）/ 12.93 tok/s（6T）**（2.52 GB/tok）、非矩阵乘地板 **7.03 / 9.65 ms**、gap **0.18 ms**、峰值 RAM **8.04 GiB**、`rel L2 = 0.0` 全链路 bit-exact（见 `reports/m3-host-engine-g3.md`） |
-| **M4 FPGA 单一矩阵核心 RTL** | Arria 10 双格式矩阵核心（ALM `PTQ1_0`+FWHT-512 + DSP `Q4_K/Q6_K/BF16` 无损指数解码、`B=1..64`、72-bit DDR4 调度） | **G4**：持续 DDR ≥ **30 GB/s**（72-bit raw）；单层数值误差 ≤ 1e-3（三值 bit-exact）；时序收敛、温度受控 |
+| **M4 FPGA 单一矩阵核心 RTL** | Arria 10 双格式矩阵核心（ALM `PTQ1_0`+FWHT-512 + DSP `Q4_K/Q6_K/BF16` 无损指数解码、`B=1..64`、72-bit DDR4 调度） | ✅ **G4 通过（实板，2026-12-09，3/3 次重复）**：`tf_shell.sof`（SHA-256 `BBB61CDD…17EB4F`）@ 175 MHz；DDR4 持续读 **36.47 GB/s**（`lm_head` 198.9 MiB，EMIF 峰值 95%；4/4 门控向量 33.6–36.5 GB/s，`DDR_RD` 计数器实测）；78/78 golden 向量 `relL2(exact) = 0`（与 RTL DSP 模型比特精确），对 M3 max `relL2` **7.9e-7**；`OP_NOP` 中位 **2.70 µs**；双通道 60 MiB 回环 bit-exact 7.08/7.10 GB/s；时序收敛（WP-2.2b）；芯片 50.4–51.7 °C（短时负载，长时满载浸泡待 M5 前补测）（见 `reports/m4-gate-g4-onboard.md`） |
 | **M5 异构集成（Host + 1768）** | 50/50 Trunk/`lm_head` TP + 55% 热点专家 Hit/Miss 并发 + 轮询 PCIe ring + `B=4` 投机 + `B=32..256` 冷 Prefill | **G5**：64k `B=1` ≥ **16 tok/s**（目标 17.5–19）；`B=4` 投机 ≥ **28 tok/s**；32k 冷 Prefill ≤ **3 min**；PCIe 同步 < 2 ms/step；质量与 oracle 一致 |
 | **M6 128k 扩展与硬化** | 128k Q8 KV（1.40 GiB）、prefix snapshot、一键复现、CI 与完整报告 | **G6**：128k 质量与速度建档；一键复现通过 |
 
@@ -102,6 +102,13 @@
 - `PTQ1_0` / `BF16` / `Q4_K` / `Q6_K` 单层输出误差 ≤ 1e-3（三值及无损 BF16 解包 bit-exact）；
 - Quartus Prime Pro 25.1 时序收敛，满载散热下芯片结温安全可控；
 - 失败分支：持续带宽 < 24 GB/s 先调 burst/tile；仍不达标则停止集成，保留 M3 纯 Host 引擎。
+
+**G4 状态：✅ 通过（2026-12-09，实板 3/3 次重复，`fpga_gate_g4_verify --live --set all` 退出码 0）。**
+- 比特流 `fpga/shell/output_files/tf_shell.sof`，SHA-256 `BBB61CDD93FE55F5F638F7180A9E9801DDFA9B8923BCB3D5596B02FD1717EB4F`，`clk_core` 175 MHz；
+- 带宽门按 DDR 受限算子判定（`Q6_K` / `LM_HEAD_Q6K` / `F32`、`B ≤ 4`、每通道 ≥ 1 MiB），字节数取 BAR0 `DDR_RD_CH0/1` 计数器：`lm_head_q6k_B1/B4` 36.47 / 36.46 GB/s，`q6k_qkv_gate_l0_B1/B4` 35.60 / 33.57 GB/s；`Q4_K`（~24 GB/s）与 BF16 为引擎受限，如实记录不门控；非 Top-K 算子权重每描述符只流一次（`cfg_passes = 1`），仅 Top-K `lm_head` 按 4-token tile 重复流；
+- 数值：78/78 向量 × 3 次 `relL2(exact) = 0`，对 M3 max 7.9e-7，Top-K 索引集合全部一致；
+- Host 侧 §6.1 三项修复：`fpga1768_backend` 按 `core_max_batch` 自动分批 + 全 logit `lm_head` 按 3 行 Q6_K bundle 切行片，mock 同步校验硅片形状上限，G4 验证器对超限向量（`q6k_qkv_gate_l0_B16` → 2×B8）拆分子批；
+- 遗留：长时满载热浸泡（≥ 10 min）与 backend 分批路径的实板 E2E 留待 M5 / WP-3.1b。
 
 ### M5 — 异构集成与全速 Prefill / 投机
 

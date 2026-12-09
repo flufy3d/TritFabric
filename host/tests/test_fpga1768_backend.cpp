@@ -142,6 +142,27 @@ void test_ring() {
     bad_shape.cols_K = 2048;
     bad_shape.rows_per_ch = 16;
     check((run_err(bad_shape) & kErrBadShape) != 0, "batch_B = 0 -> ERR_BAD_SHAPE");
+    // tf_matrix_core v1 limits (reports/m4-wp22-rtl-fit.md 6.1): the mock rejects what the silicon rejects
+    auto shape_err = [&](uint8_t op, uint8_t af, uint16_t fl, int B, uint32_t R, uint32_t K) {
+        TfFpgaDesc s{};
+        s.op = op;
+        s.act_fmt = af;
+        s.flags = fl;
+        s.batch_B = static_cast<uint16_t>(B);
+        s.rows_per_ch = R;
+        s.cols_K = K;
+        s.aux16 = (fl & kFlTopK) ? 8 : 0;
+        s.host_act_bus_addr = ring.chunk(1).bus;
+        s.host_out_bus_addr = ring.chunk(2).bus;
+        return (run_err(s) & kErrBadShape) != 0;
+    };
+    check(shape_err(kOpGemmQ6k, kActQ8_K, 0, 11, 3072, 2048) && !shape_err(kOpGemmQ6k, kActQ8_K, 0, 10, 3072, 2048),
+          "Q6_K R = 3072: B = 11 -> ERR_BAD_SHAPE (B * R > OUT_WORDS_CH), B = 10 not a shape error");
+    check(shape_err(kOpLmHeadQ6k, kActQ8_K, 0, 1, 62080, 2048) && !shape_err(kOpLmHeadQ6k, kActQ8_K, kFlTopK, 64, 62080, 2048),
+          "LM_HEAD 62,080 rows / ch without FL_TOPK -> ERR_BAD_SHAPE at B = 1; with FL_TOPK B = 64 accepted");
+    check(shape_err(kOpGemmBf16For32, kActBf16, kFlFor32Dir, 17, 64, 8192) && shape_err(kOpGemmF32, kActF32, 0, 33, 128, 2048) &&
+              shape_err(kOpGemmPtq1, kActF32, kFlFwhtIn | kFlFusedFfn | kFlSlotLayout, 33, 1024, 2048),
+          "FOR-32 K = 8192 B = 17, F32 K = 2048 B = 33, fused FFN B = 33 -> ERR_BAD_SHAPE (activation depth / fused outputs)");
     TfFpgaDesc bad_wc{};
     bad_wc.op = kOpGemmQ4k;
     bad_wc.act_fmt = kActQ8_K;

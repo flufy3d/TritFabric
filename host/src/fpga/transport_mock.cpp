@@ -334,15 +334,21 @@ struct MockFpgaTransport::Impl {
         const int B = d.batch_B;
         const int64_t K = d.cols_K, R = d.rows_per_ch;
         if (B < 1 || B > static_cast<int>(kMaxBatch) || K <= 0 || R <= 0) throw OpError{kErrBadShape};
+        // tf_matrix_core v1 limits (same S_DEC4 checks as the silicon): NT * lpt <= ACT_DEPTH (fused 256),
+        // non-Top-K B * rows_per_ch (fused B * 1024) <= OUT_WORDS_CH, K <= 8192
+        if (K > 8192 || static_cast<uint32_t>(B) > core_max_batch(d.op, d.flags, static_cast<uint32_t>(R), static_cast<uint32_t>(K)))
+            throw OpError{kErrBadShape};
         check_range(d.ch0_word_addr, d.ch0_word_count);
         check_range(d.ch1_word_addr, d.ch1_word_count);
-        ddr_rd[0] += d.ch0_word_count;
-        ddr_rd[1] += d.ch1_word_count;
+        // streamer reads (core_stream_words): word_count once, x NT for the Top-K lm_head, 1,600 for a slot gate / up
+        const uint64_t sw0 = core_stream_words(d, 0), sw1 = core_stream_words(d, 1);
+        ddr_rd[0] += static_cast<uint32_t>(sw0);
+        ddr_rd[1] += static_cast<uint32_t>(sw1);
         {
             std::lock_guard<std::mutex> lk(stat_mu);
-            st.gemm_words += uint64_t{d.ch0_word_count} + d.ch1_word_count;
+            st.gemm_words += sw0 + sw1;
         }
-        const uint64_t cyc = stream_cycles(std::max(d.ch0_word_count, d.ch1_word_count));
+        const uint64_t cyc = stream_cycles(std::max(sw0, sw1));
 
         if (d.op == kOpGemmPtq1) {
             exec_ptq1(d, h);

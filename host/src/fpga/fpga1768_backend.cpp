@@ -299,11 +299,12 @@ void Fpga1768Backend::finish(Pending& p, const RingTicket& tk) {
         throw std::runtime_error("Fpga1768Backend: device op failed: " + err_text(r));
     }
     for (const Copy& c : p.copies) {
-        if (c.nt == 1 || c.ld == c.n) {
+        const int64_t sl = c.src_ld ? c.src_ld : c.n;
+        if (c.nt == 1 || (c.ld == c.n && sl == c.n)) {
             std::memcpy(c.dst, c.src, static_cast<size_t>(c.n) * static_cast<size_t>(c.nt) * sizeof(float));
         } else {
             for (int t = 0; t < c.nt; ++t)
-                std::memcpy(c.dst + t * c.ld, c.src + t * c.n, static_cast<size_t>(c.n) * sizeof(float));
+                std::memcpy(c.dst + t * c.ld, c.src + t * sl, static_cast<size_t>(c.n) * sizeof(float));
         }
         tel_.out_bytes += static_cast<uint64_t>(c.n) * static_cast<uint64_t>(c.nt) * sizeof(float);
     }
@@ -331,43 +332,83 @@ void Fpga1768Backend::submit(const accel::MatmulDescriptor* descs, int n) {
         const ActFmt af = pack_fmt_act(r.fmt);
         const size_t act_row = act_row_bytes(af, r.K);
         const int64_t R = r.split.ch_rows[0];
-        const size_t out_row = static_cast<size_t>(2 * R) * sizeof(float);
+        const uint16_t flags = r.fmt == PackFmt::BF16_FOR32 ? static_cast<uint16_t>(kFlFor32Dir) : uint16_t{0};
+        // Full-logit lm_head (no FL_TOPK): R = 62,080 rows / ch > OUT_WORDS_CH -> Q6_K row slices below.
+        const bool row_split = r.op == kOpLmHeadQ6k && R > static_cast<int64_t>(kCoreOutWordsCh);
+        if (row_split && (r.fmt != PackFmt::Q6_K || r.words[0] != r.words[1] || packed_words(r.fmt, r.K, R) != r.words[0]))
+            throw std::logic_error("Fpga1768Backend::submit: " + r.name + " is not a lockstep Q6_K stripe (row slices)");
+        const uint32_t b_hw = core_max_batch(r.op, flags, row_split ? 0u : static_cast<uint32_t>(R), static_cast<uint32_t>(r.K));
+        if (b_hw < 1) throw std::logic_error("Fpga1768Backend::submit: " + r.name + " exceeds the core's shape limits at B = 1");
+        // pinned output per descriptor: 2R floats / token, or one row slice (<= 2 x 32,768 floats in total)
+        const size_t out_row = row_split ? 0 : static_cast<size_t>(2 * R) * sizeof(float);
         const size_t cap = ring_.arena_max_alloc() - 64;
-        const int tpd = static_cast<int>(std::min<size_t>(kMaxBatch, cap / std::max(act_row + 64, out_row)));
+        const int tpd = static_cast<int>(std::min<size_t>(b_hw, cap / std::max(act_row + 64, out_row)));
         if (tpd < 1) throw std::runtime_error("Fpga1768Backend::submit: one token of " + r.name + " exceeds a 4 MiB chunk");
         const int T = static_cast<int>(m.n);
         for (int t0 = 0; t0 < T; t0 += tpd) {
             const int nt = std::min(tpd, T - t0);
-            FpgaRing::Buf a, o;
-            if (!reserve(act_row * static_cast<size_t>(nt), out_row * static_cast<size_t>(nt), a, o))
-                throw std::runtime_error("Fpga1768Backend::submit: pinned arena too small");
-            // device wire format == the host kernels' own quantization (bit-identical products)
+            // rows per channel per descriptor: all R, or a multiple of the 3-row Q6_K bundle with
+            // nt * rows <= OUT_WORDS_CH (only the last slice may end inside a bundle)
+            const int64_t rows_cap = row_split ? static_cast<int64_t>(kCoreOutWordsCh / static_cast<uint32_t>(nt) / kQ6kBundleRows * kQ6kBundleRows) : R;
+            const bool sliced = rows_cap < R;
             const float* x = m.act + t0 * m.ld_act;
-            const void* q = kern::quantize_acts(m.type, x, m.ld_act, r.K, nt, a.va, nullptr);
-            if (q != a.va)
-                for (int t = 0; t < nt; ++t)
-                    std::memcpy(a.va + static_cast<size_t>(t) * act_row, x + t * m.ld_act, act_row);
-            TfFpgaDesc d{};
-            d.op = r.op;
-            d.act_fmt = af;
-            d.flags = r.fmt == PackFmt::BF16_FOR32 ? static_cast<uint16_t>(kFlFor32Dir) : uint16_t{0};
-            d.batch_B = static_cast<uint16_t>(nt);
-            d.rows_per_ch = static_cast<uint32_t>(R);
-            d.cols_K = static_cast<uint32_t>(r.K);
-            d.ch0_word_addr = d.ch1_word_addr = r.word_addr;
-            d.ch0_word_count = r.words[0];
-            d.ch1_word_count = r.words[1];
-            d.aux32 = r.kind == RegionKind::LmHead ? static_cast<uint32_t>(r.split.dev_begin) : 0u;
-            d.host_act_bus_addr = a.bus;
-            d.host_out_bus_addr = o.bus;
-            RefHint hint;
-            hint.n_total = m.n_total;
-            hint.t_off = m.t_off + t0;
-            hint.n_out_full = m.n_out_full;
-            ring_.enqueue(d, &hint);
-            tp_.copies.push_back(Copy{reinterpret_cast<const float*>(o.va), m.out + t0 * m.ld_out + m.row_begin, m.ld_out, 2 * R, nt});
-            ++tel_.tp_descriptors;
-            tel_.act_bytes += act_row * static_cast<size_t>(nt);
+            // device wire format == the host kernels' own quantization (bit-identical products)
+            auto stage = [&](uint8_t* dst) {
+                const void* q = kern::quantize_acts(m.type, x, m.ld_act, r.K, nt, dst, nullptr);
+                if (q != dst)
+                    for (int t = 0; t < nt; ++t) std::memcpy(dst + static_cast<size_t>(t) * act_row, x + t * m.ld_act, act_row);
+            };
+            if (sliced) {
+                act_scratch_.resize(act_row * static_cast<size_t>(nt) + 64);
+                stage(act_scratch_.data());
+            }
+            const uint32_t bundle_words = sliced ? static_cast<uint32_t>(packed_words(r.fmt, r.K, kQ6kBundleRows)) : 0u;
+            for (int64_t r0 = 0; r0 < R; r0 += rows_cap) {
+                const int64_t rs = std::min(rows_cap, R - r0);
+                FpgaRing::Buf a, o;
+                if (!reserve(act_row * static_cast<size_t>(nt), static_cast<size_t>(2 * rs) * sizeof(float) * static_cast<size_t>(nt), a, o))
+                    throw std::runtime_error("Fpga1768Backend::submit: pinned arena too small");
+                if (sliced)
+                    std::memcpy(a.va, act_scratch_.data(), act_row * static_cast<size_t>(nt));
+                else
+                    stage(a.va);
+                TfFpgaDesc d{};
+                d.op = r.op;
+                d.act_fmt = af;
+                d.flags = flags;
+                d.batch_B = static_cast<uint16_t>(nt);
+                d.rows_per_ch = static_cast<uint32_t>(rs);
+                d.cols_K = static_cast<uint32_t>(r.K);
+                if (sliced) {
+                    const uint32_t woff = static_cast<uint32_t>(r0 / kQ6kBundleRows) * bundle_words;
+                    d.ch0_word_addr = d.ch1_word_addr = r.word_addr + woff;
+                    d.ch0_word_count = d.ch1_word_count = static_cast<uint32_t>(packed_words(r.fmt, r.K, rs));
+                } else {
+                    d.ch0_word_addr = d.ch1_word_addr = r.word_addr;
+                    d.ch0_word_count = r.words[0];
+                    d.ch1_word_count = r.words[1];
+                }
+                // LM_HEAD: vocab index of the slice's Ch0 row 0 (Top-K indices only; no output stride)
+                d.aux32 = r.kind == RegionKind::LmHead ? static_cast<uint32_t>(r.split.dev_begin + r0) : 0u;
+                d.host_act_bus_addr = a.bus;
+                d.host_out_bus_addr = o.bus;
+                RefHint hint;
+                hint.n_total = m.n_total;
+                hint.t_off = m.t_off + t0;
+                hint.n_out_full = m.n_out_full;
+                ring_.enqueue(d, &hint);
+                // pinned token t = [Ch0 rows r0..r0+rs | Ch1 rows R+r0..R+r0+rs) of the device stripe
+                float* dst = m.out + t0 * m.ld_out + m.row_begin;
+                const float* src = reinterpret_cast<const float*>(o.va);
+                if (sliced) {
+                    tp_.copies.push_back(Copy{src, dst + r0, m.ld_out, rs, nt, 2 * rs});
+                    tp_.copies.push_back(Copy{src + rs, dst + R + r0, m.ld_out, rs, nt, 2 * rs});
+                } else {
+                    tp_.copies.push_back(Copy{src, dst, m.ld_out, 2 * R, nt});
+                }
+                ++tel_.tp_descriptors;
+                tel_.act_bytes += act_row * static_cast<size_t>(nt);
+            }
         }
     }
     tp_.tk = ring_.doorbell();  // ONE doorbell for the whole group, before the host starts its half
@@ -424,7 +465,11 @@ int Fpga1768Backend::submit_moe_hot_experts(int layer, int T, const float* x, in
             if (on_dev[s]) slot_list_[static_cast<size_t>(fill[sel[s]]++)] = s;
     }
     const size_t row = size_t{kE} * sizeof(float);
-    const int tpd = static_cast<int>(std::min<size_t>(kMaxBatch, (ring_.arena_max_alloc() - 64) / row));
+    constexpr uint16_t kMoeFlags = static_cast<uint16_t>(kFlFwhtIn | kFlFusedFfn | kFlSlotLayout);
+    // fused FFN: B * 1024 result words <= OUT_WORDS_CH and NT * 16 lines <= 256 -> B <= 32
+    constexpr uint32_t kMoeMaxB = core_max_batch(kOpGemmPtq1, kMoeFlags, kE / 2, kE);
+    static_assert(kMoeMaxB >= 1);
+    const int tpd = static_cast<int>(std::min<size_t>(kMoeMaxB, (ring_.arena_max_alloc() - 64) / row));
     for (int e = 0; e < cfg::N_EXPERTS; ++e) {
         if (!count[e]) continue;
         const uint32_t slot = static_cast<uint32_t>(res[static_cast<size_t>(e)]);
@@ -443,7 +488,7 @@ int Fpga1768Backend::submit_moe_hot_experts(int layer, int T, const float* x, in
             TfFpgaDesc d{};
             d.op = kOpGemmPtq1;
             d.act_fmt = kActF32;
-            d.flags = static_cast<uint16_t>(kFlFwhtIn | kFlFusedFfn | kFlSlotLayout);
+            d.flags = kMoeFlags;
             d.batch_B = static_cast<uint16_t>(nt);
             d.aux16 = static_cast<uint16_t>((layer << 8) | e);
             d.rows_per_ch = kE / 2;

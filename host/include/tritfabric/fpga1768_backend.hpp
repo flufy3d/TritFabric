@@ -18,6 +18,10 @@
 //   computes the cold misses + the shared expert meanwhile. No weight byte crosses PCIe.
 // Large prefill chunks that exceed the pinned arena or the ring are split into sequential
 // flushes (correct, with less overlap; counted in telemetry.flushes).
+// Every descriptor respects the tf_matrix_core v1 shape limits (core_max_batch in fpga_protocol.hpp):
+// tokens are split into batches of at most core_max_batch(op, flags, rows_per_ch, K), and the
+// full-logit lm_head (62,080 rows / channel > OUT_WORDS_CH) is cut into Q6_K-bundle-aligned row
+// slices of <= 32,768 / B rows per channel (exact: every row is computed by the same engine math).
 #pragma once
 
 #include <cstdint>
@@ -110,6 +114,7 @@ private:
         int64_t ld;        // engine row stride (floats)
         int64_t n;         // floats per token
         int nt;            // tokens
+        int64_t src_ld = 0;  // pinned token stride (floats); 0 = n (packed)
     };
     struct Pending {
         RingTicket tk;
@@ -131,6 +136,8 @@ private:
     FpgaTelemetry tel_;
     // MoE grouping scratch
     std::vector<int32_t> slot_list_;
+    // lm_head row slices: wire-format activations staged once per token group
+    std::vector<uint8_t> act_scratch_;
 };
 
 }  // namespace tritfabric::fpga

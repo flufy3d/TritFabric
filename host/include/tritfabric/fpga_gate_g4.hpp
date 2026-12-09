@@ -7,7 +7,14 @@
 //   4. every WP-2.1 golden vector (runs/fpga-golden/vectors/manifest.json): weights -> DDR4 via
 //      H2D (read back with D2H), activations -> pinned arena, the vector's own descriptor (host
 //      addresses patched), rel L2 vs out_ref (M3) and out_exact (DSP model), exact Top-K index sets,
-//      FPGA cycles -> effective DDR4 GB/s, die temperature per case.
+//      FPGA cycles -> GB/s, die temperature per case. A vector whose batch exceeds the core's v1
+//      limits (core_max_batch: non-Top-K B * rows_per_ch <= 32,768, NT * lpt <= 512) runs as
+//      4-token-aligned sub-batches (outputs concatenated, cycles summed).
+//      Bandwidth: weight_bytes / time (matrix rate) and DDR4 read bytes / time, the bytes taken from
+//      the BAR0 DDR_RD_CH0/1 counters around the op (expected: words x streamer passes). The Gate G4
+//      >= 30 GB/s criterion applies to DDR-bound full-size vectors: Q6_K / LM_HEAD_Q6K / F32 with
+//      B <= 4 and >= 1 MiB per channel; Q4_K / BF16 (1 word / cycle / channel engines, <= 25.2 GB/s
+//      at 175 MHz) and B > 4 (engine-bound) are reported, not gated.
 #pragma once
 
 #include <cstdint>
@@ -49,6 +56,8 @@ struct G4Options {
     bool ref_hints = true;              // pass n_total / t_off / M_full to a mock (M3 numerics)
     double gate_gbps = 30.0;
     uint64_t gate_min_bytes_per_ch = 1ull << 20;  // "full-size" vectors the bandwidth gate applies to
+    int gate_max_batch = 4;                       // DDR-bound: one 4-token tile per word
+    bool require_exact = false;                   // also require rel L2 == 0 vs out_exact (DSP model; on silicon)
     bool verbose = true;
 };
 
@@ -63,15 +72,22 @@ struct G4CaseResult {
     bool bit_exact_ref = false;
     bool topk_sets_equal = true;
     uint64_t cycles = 0;
-    double dev_gbps = 0, wall_us = 0, temp_c = 0;
+    int n_sub = 1, sub_B = 0;              // descriptors issued (core-limit sub-batches) and their batch
+    uint64_t ddr_read_bytes = 0;           // BAR0 DDR_RD_CH0 + CH1 delta x 72 B (both channels)
+    uint64_t ddr_read_bytes_expected = 0;  // (ch0 + ch1 words) x 72 B x streamer passes, summed over sub-batches
+    double dev_gbps = 0;                   // matrix rate: words one streamer pass reads x 72 B x descriptors / device time
+    double ddr_gbps = 0;                   // DDR4 read bytes / device time
+    double wall_us = 0, temp_c = 0;
+    bool ddr_bound = false;                // Q6_K / LM_HEAD_Q6K / F32 at B <= gate_max_batch
     bool bw_gated = false, bw_pass = true;
     bool pass = false;
 };
 
 struct G4GoldenReport {
     std::vector<G4CaseResult> cases;
-    int n = 0, n_pass = 0, n_bit_exact = 0, n_bw_gated = 0, n_bw_pass = 0;
-    double max_rel_l2_ref = 0;
+    int n = 0, n_pass = 0, n_bit_exact = 0, n_exact = 0, n_bw_gated = 0, n_bw_pass = 0, n_split = 0;
+    int n_ddr_count_match = 0;  // DDR_RD counter delta == words x passes (informational)
+    double max_rel_l2_ref = 0, max_rel_l2_exact = 0;
     double temp_min = 1e9, temp_max = -1e9;
     uint32_t clk_hz = 0;
     bool pass = false;

@@ -268,66 +268,108 @@ G4GoldenReport g4_golden(FpgaRing& ring, const G4Options& opt) {
             c.weights_verified = same;
         }
 
-        // 2. activations + outputs in the pinned arena, the vector's own descriptor
-        ring.arena_reset();
-        const FpgaRing::Buf a = ring.arena_alloc(act.size() + 64);
-        const FpgaRing::Buf o = ring.arena_alloc(out_ref.size());
-        if (!a || !o) throw std::runtime_error("g4_golden: activation / output does not fit a pinned chunk: " + prefix);
-        std::memcpy(a.va, act.data(), act.size());
-        std::memset(o.va, 0xFF, out_ref.size());
-        d.host_act_bus_addr = a.bus;
-        d.host_out_bus_addr = o.bus;
-        RefHint hint;
-        if (opt.ref_hints) {
-            hint.n_total = static_cast<int32_t>(v.get("n_total")->num());
-            hint.t_off = static_cast<int32_t>(v.get("t_off")->num());
-            hint.n_out_full = d.op == kOpGemmPtq1 ? 0 : static_cast<int64_t>(v.get("M_full")->num());
-            if (d.op == kOpGemmPtq1) hint.n_total = d.batch_B, hint.t_off = 0;
+        // 2. activations + outputs in the pinned arena, the vector's own descriptor; a batch over the
+        //    core's v1 limits runs as 4-token-aligned sub-batches (same weights, outputs concatenated)
+        const bool lmh = d.op == kOpLmHeadQ6k;
+        const size_t act_row = act.size() / std::max<size_t>(d.batch_B, 1);
+        const size_t out_row = out_ref.size() / std::max<size_t>(d.batch_B, 1);  // packed golden output
+        if (!lmh && d.aux32 != 0 && d.aux32 != out_row) throw std::runtime_error("g4_golden: strided-output vector not supported: " + prefix);
+        const uint32_t b_hw = core_max_batch(d.op, d.flags, d.rows_per_ch, d.cols_K);
+        if (b_hw < 1) throw std::runtime_error("g4_golden: " + prefix + " exceeds the core's shape limits at B = 1");
+        const int B = d.batch_B;
+        const int b_sub = B <= static_cast<int>(b_hw) ? B : static_cast<int>(b_hw >= 4 ? b_hw / 4 * 4 : b_hw);
+        c.sub_B = b_sub;
+        c.n_sub = (B + b_sub - 1) / b_sub;
+        std::vector<uint8_t> got(out_ref.size());
+        uint64_t rd_words = 0, stream1 = 0;  // stream1: words one streamer pass reads (both channels)
+        for (int t0 = 0; t0 < B; t0 += b_sub) {
+            const int nb = std::min(b_sub, B - t0);
+            ring.arena_reset();
+            const FpgaRing::Buf a = ring.arena_alloc(act_row * static_cast<size_t>(nb) + 64);
+            const FpgaRing::Buf o = ring.arena_alloc(out_row * static_cast<size_t>(nb));
+            if (!a || !o) throw std::runtime_error("g4_golden: activation / output does not fit a pinned chunk: " + prefix);
+            std::memcpy(a.va, act.data() + act_row * static_cast<size_t>(t0), act_row * static_cast<size_t>(nb));
+            std::memset(o.va, 0xFF, out_row * static_cast<size_t>(nb));
+            TfFpgaDesc ds = d;
+            ds.batch_B = static_cast<uint16_t>(nb);
+            ds.host_act_bus_addr = a.bus;
+            ds.host_out_bus_addr = o.bus;
+            RefHint hint;
+            if (opt.ref_hints) {
+                hint.n_total = static_cast<int32_t>(v.get("n_total")->num());
+                hint.t_off = static_cast<int32_t>(v.get("t_off")->num()) + t0;
+                hint.n_out_full = d.op == kOpGemmPtq1 ? 0 : static_cast<int64_t>(v.get("M_full")->num());
+                if (d.op == kOpGemmPtq1) hint.n_total = nb, hint.t_off = 0;
+            }
+            const uint32_t rd0 = t.read32(reg::kDdrRdCh0), rd1 = t.read32(reg::kDdrRdCh1);
+            const int64_t tw = qpc_now();
+            const RingResult r = ring.run1(ds, opt.ref_hints ? &hint : nullptr);
+            c.wall_us += qpc_us(qpc_now() - tw);
+            const uint32_t dr0 = t.read32(reg::kDdrRdCh0) - rd0, dr1 = t.read32(reg::kDdrRdCh1) - rd1;  // mod 2^32
+            rd_words += uint64_t{dr0} + dr1;
+            err |= r.err_flags;
+            c.cycles += r.cycles;
+            c.ddr_read_bytes_expected += (core_stream_words(ds, 0) + core_stream_words(ds, 1)) * kDdrWordBytes;
+            stream1 = (core_stream_words(ds, 0) + core_stream_words(ds, 1)) / core_weight_passes(ds.op, ds.flags, ds.batch_B);
+            std::memcpy(got.data() + out_row * static_cast<size_t>(t0), o.va, out_row * static_cast<size_t>(nb));
         }
-        const int64_t tw = qpc_now();
-        const RingResult r = ring.run1(d, opt.ref_hints ? &hint : nullptr);
-        c.wall_us = qpc_us(qpc_now() - tw);
-        c.err_flags = err | r.err_flags;
-        c.cycles = r.cycles;
-        if (rep.clk_hz && c.cycles)
-            c.dev_gbps = static_cast<double>(c.weight_bytes) / (static_cast<double>(c.cycles) / rep.clk_hz) / 1e9;
+        c.err_flags = err;
+        c.ddr_read_bytes = rd_words * kDdrWordBytes;
+        if (rep.clk_hz && c.cycles) {
+            const double sec = static_cast<double>(c.cycles) / rep.clk_hz;
+            // matrix rate: the bytes one pass streams, once per descriptor (sub-batches re-stream them)
+            c.dev_gbps = static_cast<double>(stream1 * kDdrWordBytes * static_cast<uint64_t>(c.n_sub)) / sec / 1e9;
+            c.ddr_gbps = static_cast<double>(c.ddr_read_bytes) / sec / 1e9;
+        }
 
         // 3. compare
         const size_t nf = out_ref.size() / 4;
-        c.bit_exact_ref = std::memcmp(o.va, out_ref.data(), out_ref.size()) == 0;
-        c.rel_l2_ref = rel_l2(o.va, out_ref.data(), nf, c.topk);
-        c.rel_l2_exact = out_exact.size() == out_ref.size() ? rel_l2(o.va, out_exact.data(), nf, c.topk) : -1;
+        c.bit_exact_ref = std::memcmp(got.data(), out_ref.data(), out_ref.size()) == 0;
+        c.rel_l2_ref = rel_l2(got.data(), out_ref.data(), nf, c.topk);
+        c.rel_l2_exact = out_exact.size() == out_ref.size() ? rel_l2(got.data(), out_exact.data(), nf, c.topk) : -1;
         if (c.topk) {
             const size_t k = d.aux16;
             for (int tk = 0; tk < d.batch_B; ++tk) {
-                std::set<uint32_t> got, want;
+                std::set<uint32_t> gs, want;
                 for (size_t j = 0; j < k; ++j) {
                     uint32_t gi, wi;
-                    std::memcpy(&gi, o.va + (static_cast<size_t>(tk) * k + j) * 8 + 4, 4);
+                    std::memcpy(&gi, got.data() + (static_cast<size_t>(tk) * k + j) * 8 + 4, 4);
                     std::memcpy(&wi, out_ref.data() + (static_cast<size_t>(tk) * k + j) * 8 + 4, 4);
-                    got.insert(gi);
+                    gs.insert(gi);
                     want.insert(wi);
                 }
-                c.topk_sets_equal = c.topk_sets_equal && got == want;
+                c.topk_sets_equal = c.topk_sets_equal && gs == want;
             }
         }
-        c.bw_gated = full && std::min(d.ch0_word_count, d.ch1_word_count) * uint64_t{kDdrWordBytes} >= opt.gate_min_bytes_per_ch;
-        c.bw_pass = !c.bw_gated || c.dev_gbps >= opt.gate_gbps;
-        c.pass = c.err_flags == 0 && c.weights_verified && c.rel_l2_ref <= opt.tol_rel_l2 && c.topk_sets_equal;
+        // DDR-bound: the Q6_K (1.46 w/c) / F32 (2.0 w/c) engines outrun the EMIF word rate at B <= 4
+        // (one 4-token tile per streamed word); Q4_K / BF16 stream 1 word / cycle / channel (engine-bound).
+        c.ddr_bound = (d.op == kOpGemmQ6k || lmh || d.op == kOpGemmF32) && B <= opt.gate_max_batch;
+        c.bw_gated = full && c.ddr_bound && std::min(d.ch0_word_count, d.ch1_word_count) * uint64_t{kDdrWordBytes} >= opt.gate_min_bytes_per_ch;
+        c.bw_pass = !c.bw_gated || c.ddr_gbps >= opt.gate_gbps;
+        const bool exact_ok = !opt.require_exact || c.rel_l2_exact == 0;
+        c.pass = c.err_flags == 0 && c.weights_verified && c.rel_l2_ref <= opt.tol_rel_l2 && c.topk_sets_equal && exact_ok;
         ring.arena_reset();
 
         ++rep.n;
         rep.n_pass += c.pass;
         rep.n_bit_exact += c.bit_exact_ref;
+        rep.n_exact += c.rel_l2_exact == 0;
+        rep.n_split += c.n_sub > 1;
+        rep.n_ddr_count_match += c.ddr_read_bytes == c.ddr_read_bytes_expected;
         rep.n_bw_gated += c.bw_gated;
         rep.n_bw_pass += c.bw_gated && c.bw_pass;
         rep.max_rel_l2_ref = std::max(rep.max_rel_l2_ref, c.rel_l2_ref);
-        if (opt.verbose)
-            std::printf("    %-7s %-38s %-15s B=%-2d %9.3f MiB  relL2(ref) %.3g  relL2(exact) %.3g%s%s  %10llu cyc  %6.2f GB/s%s  %5.1f C  %s\n",
-                        c.set.c_str(), c.prefix.c_str(), c.op.c_str(), c.B, static_cast<double>(c.weight_bytes) / (1 << 20),
+        rep.max_rel_l2_exact = std::max(rep.max_rel_l2_exact, c.rel_l2_exact);
+        if (opt.verbose) {
+            char split[32] = "";
+            if (c.n_sub > 1) std::snprintf(split, sizeof(split), " (%dxB%d)", c.n_sub, c.sub_B);
+            std::printf("    %-7s %-30s %-15s B=%-2d%-8s %8.3f MiB  relL2(ref) %.3g  relL2(exact) %.3g%s%s  %9llu cyc  %6.2f GB/s  DDR %6.2f GB/s %s%s  %5.1f C  %s\n",
+                        c.set.c_str(), c.prefix.c_str(), c.op.c_str(), c.B, split, static_cast<double>(c.weight_bytes) / (1 << 20),
                         c.rel_l2_ref, c.rel_l2_exact, c.bit_exact_ref ? " (bit-exact)" : "",
                         c.topk ? (c.topk_sets_equal ? " topk==" : " TOPK!=") : "", static_cast<unsigned long long>(c.cycles),
-                        c.dev_gbps, c.bw_gated ? (c.bw_pass ? " [G4]" : " [G4 FAIL]") : "", c.temp_c, c.pass ? "PASS" : "FAIL");
+                        c.dev_gbps, c.ddr_gbps, c.ddr_bound ? "ddr" : "eng", c.bw_gated ? (c.bw_pass ? " [G4]" : " [G4 FAIL]") : "",
+                        c.temp_c, c.pass ? "PASS" : "FAIL");
+        }
         rep.cases.push_back(std::move(c));
     }
     rep.pass = rep.n > 0 && rep.n_pass == rep.n && rep.n_bw_pass == rep.n_bw_gated;

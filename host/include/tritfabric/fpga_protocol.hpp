@@ -214,6 +214,53 @@ inline constexpr uint32_t kMaxTopK        = 32;
 inline constexpr uint32_t kRingSizeLog2Min = 4;
 inline constexpr uint32_t kRingSizeLog2Max = 12;
 
+// ---- tf_matrix_core v1 shape limits (fpga/rtl/core/tf_matrix_core.sv, S_DEC2..S_DEC4) ----------
+// A descriptor that violates them completes with ERR_BAD_SHAPE; the host splits batches / rows.
+inline constexpr uint32_t kCoreActDepth      = 512;    // ACT_DEPTH: activation lines per bank (NT * lpt)
+inline constexpr uint32_t kCoreFusedActDepth = 256;    // fused FFN: x in lines [0, 256), h in [256, 512)
+inline constexpr uint32_t kCoreOutWordsCh    = 32768;  // OUT_WORDS_CH: result words / channel (non-Top-K B * R)
+inline constexpr uint32_t kCoreFusedRowStride = 1024;  // fused FFN result-RAM token stride (B * 1024)
+
+// Activation lines per token (lpt, S_DEC2): BF16_RAW ceil(K/72), FOR-32 ceil(K/64), F32 ceil(K/36),
+// Q8_0 / Q8_K / on-chip FWHT (PTQ1, Q4_K, Q6_K) K/128.
+inline constexpr uint32_t core_lines_per_token(uint8_t op, uint32_t K) {
+    return op == kOpGemmBf16Raw ? (K + 71) / 72 : op == kOpGemmBf16For32 ? (K + 63) / 64 : op == kOpGemmF32 ? (K + 35) / 36 : K >> 7;
+}
+
+// Largest batch_B (<= kMaxBatch) the core accepts for this shape: NT = ceil(B/4) tiles with
+// NT * lpt <= ACT_DEPTH (fused 256), and B * rows_per_ch <= OUT_WORDS_CH for non-Top-K outputs
+// (fused: B * 1024). 0 = rejected even at B = 1 (non-Top-K rows_per_ch > 32,768: split the rows).
+inline constexpr uint32_t core_max_batch(uint8_t op, uint16_t flags, uint32_t rows_per_ch, uint32_t K) {
+    const bool fused = op == kOpGemmPtq1 && (flags & kFlFusedFfn) != 0;
+    const bool topk = op == kOpLmHeadQ6k && (flags & kFlTopK) != 0;
+    const uint32_t lpt = core_lines_per_token(op, K);
+    uint32_t b = kMaxBatch;
+    if (lpt) {
+        const uint32_t ba = 4 * ((fused ? kCoreFusedActDepth : kCoreActDepth) / lpt);
+        b = ba < b ? ba : b;
+    }
+    if (!topk) {
+        const uint32_t r = fused ? kCoreFusedRowStride : rows_per_ch;
+        const uint32_t bo = r ? kCoreOutWordsCh / r : b;
+        b = bo < b ? bo : b;
+    }
+    return b;
+}
+
+// Weight streamer passes over the descriptor's words (cfg_passes): one per 4-token tile for the
+// Top-K lm_head, otherwise ONE (the engines reuse every streamed word for all B tokens).
+inline constexpr uint32_t core_weight_passes(uint8_t op, uint16_t flags, uint32_t B) {
+    return (op == kOpLmHeadQ6k && (flags & kFlTopK) != 0) ? (B + 3) / 4 : 1u;
+}
+// The v1 limits of reports/m4-wp22-rtl-fit.md section 6.1 #2.
+static_assert(core_max_batch(kOpGemmQ6k, 0, 3072, 2048) == 10);           // attn_qkv_gate rejects B >= 11
+static_assert(core_max_batch(kOpGemmQ4k, 0, 2048, 2048) == 16);           // 2,048-row matrices B >= 17
+static_assert(core_max_batch(kOpGemmBf16For32, kFlFor32Dir, 1024, 8192) == 16);  // FOR-32 K = 8192
+static_assert(core_max_batch(kOpGemmF32, 0, 128, 2048) == 32);            // router B >= 33
+static_assert(core_max_batch(kOpGemmPtq1, kFlFwhtIn | kFlFusedFfn | kFlSlotLayout, 1024, 2048) == 32);  // fused FFN
+static_assert(core_max_batch(kOpLmHeadQ6k, 0, 62080, 2048) == 0);         // full-logit lm_head: split rows
+static_assert(core_max_batch(kOpLmHeadQ6k, kFlTopK, 62080, 2048) == 64);
+
 // ---- Completion record (TXS write into pinned host RAM) ----------------------------------------
 // Write order (normative): bytes 4..15 first, then bytes 0..3 (seq_id) in a separate posted write,
 // both with Relaxed Ordering = 0, after the op's last output write. PCIe posted-write ordering then
@@ -266,5 +313,15 @@ inline constexpr uint32_t kExpGuWordsPerCh   = 2 * kExpGuBundlesPerCh * kPtq1Bun
 inline constexpr uint32_t kExpDnWordsPerCh   = kExpDnBundlesPerCh * kPtq1BundleWords;      // 1600
 inline constexpr uint32_t kExpSlotWordsPerCh = kExpGuWordsPerCh + kExpDnWordsPerCh;        // 4800
 static_assert(kExpSlotWordsPerCh % kDdrBurstWords == 0);
+
+// Words the core's streamer reads on one channel for a GEMM descriptor (tf_matrix_core S_CHECK
+// cfg_words x cfg_passes): an FL_SLOT_LAYOUT gate / up projection reads only its own 25-word
+// halves of the interleaved G/U region (1,600 of the 3,200 words), everything else word_count.
+inline constexpr uint64_t core_stream_words(const TfFpgaDesc& d, int ch) {
+    const bool gu_half = d.op == kOpGemmPtq1 && (d.flags & kFlSlotLayout) != 0 && (d.flags & kFlFusedFfn) == 0 &&
+                         ((d.flags & kFlProjMask) >> kFlProjShift) != kProjDown;
+    const uint64_t w = gu_half ? kExpGuWordsPerCh / 2 : (ch ? d.ch1_word_count : d.ch0_word_count);
+    return w * core_weight_passes(d.op, d.flags, d.batch_B);
+}
 
 }  // namespace tritfabric::fpga
