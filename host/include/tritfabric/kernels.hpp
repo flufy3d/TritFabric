@@ -160,6 +160,10 @@ void hc_norm_apply(const float* x, const float* scale, const float* w, float* y,
 // hc_pre_gated for outputs [i0, i1) only (scalar UCRT expf by default; simd::v_expf when fast_math = true)
 void hc_pre_gated_range(const float* xn, const float* gate, float* mixed, int n_embd, int hc, float scale, int i0,
                         int i1, bool fast_math = false);
+// WP-3.3 tile form of hc_pre_gated_range: mixed[i] for i in [0, n) from xn[s * xn_ld + i] and gate[s * gate_ld + i]
+// (the GEMM's per-thread output tile), element for element the same arithmetic
+void hc_pre_gated_strided(const float* xn, int64_t xn_ld, const float* gate, int64_t gate_ld, float* mixed, int n, int hc,
+                          float scale, bool fast_math = false);
 // hc_post for elements [i0, i1) of every stream (out may alias res)
 void hc_post_range(const float* x, const float* res, const float* post, float* out, int n_embd, int hc, int i0, int i1);
 

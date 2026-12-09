@@ -42,7 +42,10 @@ namespace tritfabric::fpga {
 // WP-3.2 (ADR 0007): default MoE host share of the long-prefill phase: per token the host computes its cold
 // misses + resident experts up to 4 of the 8 (the device's fused-FFN engines and the 12-thread host run experts
 // at about the same rate, ~0.25 TMAC/s; measured optimum K = 4 in reports/m5-prefill-adr0007-g5.md, sweep B)
-inline constexpr int kDefaultPrefillMoeHostShare = 4;
+// WP-3.3: with the micro-batch pipeline the measured long-prompt (32k) optimum is 0: every resident hot expert on
+// the device, the host computes the misses (WP-3.2 serial: 4)
+inline constexpr int kDefaultPrefillMoeHostShare = 0;
+inline constexpr int kDefaultPrefillMoeHostShareFast = 1;  // with --fast-math (see kPrefillQ4kShareFast)
 
 struct FpgaCliOptions {
     enum class Mode : uint8_t { Off, Live, Mock };
@@ -71,6 +74,9 @@ struct FpgaCliOptions {
     double prefill_q4k = -1, prefill_q6k = -1; // --fpga-prefill-q4k-frac / --fpga-prefill-q6k-frac (default: the image's
                                                // prefill split, else 1.0 / 1.0 = ADR 0007)
     int prefill_moe_host_share = -1;           // --fpga-prefill-moe-host-share K (default kDefaultPrefillMoeHostShare)
+    double prefill_out = -2;                   // WP-3.3 --fpga-prefill-out-frac F (ssm_out / attn_output share; -1 = class
+                                               // shares; default: the image's prefill split, else kPrefillOutShare)
+    bool fast_math = false;  // WP-3.3: the engine's numerics (set by the caller): selects the measured prefill defaults
     bool active() const { return mode != Mode::Off; }
     void resolve();  // folds hc_all / hc_down / hc_up into split (call after parsing)
 };

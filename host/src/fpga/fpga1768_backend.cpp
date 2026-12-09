@@ -94,6 +94,7 @@ void Fpga1768Backend::open() {
 void Fpga1768Backend::close() noexcept {
     pool_ = nullptr;  // the engine (and its pool) may already be gone
     try {
+        drain_inflight();
         if (tp_.active) wait();
         if (moe_.active) wait_moe_hot_experts();
     } catch (...) {
@@ -153,6 +154,7 @@ int Fpga1768Backend::device_matrices() const {
 // ---------------------------------------------------------------------------------------------
 
 UploadReport Fpga1768Backend::upload_model_weights(const Qwen4Weights& w, const DdrMap& map, ThreadPool* pool) {
+    drain_inflight();  // WP-3.3: the staging chunks overlap the arena of outstanding tickets
     bind_map(map);
     if (!ring_.is_open()) throw std::logic_error("Fpga1768Backend::upload_model_weights: open() first");
     if (ring_.n_chunks() < 3) throw std::invalid_argument("Fpga1768Backend: the upload needs >= 3 pinned chunks");
@@ -384,6 +386,7 @@ static std::vector<uint64_t> sample_pieces(uint64_t np, uint32_t every) {
 }
 
 UploadReport Fpga1768Backend::upload_images(const std::filesystem::path& dir, const ImageManifest& man, const DdrMap& map, ThreadPool* pool) {
+    drain_inflight();  // WP-3.3: the staging chunks overlap the arena of outstanding tickets
     if (man.sig.map_hash != map.hash) throw std::invalid_argument("Fpga1768Backend::upload_images: manifest map hash != map");
     if (man.ch[0].words != map.used_words[0] || man.ch[1].words != map.used_words[1])
         throw std::invalid_argument("Fpga1768Backend::upload_images: image length != map used_words");
@@ -518,6 +521,7 @@ UploadReport Fpga1768Backend::upload_images(const std::filesystem::path& dir, co
 }
 
 bool Fpga1768Backend::resident_matches(const ImageManifest& man, const DdrMap& map, uint32_t every, UploadReport* rep, ThreadPool* pool) {
+    drain_inflight();  // WP-3.3: the staging chunks overlap the arena of outstanding tickets
     if (!ring_.is_open()) throw std::logic_error("Fpga1768Backend::resident_matches: open() first");
     const uint64_t cur = (uint64_t{t_.read32(reg::kMapHashHi)} << 32) | t_.read32(reg::kMapHashLo);
     if (cur != map.hash || man.sig.map_hash != map.hash) return false;
@@ -541,6 +545,7 @@ bool Fpga1768Backend::resident_matches(const ImageManifest& man, const DdrMap& m
 // ---------------------------------------------------------------------------------------------
 
 bool Fpga1768Backend::resident_trunk_matches(const DdrMap& map, const TrunkImage& img, uint32_t every, ThreadPool* pool) {
+    drain_inflight();  // WP-3.3: the staging chunks overlap the arena of outstanding tickets
     if (!ring_.is_open()) throw std::logic_error("Fpga1768Backend::resident_trunk_matches: open() first");
     const uint64_t cur = (uint64_t{t_.read32(reg::kMapHashHi)} << 32) | t_.read32(reg::kMapHashLo);
     if (cur != map.hash || img.map_hash != map.hash || img.empty()) return false;
@@ -553,6 +558,7 @@ bool Fpga1768Backend::resident_trunk_matches(const DdrMap& map, const TrunkImage
 SwitchReport Fpga1768Backend::switch_map(const DdrMap& to, const TrunkImage& img, ThreadPool* pool) {
     if (!ring_.is_open()) throw std::logic_error("Fpga1768Backend::switch_map: open() first");
     if (ring_.n_chunks() < 3) throw std::invalid_argument("Fpga1768Backend: a phase switch needs >= 3 pinned chunks");
+    drain_inflight();
     if (tp_.active) wait();
     if (moe_.active) wait_moe_hot_experts();
     if (!map_) throw std::logic_error("Fpga1768Backend::switch_map: no bound map");
@@ -723,9 +729,10 @@ bool Fpga1768Backend::reserve(size_t act_bytes, size_t out_bytes, FpgaRing::Buf&
         }
         if (attempt == 0) {  // arena or ring exhausted: finish what is queued, then retry from an empty arena
             run_staging();   // the queued descriptors' activations must be in pinned memory first
-            flush(*cur_);
+            flush(*cur_);    // (completes every older ticket too)
             ++tel_.flushes;
             staged_.clear();  // the arena was reset
+            begin_batch(*cur_);
         }
     }
     return false;
@@ -737,6 +744,72 @@ void Fpga1768Backend::flush(Pending& p) {
 }
 
 void Fpga1768Backend::finish(Pending& p, const RingTicket& tk) {
+    drain_inflight();  // WP-3.3: older detached batches first (the device completes in submission order)
+    complete(p, tk);
+    ring_.arena_reset();  // nothing is live any more
+}
+
+void Fpga1768Backend::begin_batch(Pending& p) {
+    p.arena_start = ring_.arena_mark();
+    if (inflight_.empty()) ring_.arena_fence(p.arena_start);  // else the oldest ticket keeps the fence
+}
+
+void Fpga1768Backend::drain_inflight() {
+    while (!inflight_.empty()) {
+        Pending& p = inflight_.front();
+        complete(p, p.tk);
+        inflight_.pop_front();
+        // the fence follows the oldest live batch: the next ticket, else the batch being built, else none
+        if (!inflight_.empty())
+            ring_.arena_fence(inflight_.front().arena_start);
+        else if (tp_.active)
+            ring_.arena_fence(tp_.arena_start);
+        else if (moe_.active)
+            ring_.arena_fence(moe_.arena_start);
+        else
+            ring_.arena_reset();
+    }
+}
+
+uint64_t Fpga1768Backend::take_ticket() {
+    Pending* p = tp_.active ? &tp_ : moe_.active ? &moe_ : nullptr;
+    if (!p) return 0;
+    if (p->deferred) {  // nothing kicked it (no host rows to dispatch): ring now
+        p->deferred = false;
+        p->tk = doorbell_timed();
+        p->t_ready = qpc_now();
+    }
+    p->id = ++ticket_seq_;
+    inflight_.push_back(std::move(*p));
+    ++tel_.tickets;
+    tel_.max_inflight = std::max<uint64_t>(tel_.max_inflight, inflight_.size());
+    inflight_.back().active = false;
+    p->active = false;
+    p->deferred = false;
+    p->t_ready = 0;
+    p->tk = RingTicket{};
+    p->copies.clear();
+    p->cls.clear();
+    return inflight_.back().id;
+}
+
+void Fpga1768Backend::wait_ticket(uint64_t ticket) {
+    while (!inflight_.empty() && inflight_.front().id <= ticket) {
+        Pending& p = inflight_.front();
+        complete(p, p.tk);
+        inflight_.pop_front();
+        if (!inflight_.empty())
+            ring_.arena_fence(inflight_.front().arena_start);
+        else if (tp_.active)
+            ring_.arena_fence(tp_.arena_start);
+        else if (moe_.active)
+            ring_.arena_fence(moe_.arena_start);
+        else
+            ring_.arena_reset();
+    }
+}
+
+void Fpga1768Backend::complete(Pending& p, const RingTicket& tk) {
     const int64_t t0 = qpc_now();
     const double host_half_us = p.t_ready ? qpc_us(t0 - p.t_ready) : 0.0;
     const RingResult r = ring_.wait(tk);
@@ -772,7 +845,6 @@ void Fpga1768Backend::finish(Pending& p, const RingTicket& tk) {
     p.t_ready = 0;
     if (r.err_flags) {
         p.copies.clear();
-        ring_.arena_reset();
         throw std::runtime_error("Fpga1768Backend: device op failed: " + err_text(r));
     }
     uint64_t out_bytes = 0;
@@ -795,7 +867,6 @@ void Fpga1768Backend::finish(Pending& p, const RingTicket& tk) {
     }
     tel_.out_bytes += out_bytes;
     p.copies.clear();
-    ring_.arena_reset();
     const int64_t t2 = qpc_now();
     tel_.copy_us += qpc_us(t2 - t1);
     if (bucket >= 0) {
@@ -814,6 +885,7 @@ void Fpga1768Backend::submit(const accel::MatmulDescriptor* descs, int n) {
     if (moe_.active) wait_moe_hot_experts();
     const int64_t t0 = qpc_now();
     cur_ = &tp_;
+    begin_batch(tp_);
     staged_.clear();
     stage_jobs_.clear();  // (only non-empty after an exception inside an earlier submit)
     stage_bytes_ = 0;
@@ -970,6 +1042,7 @@ int Fpga1768Backend::submit_moe_hot_experts(int layer, int T, const float* x, in
     if (!map_ || layer < 0 || layer >= cfg::N_LAYERS) throw std::logic_error("Fpga1768Backend::submit_moe_hot_experts: no map / bad layer");
     const int64_t t0 = qpc_now();
     cur_ = &moe_;
+    begin_batch(moe_);
     stage_jobs_.clear();
     stage_bytes_ = 0;
     const auto& res = map_->resident[static_cast<size_t>(layer)];

@@ -379,6 +379,12 @@ void gemm(GgmlType type, const void* w, int64_t n_in, int64_t n_rows, int64_t n_
             }
             return;
         }
+        if (gemm_fp_tb_enabled(type, n_in)) {  // WP-3.3 2 x 6 kernels (same arithmetic)
+            const void* wv[1] = {w};
+            float* yv[1] = {y};
+            gemm_fp_tb(type, wv, yv, 1, n_in, n_rows, act, act_ld, nullptr, 0, n_tok, ldy, nullptr);
+            return;
+        }
         const int64_t nt = ok ? n_rows / kFpGemmRows : 0;
         // wide rows (8192: HC down_inject) are k-blocked: per row tile the 1024-wide k-blocks run in
         // order over a 32-token tile whose block activations (128 KiB) stay in L2, the accumulators
@@ -498,6 +504,224 @@ void gemm(GgmlType type, const void* w, int64_t n_in, int64_t n_rows, int64_t n_
         if (nt * kQkTileRows < n_rows)  // row tail: the reference driver (same activation format)
             kern::matmul_rows(wref(type, w, n_in, n_rows), ab + static_cast<size_t>(t0) * act_ld, nt_tok, nt * kQkTileRows,
                               n_rows, y + static_cast<int64_t>(t0) * ldy, ldy, n_total, t_off + t0);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// WP-3.3 batched BF16 / F32 GEMM: 2 rows x 6 tokens tinyBLAS tiles (see bf16_jit.cpp GemmTbJit)
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+
+struct TbKey {
+    int bf16, rb, as, ksteps, toks, mode, unroll;
+    bool operator==(const TbKey&) const = default;
+};
+// k steps per loop iteration: Options::tb_unroll (0 = 8, the measured best: 4 leaves loop overhead, straight-line
+// code for a whole 256-wide row runs out of the uop cache)
+int tb_unroll_for(int ksteps) {
+    int u = g_opts.tb_unroll > 0 ? g_opts.tb_unroll : 8;
+    while (u > 1 && ksteps % u != 0) --u;
+    return u;
+}
+struct TbEntry {
+    TbKey key{};
+    std::unique_ptr<JitBase> gen;
+    const void* fn = nullptr;
+};
+constexpr int kMaxTb = 512;
+TbEntry g_tb[kMaxTb];
+std::atomic<int> g_ntb{0};
+
+// Lock-free lookup, locked insertion (generated on first use, from any thread; independent of Options).
+detail::GemmTbFn get_tb(const TbKey& k) {
+    int n = g_ntb.load(std::memory_order_acquire);
+    for (int i = 0; i < n; ++i)
+        if (g_tb[i].key == k) return detail::as_fn<detail::GemmTbFn>(g_tb[i].fn);
+    std::lock_guard<std::mutex> lk(g_mu);
+    n = g_ntb.load(std::memory_order_relaxed);
+    for (int i = 0; i < n; ++i)
+        if (g_tb[i].key == k) return detail::as_fn<detail::GemmTbFn>(g_tb[i].fn);
+    if (n >= kMaxTb) {
+        std::fprintf(stderr, "xjit::trunk: tinyBLAS kernel table full\n");
+        std::abort();
+    }
+    TbEntry& e = g_tb[n];
+    e.gen = detail::make_gemm_tb(k.bf16 != 0, k.rb, k.as, k.ksteps, k.toks, k.mode, k.unroll);
+    e.fn = e.gen->getCode();
+    e.key = k;
+    g_ntb.store(n + 1, std::memory_order_release);
+    return detail::as_fn<detail::GemmTbFn>(e.fn);
+}
+
+constexpr int kTbKcMax = 1024;
+constexpr int kTbMaxGroup = 3;      // token tiles sharing one pass over a weight sub-block (Options::tb_group)
+constexpr int kTbAccPairs = 768;    // accumulator capacity: (tile, sub-matrix, row pair) x 12 YMM per k-blocked pass
+constexpr int kTbMaxSub = 4;
+constexpr int kTbSinkFloats = detail::kTbToks * kTbMaxGroup * kTbMaxSub * 256;  // tile-epilogue scratch (<= 256 rows)
+constexpr int64_t kTbWeightL2 = 64 << 10;  // weight bytes per sub-block re-read from L2 by the group's other tiles
+
+// Per-thread scratch: packed activation panels (group x 6 x kc floats), k-blocked accumulators, odd-row tails and
+// the tile-epilogue output tile.
+struct TbScratch {
+    float* panel = nullptr;
+    float* acc = nullptr;
+    float* tail = nullptr;
+    float* sink = nullptr;
+    TbScratch() {
+        constexpr size_t panel_f = static_cast<size_t>(kTbMaxGroup) * detail::kTbToks * kTbKcMax;
+        constexpr size_t acc_f = static_cast<size_t>(kTbAccPairs) * 2 * detail::kTbToks * 8;
+        constexpr size_t tail_f = static_cast<size_t>(kTbMaxGroup) * kTbMaxSub * detail::kTbToks * 8;
+        constexpr size_t sink_f = static_cast<size_t>(kTbSinkFloats);
+        panel = static_cast<float*>(_mm_malloc((panel_f + acc_f + tail_f + sink_f) * sizeof(float), 64));
+        if (!panel) {
+            std::fprintf(stderr, "xjit::trunk: out of memory (gemm_fp_tb scratch)\n");
+            std::abort();
+        }
+        acc = panel + panel_f;
+        tail = acc + acc_f;
+        sink = tail + tail_f;
+    }
+    ~TbScratch() { _mm_free(panel); }
+    TbScratch(const TbScratch&) = delete;
+    TbScratch& operator=(const TbScratch&) = delete;
+};
+
+TbScratch& tb_scratch() {
+    thread_local TbScratch s;
+    return s;
+}
+
+// panel[t * kc + i] = activation (token t, k0 + i) for t < nt: copied from gemm()'s format, or rounded to
+// bf16 (bf16_act natural order) / copied (F32) from the raw f32 rows
+void tb_pack(float* panel, int64_t kc, int nt, const uint8_t* act, size_t act_ld, const float* src, int64_t src_ld,
+             bool round, int64_t k0) {
+    for (int t = 0; t < nt; ++t) {
+        float* d = panel + static_cast<size_t>(t) * static_cast<size_t>(kc);
+        if (act) {
+            std::memcpy(d, reinterpret_cast<const float*>(act + static_cast<size_t>(t) * act_ld) + k0,
+                        static_cast<size_t>(kc) * sizeof(float));
+        } else if (round) {
+            bf16_act(src + t * src_ld + k0, kc, d, false);
+        } else {
+            std::memcpy(d, src + t * src_ld + k0, static_cast<size_t>(kc) * sizeof(float));
+        }
+    }
+}
+
+int64_t tb_kc_for(int64_t n_in) {  // the largest multiple of 64 <= Options::tb_kc that divides n_in
+    int64_t kc = std::clamp<int64_t>(g_opts.tb_kc, 64, kTbKcMax);
+    kc -= kc % 64;
+    while (n_in % kc != 0) kc -= 64;
+    return kc;
+}
+
+}  // namespace
+
+bool gemm_fp_tb_enabled(GgmlType type, int64_t n_in) {
+    return g_opts.prefill_gemm == 1 && (type == GgmlType::BF16 || type == GgmlType::F32) && n_in > 0 && n_in % 64 == 0 &&
+           n_in <= 65536;
+}
+
+int gemm_fp_tb_chunk_tokens(int64_t n_in) {
+    return tb_kc_for(n_in) < n_in ? detail::kTbToks * std::clamp(g_opts.tb_group, 1, kTbMaxGroup) : detail::kTbToks;
+}
+
+void gemm_fp_tb(GgmlType type, const void* const* w, float* const* y, int n_sub, int64_t n_in, int64_t n_rows,
+                const void* act, size_t act_ld, const float* src, int64_t src_ld, int n_tok, int64_t ldy, const TbSink* sink) {
+    if (n_tok <= 0 || n_rows <= 0 || n_sub <= 0) return;
+    constexpr int TT = detail::kTbToks;
+    if (n_in % 64 != 0) {
+        std::fprintf(stderr, "xjit::trunk::gemm_fp_tb: n_in %lld is not a multiple of 64\n", static_cast<long long>(n_in));
+        std::abort();
+    }
+    const int64_t kc = tb_kc_for(n_in);
+    const int nkb = static_cast<int>(n_in / kc);
+    // k-blocked rows: G token tiles share every pass over an L2-sized weight sub-block
+    const int G = nkb == 1 ? 1 : std::clamp(g_opts.tb_group, 1, kTbMaxGroup);
+    if (n_sub > kTbMaxSub || (!act && !src) || (sink && static_cast<int64_t>(TT) * G * n_sub * n_rows > kTbSinkFloats)) {
+        std::fprintf(stderr, "xjit::trunk::gemm_fp_tb: unsupported call (n_sub %d, n_in %lld, rows %lld)\n", n_sub,
+                     static_cast<long long>(n_in), static_cast<long long>(n_rows));
+        std::abort();
+    }
+    const bool bf16 = type == GgmlType::BF16;
+    const int esz = bf16 ? 2 : 4;
+    const size_t rb = static_cast<size_t>(n_in) * static_cast<size_t>(esz);
+    const int64_t pairs = n_rows / 2;
+    const bool odd = (n_rows & 1) != 0;
+    // k-blocked passes keep every (tile, sub, pair) accumulator in the scratch: row blocks bounded by its capacity
+    const int64_t pblk = nkb == 1 ? std::max<int64_t>(pairs, 1) : std::max<int64_t>(1, kTbAccPairs / (G * n_sub));
+    const int64_t n_pblk = std::max<int64_t>(1, (pairs + pblk - 1) / pblk);
+    const int64_t psub = nkb == 1 ? pblk : std::max<int64_t>(1, kTbWeightL2 / (static_cast<int64_t>(n_sub) * 2 * kc * esz));
+    TbScratch& sc = tb_scratch();
+    const uint8_t* const* wb = reinterpret_cast<const uint8_t* const*>(w);
+    // outputs: y[s][t * ldy + r], or the tile-epilogue scratch out[(t - t_tile) * out_ld + s * n_rows + r]
+    const int64_t out_ld = sink ? static_cast<int64_t>(n_sub) * n_rows : ldy;
+    const int64_t out_ldb = out_ld * static_cast<int64_t>(sizeof(float));
+    auto out_ptr = [&](int s, int t_abs, int64_t r) -> float* {
+        if (sink) return sc.sink + static_cast<int64_t>(t_abs % (TT * G)) * out_ld + static_cast<int64_t>(s) * n_rows + r;
+        return y[s] + static_cast<int64_t>(t_abs) * ldy + r;
+    };
+    for (int t0 = 0; t0 < n_tok; t0 += TT * G) {
+        int nt[kTbMaxGroup] = {};
+        int ng = 0;
+        for (int g = 0; g < G && t0 + TT * g < n_tok; ++g) nt[ng++] = std::min(TT, n_tok - t0 - TT * g);
+        for (int64_t b = 0; b < n_pblk; ++b) {
+            const int64_t p0 = b * pblk;
+            const int64_t np = std::max<int64_t>(0, std::min(pblk, pairs - p0));
+            const bool tail = odd && b == n_pblk - 1;  // the odd last row rides with the last row block
+            for (int kb = 0; kb < nkb; ++kb) {
+                const int64_t k0 = static_cast<int64_t>(kb) * kc;
+                for (int g = 0; g < ng; ++g) {
+                    const int tg = t0 + TT * g;
+                    tb_pack(sc.panel + static_cast<size_t>(g) * TT * static_cast<size_t>(kc), kc, nt[g],
+                            act ? static_cast<const uint8_t*>(act) + static_cast<size_t>(tg) * act_ld : nullptr, act_ld,
+                            act ? nullptr : src + tg * src_ld, src_ld, bf16, k0);
+                }
+                const int mode = nkb == 1 ? detail::kTbFull
+                                 : kb == 0 ? detail::kTbFirst
+                                 : kb == nkb - 1 ? detail::kTbLast
+                                                 : detail::kTbMid;
+                detail::GemmTbFn fn[kTbMaxGroup] = {};
+                for (int g = 0; g < ng && np > 0; ++g)
+                    fn[g] = get_tb({bf16 ? 1 : 0, static_cast<int>(rb), static_cast<int>(kc * 4), static_cast<int>(kc / 8), nt[g], mode,
+                                    tb_unroll_for(static_cast<int>(kc / 8))});
+                for (int64_t ps = 0; ps < np; ps += psub) {
+                    const int64_t npp = std::min(psub, np - ps);
+                    for (int g = 0; g < ng; ++g)
+                        for (int s = 0; s < n_sub; ++s)
+                            fn[g](wb[s] + static_cast<size_t>(p0 + ps) * 2 * rb + static_cast<size_t>(k0) * esz,
+                                  sc.panel + static_cast<size_t>(g) * TT * static_cast<size_t>(kc),
+                                  out_ptr(s, t0 + TT * g, 2 * (p0 + ps)), npp,
+                                  sc.acc + (static_cast<size_t>(g) * n_sub + s) * static_cast<size_t>(np) * 2 * TT * 8 +
+                                      static_cast<size_t>(ps) * 2 * nt[g] * 8,
+                                  out_ldb);
+                }
+                if (tail) {  // row n_rows - 1: one tinyBLAS FMA chain per (tile, sub, token), continued across k blocks
+                    for (int g = 0; g < ng; ++g)
+                        for (int s = 0; s < n_sub; ++s) {
+                            const uint8_t* wr = wb[s] + static_cast<size_t>(n_rows - 1) * rb + static_cast<size_t>(k0) * esz;
+                            for (int t = 0; t < nt[g]; ++t) {
+                                float* ta = sc.tail + ((static_cast<size_t>(g) * kTbMaxSub + s) * TT + t) * 8;
+                                __m256 acc = kb == 0 ? _mm256_setzero_ps() : _mm256_load_ps(ta);
+                                const float* x = sc.panel + (static_cast<size_t>(g) * TT + t) * static_cast<size_t>(kc);
+                                for (int64_t k = 0; k < kc; k += 8) {
+                                    const __m256 wv = bf16 ? simd::load_bf16x8(reinterpret_cast<const uint16_t*>(wr) + k)
+                                                           : _mm256_loadu_ps(reinterpret_cast<const float*>(wr) + k);
+                                    acc = _mm256_fmadd_ps(wv, _mm256_loadu_ps(x + k), acc);
+                                }
+                                if (kb == nkb - 1)
+                                    *out_ptr(s, t0 + TT * g + t, n_rows - 1) = hsum8(acc);
+                                else
+                                    _mm256_store_ps(ta, acc);
+                            }
+                        }
+                }
+            }
+        }
+        if (sink)
+            for (int g = 0; g < ng; ++g)
+                sink->fn(sink->ctx, t0 + TT * g, nt[g], sc.sink + static_cast<int64_t>(TT) * g * out_ld, out_ld);
     }
 }
 
@@ -653,13 +877,38 @@ constexpr Shape kShapes[] = {
     {kGemmF32T1 + 2, 2048}, {kGemmQ4kGemm, 2048},   {kGemmQ4kGemm, 4096},   {kGemmQ4kGemv, 2048},
     {kGemmQ6kTiled, 2048},  {kGemmQ6kVec, 2048},
 };
+
+// WP-3.3 tinyBLAS 2 x 6 kernels of the prefill shapes (k-blocked HC down_inject / router, HC up, indexer q / k)
+struct TbShape {
+    const char* name;
+    TbKey key;
+};
+constexpr TbShape kTbShapes[] = {
+    {"gemm_tb_bf16_k8192_mid_t6", {1, 16384, 2048, 64, 6, detail::kTbMid, 8}},
+    {"gemm_tb_bf16_k256_full_t6", {1, 512, 1024, 32, 6, detail::kTbFull, 8}},
+    {"gemm_tb_bf16_k2048_mid_t6", {1, 4096, 2048, 64, 6, detail::kTbMid, 8}},
+    {"gemm_tb_f32_k2048_mid_t6", {0, 8192, 2048, 64, 6, detail::kTbMid, 8}},
+};
 }  // namespace
 
-int code_count() { return static_cast<int>(std::size(kShapes)); }
+int code_count() { return static_cast<int>(std::size(kShapes) + std::size(kTbShapes)); }
 
 CodeInfo code_info(int i) {
     CodeInfo ci;
     if (i < 0 || i >= code_count()) return ci;
+    if (i >= static_cast<int>(std::size(kShapes))) {
+        const TbShape& sh = kTbShapes[static_cast<size_t>(i) - std::size(kShapes)];
+        get_tb(sh.key);
+        for (int k = 0; k < g_ntb.load(std::memory_order_acquire); ++k)
+            if (g_tb[k].key == sh.key) {
+                ci.name = sh.name;
+                ci.code = g_tb[k].gen->getCode();
+                ci.size = g_tb[k].gen->getSize();
+                ci.loop_begin = g_tb[k].gen->loop_begin;
+                ci.loop_end = g_tb[k].gen->loop_end;
+            }
+        return ci;
+    }
     const Entry& e = get(kShapes[i].kind, kShapes[i].n_in);
     ci.name = e.name;
     ci.code = e.gen->getCode();

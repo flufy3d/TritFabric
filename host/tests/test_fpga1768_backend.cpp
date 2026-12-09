@@ -25,11 +25,16 @@
 //      stale device region, recovery); DDR4 == prefill image and expert slots untouched after the switch;
 //      a 64-token chunk on the prefill map and prefill -> switch -> greedy decode on the decode map are
 //      bit-identical to the host-only engine (mock M3 numerics).
+//   8. WP-3.3 (--mb-only, CTest fpga1768_microbatch): interleaved micro-batch prefill on a mixed-split prefill
+//      map (host + device rows in every K-quant group, hot experts with MoE host share 0 / 2): every logits row
+//      of a 160-token chunk and a 500-token prompt (202-token chunks: u0 / u1 = 100 / 102, pools straddling the
+//      boundary, a chunk starting at position 202) + greedy decode == the serial engine == host-only, bit for bit.
 //
 // Usage: test_fpga1768_backend [--model GGUF] [--golden DIR] [--oracle-dir DIR] [--hotness JSON]
 //                              [--threads N] [--n-gen N] [--skip-engine] [--skip-golden]
-//                              [--images-dir DIR] [--variant-only] [--variant-n-gen N] [--phase-only]
+//                              [--images-dir DIR] [--variant-only] [--variant-n-gen N] [--phase-only] [--mb-only]
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -96,8 +101,13 @@ void test_bar0() {
     check(c.temp_c > 20 && c.temp_c < 95, fmt("TEMP 0x%08X decodes to %.1f C", c.temp_raw, c.temp_c));
     t.write32(reg::kScratch, 0xC0FFEE42u);
     check(t.read32(reg::kScratch) == 0xC0FFEE42u, "SCRATCH read back");
+    // (the mock's TIME counter follows steady_clock, which ticks every 100 ns on Windows: two back-to-back reads may
+    // land in one tick, so poll for up to 10 ms)
     const uint32_t lo1 = t.read32(reg::kTimeLo);
-    const uint32_t lo2 = t.read32(reg::kTimeLo);
+    uint32_t lo2 = lo1;
+    for (const auto tq = std::chrono::steady_clock::now();
+         lo2 == lo1 && std::chrono::steady_clock::now() - tq < std::chrono::milliseconds(10);)
+        lo2 = t.read32(reg::kTimeLo);
     check(lo2 != lo1, "TIME_LO advances");
     t.close();
 
@@ -384,9 +394,11 @@ void test_variant(const Qwen4Model& model, const fs::path& model_path, const fs:
                   int n_gen);
 void test_phase(const Qwen4Model& model, const HotnessData& hot, const std::vector<int32_t>& prompt, const RefRun& ref, const EngineOptions& eo,
                 int threads, int n_gen);
+void test_microbatch(const Qwen4Model& model, const HotnessData& hot, int threads, int n_gen);
 
 void test_engine(const fs::path& model_path, const fs::path& oracle_dir, const fs::path& hot_path, const fs::path& golden,
-                 int threads, int n_gen, const fs::path& images_dir, bool variant_only, int variant_n_gen, bool phase_only) {
+                 int threads, int n_gen, const fs::path& images_dir, bool variant_only, int variant_n_gen, bool phase_only,
+                 bool mb_only) {
     std::printf("[5] Qwen4Engine + Fpga1768Backend(mock): 50/50 trunk / lm_head TP + Hit/Miss MoE\n");
     const json::Value man = json::parse_file(oracle_dir / "manifest.json");
     const std::vector<int32_t> prompt = man.get("prompt_tokens")->ints();
@@ -395,6 +407,10 @@ void test_engine(const fs::path& model_path, const fs::path& oracle_dir, const f
 
     Qwen4Model model(model_path);
     const HotnessData hot = load_hotness(hot_path);
+    if (mb_only) {  // WP-3.3: the micro-batch pipeline regression alone
+        test_microbatch(model, hot, threads, std::min(variant_n_gen, n_gen));
+        return;
+    }
     const DdrMap map = plan_ddr_map(model.w, hot);
     {
         const json::Value mj = json::parse_file(golden / "ddr4_map.json");
@@ -585,7 +601,7 @@ void test_variant(const Qwen4Model& model, const fs::path& model_path, const fs:
 
     // WP-3.2 (ADR 0007): a prefill partner whose K-quant trunk fits below this decode map's own expert base
     // leaves the decode map bit-identical (same hash); the image directory then carries both phases
-    const PhaseMaps pair = plan_phase_maps(model.w, hot, plo, prefill_split(0.5, 0.5));
+    const PhaseMaps pair = plan_phase_maps(model.w, hot, plo, prefill_split(0.5, 0.5, -1.0));
     check(pair.decode.hash == map.hash && pair.expert_base == map.expert_base && same_expert_region(pair.decode, pair.prefill) &&
               pair.prefill.trunk_end <= map.expert_base && verify_ddr_map(pair.prefill).empty(),
           fmt("phase pair (prefill q4k 0.5 / q6k 0.5): decode map unchanged (0x%016llX), prefill map 0x%016llX trunk end %u <= shared expert base %u",
@@ -773,7 +789,7 @@ void test_phase(const Qwen4Model& model, const HotnessData& hot, const std::vect
     plo.split[SplitClass::F32] = 0.65;
     plo.pool = &pool;
     const DdrMap standalone = plan_ddr_map(model.w, hot, plo);
-    const PhaseMaps pm = plan_phase_maps(model.w, hot, plo, prefill_split(1.0, 1.0));
+    const PhaseMaps pm = plan_phase_maps(model.w, hot, plo, prefill_split(1.0, 1.0, -1.0));
     bool host_classes = true, kq_all = true;
     for (const Region& r : pm.prefill.regions) {
         if (r.kind == RegionKind::LmHead) host_classes = false;
@@ -903,6 +919,163 @@ void test_phase(const Qwen4Model& model, const HotnessData& hot, const std::vect
     check(mock.stats().errors == 0, "no descriptor failed in the mock");
 }
 
+// ---- 8. WP-3.3 interleaved micro-batch prefill (Host || FPGA pipeline) ---------------------------------
+// A prefill map with mixed K-quant row splits (host and device rows in every K-quant group) and hot-expert
+// offload with and without a MoE host share, mock M3 numerics: chunks run as two interleaved micro-batches
+// (auto mode: the prefill map keeps every filler stage host-only) and must equal the serial engine and the
+// host-only engine bit for bit. Chunk size 202: u0 / u1 = 100 / 102 tokens, so indexer pools straddle the
+// micro-batch boundary, and the second chunk starts at position 202 (not a multiple of the pool size 4).
+// Every logits row of a 160-token chunk is compared, then a 500-token prompt (chunks 202 + 202 micro-batched,
+// 96 serial) followed by greedy decode steps (the recurrent / KV / indexer state after the pipeline).
+void test_microbatch(const Qwen4Model& model, const HotnessData& hot, int threads, int n_gen) {
+    std::printf("[8] WP-3.3 interleaved micro-batch prefill vs serial vs host-only (prefill map, mock M3 numerics)\n");
+    ThreadPoolOptions po;
+    po.n_threads = threads;
+    po.pin_threads = false;
+    ThreadPool pool(po);
+    PlanOptions plo;
+    plo.bf16_fmt = PackFmt::BF16_RAW;
+    plo.split[SplitClass::Hc] = 0.28;
+    plo.split[SplitClass::HcUp] = 0.25;
+    plo.split[SplitClass::Q4K] = 0.38;
+    plo.split[SplitClass::Q6K] = 0.47;
+    plo.split[SplitClass::LmHead] = 0.45;
+    plo.split[SplitClass::Bf16] = 0.20;
+    plo.split[SplitClass::F32] = 0.65;
+    plo.pool = &pool;
+    const PhaseMaps pm = plan_phase_maps(model.w, hot, plo, prefill_split(0.6, 0.55, 0.8));
+
+    EngineOptions eo;
+    eo.max_ctx = 1024;
+    eo.max_chunk = 202;
+    eo.max_logit_rows = 160;
+    eo.n_threads = threads;
+    uint64_t seed = 0x3355AA11u;
+    auto next_tok = [&] {
+        seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+        return static_cast<int32_t>((seed >> 33) % 200000u) + 1000;
+    };
+    std::vector<int32_t> p160(160), p500(500);
+    for (int32_t& t : p160) t = next_tok();
+    for (int32_t& t : p500) t = next_tok();
+
+    struct Out {
+        std::vector<float> rows160;
+        std::vector<std::vector<float>> steps;  // last prefill row + decode rows
+        std::vector<int32_t> toks;
+        double ms = 0;
+    };
+    auto run = [&](Qwen4Engine& e) {
+        Out o;
+        e.reset();
+        const std::span<const float> l160 = e.forward(p160, 0, true);
+        o.rows160.assign(l160.begin(), l160.end());
+        e.reset();
+        const auto t0 = std::chrono::steady_clock::now();
+        std::span<const float> lg = e.forward(p500, 0);
+        o.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        o.steps.emplace_back(lg.begin(), lg.end());
+        for (int i = 0; i < n_gen; ++i) {
+            const int32_t tok = argmax_row(o.steps.back());
+            o.toks.push_back(tok);
+            const int32_t one[1] = {tok};
+            lg = e.forward(std::span<const int32_t>(one, 1), e.n_past());
+            o.steps.emplace_back(lg.begin(), lg.end());
+        }
+        return o;
+    };
+    Out ref;
+    {
+        Qwen4Engine A(model, eo);
+        ref = run(A);
+    }
+
+    MockOptions mo;
+    mo.compute_threads = 4;
+    MockFpgaTransport mock(mo);
+    Fpga1768Options bo;
+    Fpga1768Backend be(mock, bo);
+    be.open();
+    const UploadReport up = be.upload_model_weights(model.w, pm.decode, &pool);
+    const TrunkImage img_pf = pack_trunk_image(model.w, pm.prefill, prefill_switch_words(pm), &pool);
+    const SwitchReport s1 = be.switch_map(pm.prefill, img_pf, &pool);
+    check(up.mismatches == 0 && s1.mismatches == 0, fmt("decode map uploaded, switched to the prefill map (q4k 0.6 / q6k 0.55): %.1f MiB", static_cast<double>(s1.bytes) / 1048576.0));
+
+    auto compare = [&](const Out& o, const char* what) {
+        size_t bd = 0;
+        const double r = rel_l2(o.rows160, ref.rows160, &bd);
+        size_t steps_exact = 0, bd_all = 0;
+        for (size_t k = 0; k < o.steps.size() && k < ref.steps.size(); ++k) {
+            size_t b = 0;
+            rel_l2(o.steps[k], ref.steps[k], &b);
+            steps_exact += b == 0;
+            bd_all += b;
+        }
+        const bool toks_same = o.toks == ref.toks;
+        check(bd == 0 && steps_exact == ref.steps.size() && toks_same,
+              fmt("%s: 160 / 160 logits rows of a 160-token chunk (rel L2 %.3g, %zu differing floats); 500-token prompt (chunks 202 / 202 / 96) "
+                  "+ %d greedy steps: %zu / %zu logits rows bit-identical, tokens %s",
+                  what, r, bd, n_gen, steps_exact, ref.steps.size(), toks_same ? "identical" : "DIFFER"));
+        (void)bd_all;
+    };
+    // a 4-chunk pinned pool: every micro-batch group overflows the arena (flushes while tickets are outstanding,
+    // ring wrap-around under the fence) — same bits
+    {
+        MockOptions ms;
+        ms.compute_threads = 4;
+        MockFpgaTransport mock2(ms);
+        Fpga1768Options bo2;
+        bo2.ring.n_chunks = 4;
+        bo2.moe_host_share = 2;
+        Fpga1768Backend be2(mock2, bo2);
+        be2.open();
+        be2.upload_model_weights(model.w, pm.decode, &pool);
+        be2.switch_map(pm.prefill, img_pf, &pool);
+        EngineOptions eb = eo;
+        eb.accel = &be2;
+        Qwen4Engine B(model, eb);
+        be2.set_pool(&B.pool());
+        const Out o = run(B);
+        const FpgaTelemetry t = be2.telemetry();
+        char what[200];
+        std::snprintf(what, sizeof(what), "4-chunk arena (12 MiB I/O), micro-batched: %llu flushes, %llu tickets, max %llu in flight",
+                      static_cast<unsigned long long>(t.flushes), static_cast<unsigned long long>(t.tickets),
+                      static_cast<unsigned long long>(t.max_inflight));
+        compare(o, what);
+        check(t.flushes > 0 && B.mb_chunks() == 3, "small arena: flushes happened inside micro-batched chunks");
+        be2.set_pool(nullptr);
+        check(mock2.stats().errors == 0, "no descriptor failed in the small-arena mock");
+    }
+    for (const int share : {0, 2}) {
+        be.set_moe_host_share(share);
+        for (const int mb : {0, 1}) {
+            EngineOptions eb = eo;
+            eb.accel = &be;
+            eb.prefill_mb = mb;  // 0 = auto (on: the prefill map keeps the fillers host-only), 1 = serial
+            Qwen4Engine B(model, eb);
+            be.set_pool(&B.pool());
+            be.reset_telemetry();
+            const Out o = run(B);
+            const FpgaTelemetry t = be.telemetry();
+            const uint64_t mbc = B.mb_chunks();
+            char what[160];
+            std::snprintf(what, sizeof(what),
+                          "MoE host share %d, %s (%llu micro-batched chunks, %llu TP groups, %llu hot hits, %llu shared, %llu tickets, max %llu in "
+                          "flight)",
+                          share, mb == 0 ? "micro-batched u0/u1" : "serial", static_cast<unsigned long long>(mbc),
+                          static_cast<unsigned long long>(t.tp_groups), static_cast<unsigned long long>(t.hot_expert_hits),
+                          static_cast<unsigned long long>(t.hot_expert_shared), static_cast<unsigned long long>(t.tickets),
+                          static_cast<unsigned long long>(t.max_inflight));
+            compare(o, what);
+            if (mb == 0) check(t.max_inflight >= 2, "deep pipeline: >= 2 device groups in flight at once");
+            check(mb == 0 ? mbc == 3 : mbc == 0, fmt("%s: micro-batched chunks %llu (expected %d: 160 + 202 + 202 tokens)", mb == 0 ? "auto" : "off",
+                                                     static_cast<unsigned long long>(mbc), mb == 0 ? 3 : 0));
+            be.set_pool(nullptr);
+        }
+    }
+    check(mock.stats().errors == 0, "no descriptor failed in the mock");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -910,7 +1083,7 @@ int main(int argc, char** argv) {
     fs::path oracle = fs::path(TRITFABRIC_ORACLE_ROOT) / "short";
     fs::path hotp = fs::path(TRITFABRIC_ORACLE_ROOT) / "hotness_3domain.json";
     int threads = 6, n_gen = 64, variant_n_gen = 16;
-    bool skip_engine = false, skip_golden = false, variant_only = false, phase_only = false;
+    bool skip_engine = false, skip_golden = false, variant_only = false, phase_only = false, mb_only = false;
     fs::path images_dir;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -925,11 +1098,13 @@ int main(int argc, char** argv) {
         else if (i + 1 < argc && a == "--images-dir") images_dir = argv[++i];
         else if (a == "--variant-only") variant_only = true;
         else if (a == "--phase-only") phase_only = true;
+        else if (a == "--mb-only") mb_only = true;
         else if (i + 1 < argc && a == "--variant-n-gen") variant_n_gen = std::atoi(argv[++i]);
         else {
             std::fprintf(stderr, "usage: test_fpga1768_backend [--model GGUF] [--golden DIR] [--oracle-dir DIR] [--hotness JSON]\n"
                                  "                             [--threads N] [--n-gen N] [--skip-engine] [--skip-golden]\n"
-                                 "                             [--images-dir DIR] [--variant-only] [--variant-n-gen N]\n");
+                                 "                             [--images-dir DIR] [--variant-only] [--variant-n-gen N] [--phase-only]\n"
+                                 "                             [--mb-only]\n");
             return 2;
         }
     }
@@ -938,7 +1113,8 @@ int main(int argc, char** argv) {
         test_ring();
         test_loopback();
         if (!skip_golden) test_golden(golden);
-        if (!skip_engine) test_engine(model, oracle, hotp, golden, threads, n_gen, images_dir, variant_only, variant_n_gen, phase_only);
+        if (!skip_engine)
+            test_engine(model, oracle, hotp, golden, threads, n_gen, images_dir, variant_only, variant_n_gen, phase_only, mb_only);
     } catch (const std::exception& e) {
         std::printf("  [FAIL] exception: %s\n", e.what());
         ++g_fail;

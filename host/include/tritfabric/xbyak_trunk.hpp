@@ -77,6 +77,32 @@ void gemm(GgmlType type, const void* w, int64_t n_in, int64_t n_rows, int64_t n_
 // Bytes per activation row in the format gemv / gemm expect for `type`.
 size_t act_row_bytes(GgmlType type, int64_t n_in);
 
+// ---- WP-3.3 batched BF16 / F32 GEMM (tinyBLAS order, 2 rows x 6 tokens register tiles) -------------
+// y[s][t * ldy + r] = W_s[r, :] . x_t for rows [0, n_rows) of n_sub matrices w[s] (n_in elements per row,
+// contiguous rows) and tokens [0, n_tok), with the tinyBLAS arithmetic of an n_total >= 2 ubatch (the caller
+// guarantees n_total >= 2 and n_out_full % 4 == 0; gemm() routes such calls here). Activations: gemm()'s
+// format (act rows act_ld bytes apart: bf16-rounded f32 / f32) or, when act == nullptr, the raw f32 input
+// rows src (src_ld floats apart), which BF16 weights round to bf16 while packing (== bf16_act). Every 6-token
+// tile is packed once per kc-wide k block into a per-thread L1 panel shared by every sub-matrix and row pair;
+// rows wider than one k block carry their accumulators across blocks (each lane's FMA chain continues
+// exactly). Bit-identical to the WP-1.3c kernels and to kern::matmul_rows.
+// Optional per-tile consumer (fused epilogues): with a sink the rows are NOT written to y; each token tile's
+// outputs of every sub-matrix are handed to fn right after they are final, in a per-thread scratch tile
+// tile[(t - t0) * ld + s * n_rows + r] for t in [t0, t0 + nt) (tokens relative to the call). n_rows <= 256.
+struct TbSink {
+    void (*fn)(void* ctx, int t0, int nt, const float* tile, int64_t ld) = nullptr;
+    void* ctx = nullptr;
+};
+void gemm_fp_tb(GgmlType type, const void* const* w, float* const* y, int n_sub, int64_t n_in, int64_t n_rows,
+                const void* act, size_t act_ld, const float* src, int64_t src_ld, int n_tok, int64_t ldy,
+                const TbSink* sink = nullptr);
+// true when gemm_fp_tb() serves this weight type / row length (Options::prefill_gemm == 1, n_in % 64 == 0)
+bool gemm_fp_tb_enabled(GgmlType type, int64_t n_in);
+// tokens per gemm_fp_tb pass for rows of n_in: one 6-token tile, or Options::tb_group tiles sharing each pass
+// over the weights when the rows are k-blocked (the token-split chunk size of trunk::run)
+int gemm_fp_tb_chunk_tokens(int64_t n_in);
+inline constexpr int kTbTileToks = 6;  // tokens per gemm_fp_tb register tile
+
 // ---- decode numerics for several tokens (WP-1.5 speculative verify) ------------------------
 // y[t * ldy + r] = W[r, :] . x_t for r in [0, n_rows), t in [0, n_tok), with exactly gemv()'s
 // arithmetic for every token (activations in gemv's format: Q8_K, lane-paired bf16-as-f32, f32;
@@ -94,6 +120,14 @@ struct Options {
     int pf_hint = 1;      // 0 prefetcht0, 1 prefetcht1, 2 prefetcht2, 3 prefetchnta
     bool entry_prefetch = false;  // request the first pf_bytes at kernel entry
     bool kblock_wide = true;      // batched BF16 / F32 GEMMs of rows >= 4096 wide run in 1024-wide k-blocks
+    // WP-3.3: batched (tinyBLAS-order) BF16 / F32 GEMM kernel family. 0 = WP-1.3c 4 rows x 3 tokens
+    // (vpmovzxwd + vpslld widening, per-output hsum); 1 = 2 rows x 6 tokens (vbroadcasti128 + vpshufb
+    // widening on port 5, L1-packed activation panels, kc-blocked accumulators for wide rows,
+    // transposed 8-output reductions). Bit-identical results either way.
+    int prefill_gemm = 1;
+    int tb_kc = 512;  // WP-3.3: k block of the packed activation panels (64..1024, rounded to a divisor of n_in)
+    int tb_group = 2; // WP-3.3: 6-token tiles sharing one L2 pass over a weight sub-block (k-blocked rows, 1..3)
+    int tb_unroll = 0; // WP-3.3: k steps per loop iteration (0 = 8)
 };
 void set_options(const Options& o);  // re-generates the kernels (call before any kernel runs)
 const Options& options();

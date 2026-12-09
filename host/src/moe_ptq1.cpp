@@ -357,14 +357,22 @@ void RoutedMoe::batch(ThreadPool& pool, const ExpertSet& w, int T, const float* 
 void RoutedMoe::forward_split(ThreadPool& pool, const ExpertSet& w, int T, const float* x, int64_t ldx,
                               const int32_t* sel, const float* wts, const uint8_t* on_dev, void (*join)(void*),
                               void* join_user, const float* dev_out, float* out, int64_t ldo) {
-    if (T < 1 || T > max_tokens_) throw std::invalid_argument("RoutedMoe::forward_split: bad token count");
+    forward_split_host(pool, w, T, x, ldx, sel, on_dev, 0);
+    if (join) join(join_user);  // device hot experts are in dev_out from here on
+    forward_split_sum(pool, T, wts, on_dev, dev_out, out, ldo, 0);
+}
+
+void RoutedMoe::forward_split_host(ThreadPool& pool, const ExpertSet& w, int T, const float* x, int64_t ldx,
+                                   const int32_t* sel, const uint8_t* on_dev, int slot_base) {
+    if (T < 1 || T > max_tokens_ || slot_base < 0 || slot_base + T * kTopK > max_tokens_ * kTopK)
+        throw std::invalid_argument("RoutedMoe::forward_split: bad token count / slot base");
     if (pool.n_threads() > n_threads_) throw std::invalid_argument("RoutedMoe::forward_split: pool larger than the per-thread buffers");
     Buffers& b = *b_;
     if (!b.edown_split) {
         b.edown_split = b.take<float>(static_cast<size_t>(b.Tmax) * kTopK * kE);
         std::memset(b.edown_split, 0, static_cast<size_t>(b.Tmax) * kTopK * kE * sizeof(float));
     }
-    float* edown = b.edown_split;
+    float* edown = b.edown_split + static_cast<size_t>(slot_base) * kE;
     const int S = T * kTopK;
 
     // host slots grouped by expert, token order within an expert (same order as batch())
@@ -465,8 +473,11 @@ void RoutedMoe::forward_split(ThreadPool& pool, const ExpertSet& w, int T, const
         });
     }
 
-    if (join) join(join_user);  // device hot experts are in dev_out from here on
+}
 
+void RoutedMoe::forward_split_sum(ThreadPool& pool, int T, const float* wts, const uint8_t* on_dev, const float* dev_out,
+                                  float* out, int64_t ldo, int slot_base) {
+    const float* edown = b_->edown_split + static_cast<size_t>(slot_base) * kE;
     pool.parallel_for(T, [&](int64_t t0, int64_t t1, int) {
         for (int64_t t = t0; t < t1; ++t) {
             const float* dk[kTopK];

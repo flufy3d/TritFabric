@@ -164,8 +164,10 @@ FpgaRing::Buf FpgaRing::chunk(uint32_t index) const {
 }
 
 void FpgaRing::arena_reset() {
-    arena_chunk_ = 0;
-    arena_off_ = kArena0Off;
+    // one batch (being built) starting at the arena base: it may fill the arena once, like the WP-3.1 bump allocator
+    arena_pos_ = kArena0Off;
+    arena_fence_ = kArena0Off;
+    arena_fenced_ = true;
 }
 
 size_t FpgaRing::arena_max_alloc() const { return chunks_.size() > 1 ? kChunkBytes : kChunkBytes - kArena0Off; }
@@ -176,18 +178,28 @@ size_t FpgaRing::arena_capacity() const {
 
 FpgaRing::Buf FpgaRing::arena_alloc(size_t bytes, size_t align) {
     if (bytes == 0) bytes = 1;
-    while (arena_chunk_ < chunks_.size()) {
-        const size_t off = (arena_off_ + align - 1) & ~(align - 1);
-        if (off + bytes <= kChunkBytes) {
-            Buf b;
-            b.va = chunks_[arena_chunk_].va + off;
-            b.bus = chunks_[arena_chunk_].bus + off;
-            b.bytes = bytes;
-            arena_off_ = off + bytes;
-            return b;
+    if (chunks_.empty() || bytes > arena_max_alloc()) return {};
+    const uint64_t span = static_cast<uint64_t>(chunks_.size()) * kChunkBytes;
+    uint64_t v = arena_pos_;
+    for (int step = 0; step < 2 * static_cast<int>(chunks_.size()) + 2; ++step) {
+        const uint64_t lin = v % span;
+        const uint64_t chunk = lin / kChunkBytes;
+        uint64_t off = lin % kChunkBytes;
+        if (chunk == 0 && off < kArena0Off) off = kArena0Off;  // chunk 0 holds the ring + status slots
+        off = (off + align - 1) & ~(static_cast<uint64_t>(align) - 1);
+        if (off + bytes > kChunkBytes) {  // next chunk (wrapping to chunk 0 after the last one)
+            v = v - lin + (chunk + 1) * kChunkBytes;
+            continue;
         }
-        ++arena_chunk_;
-        arena_off_ = 0;
+        const uint64_t start = v - lin + chunk * kChunkBytes + off;
+        // the fence: an outstanding batch's first byte; the cursor may not run a full lap past it
+        if (arena_fenced_ && start + bytes > arena_fence_ + span) return {};
+        Buf b;
+        b.va = chunks_[static_cast<size_t>(chunk)].va + off;
+        b.bus = chunks_[static_cast<size_t>(chunk)].bus + off;
+        b.bytes = bytes;
+        arena_pos_ = start + bytes;
+        return b;
     }
     return {};
 }

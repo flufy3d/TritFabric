@@ -282,7 +282,143 @@ public:
     }
 };
 
+// ---- WP-3.3 gemm BF16 / F32 (tinyBLAS order), 2 rows x toks (1..6) tokens -------------------------
+// void fn(const uint8_t* w, const float* act, float* y, int64_t n_pairs, float* acc, int64_t ldy_bytes)
+//   w    row 0 of the first row pair at the call's k offset; rows `rb` bytes apart, pairs 2 rb apart
+//   act  token 0 of the activation panel at the k offset (bf16-rounded f32); tokens `as` bytes apart
+//   y    (kFull / kLast) output of row 0 of the first pair, token 0: pair p writes y + 8p + t ldy (+0, +4)
+//   acc  (kFirst / kMid / kLast) accumulator block, 2 toks x 32 B per pair, pair-major
+// Every output keeps ONE 8-lane FMA chain over k in steps of 8 (tinyBLAS), continued exactly across k
+// blocks through `acc`, then hsum_float_8's add tree (transposed: 8 outputs per vperm2f128 / vshufps /
+// vhaddps reduction; lane-wise the same additions, commutative order only). Registers: acc(r, t) =
+// ymm(2t + r), ymm12 / 13 the pair's widened weights, ymm14 one activation, ymm15 the vpshufb mask.
+// BF16 widening = vbroadcasti128 (load port) + vpshufb (port 5): no port-0 shift competes with the
+// FMAs, so a k-step (2 + 2 + 6 loads/shuffles, 12 FMAs) is FMA-bound at 6 cycles.
+class GemmTbJit : public JitBase {
+public:
+    GemmTbJit(bool bf16, int rb, int as, int ksteps, int toks, int mode, int unroll) {
+        const int wstep = bf16 ? 16 : 32;  // weight bytes per row and k-step
+        const int U = unroll >= 1 && ksteps % unroll == 0 ? unroll : 1;
+        const int iters = ksteps / U;
+        const bool load_acc = mode == kTbMid || mode == kTbLast;
+        const bool store_acc = mode == kTbFirst || mode == kTbMid;
+        const bool reduce = mode == kTbFull || mode == kTbLast;
+        const int nacc = 2 * toks;
+        Label l_pair, l_k, l_done, l_mask;
+        prologue();
+        test(r9, r9);
+        jle(l_done, T_NEAR);
+        mov(r10, stack_arg(4));            // acc block
+        mov(r11, stack_arg(5));            // ldy (bytes)
+        lea(r12, ptr[r11 + r11 * 2]);      // 3 ldy
+        lea(r13, ptr[r11 + r11 * 4]);      // 5 ldy
+        if (bf16) vmovdqu(ymm15, ptr[rip + l_mask]);
+        L(l_pair);
+        for (int i = 0; i < nacc; ++i) {
+            if (load_acc)
+                vmovups(Ymm(i), ptr[r10 + 32 * i]);
+            else
+                vxorps(Ymm(i), Ymm(i), Ymm(i));
+        }
+        mov(rax, rcx);
+        mov(rbx, rdx);
+        mov(r14, iters);
+        align(32);
+        L(l_k);
+        loop_begin = getSize();
+        for (int u = 0; u < U; ++u) {
+            if (bf16) {
+                vbroadcasti128(ymm12, ptr[rax + wstep * u]);
+                vpshufb(ymm12, ymm12, ymm15);
+                vbroadcasti128(ymm13, ptr[rax + rb + wstep * u]);
+                vpshufb(ymm13, ymm13, ymm15);
+            } else {
+                vmovups(ymm12, ptr[rax + wstep * u]);
+                vmovups(ymm13, ptr[rax + rb + wstep * u]);
+            }
+            for (int t = 0; t < toks; ++t) {
+                vmovups(ymm14, ptr[rbx + t * as + 32 * u]);
+                vfmadd231ps(Ymm(2 * t), ymm12, ymm14);
+                vfmadd231ps(Ymm(2 * t + 1), ymm13, ymm14);
+            }
+        }
+        add(rax, wstep * U);
+        add(rbx, 32 * U);
+        dec(r14);
+        jnz(l_k, T_NEAR);
+        loop_end = getSize();
+        if (store_acc)
+            for (int i = 0; i < nacc; ++i) vmovups(ptr[r10 + 32 * i], Ymm(i));
+        if (load_acc || store_acc) add(r10, 32 * nacc);
+        if (reduce) {
+            emit_reduce(toks);
+            add(r8, 8);
+        }
+        add(rcx, 2 * rb);
+        dec(r9);
+        jnz(l_pair, T_NEAR);
+        L(l_done);
+        epilogue();
+        if (bf16) {
+            // lane 0 widens elements 0-3, lane 1 elements 4-7 of the broadcast 8 x bf16: dword = bf16 << 16
+            static const uint8_t mask[32] = {0x80, 0x80, 0, 1,  0x80, 0x80, 2,  3,  0x80, 0x80, 4,  5,  0x80, 0x80, 6,  7,
+                                             0x80, 0x80, 8, 9,  0x80, 0x80, 10, 11, 0x80, 0x80, 12, 13, 0x80, 0x80, 14, 15};
+            align(32);
+            bytes32(l_mask, mask);
+        }
+        setProtectModeRE();
+    }
+
+private:
+    // hsum_float_8 of the 2 x toks accumulators, stored to y[t * ldy + {0, 1}] (r8 = y, r11 / r12 / r13 = 1 / 3 / 5 ldy)
+    void emit_reduce(int toks) {
+        // 1. S_t = hi + lo of both rows: [row0 (4) | row1 (4)] into ymm(2t)
+        for (int t = 0; t < toks; ++t) {
+            const Ymm a(2 * t), b(2 * t + 1);
+            vperm2f128(ymm12, a, b, 0x31);  // [a.hi, b.hi]
+            vperm2f128(ymm13, a, b, 0x20);  // [a.lo, b.lo]
+            vaddps(a, ymm12, ymm13);        // hi + lo (hsum step 1, same operand order)
+        }
+        // 2. token pairs: Z = [t: s0+s2, s1+s3, u: s0+s2, s1+s3] per row lane, into ymm(2t + 1)
+        const int np = (toks + 1) / 2;
+        for (int p = 0; p < np; ++p) {
+            const int t = 2 * p, u = std::min(2 * p + 1, toks - 1);
+            vshufps(ymm12, Ymm(2 * t), Ymm(2 * u), 0x44);
+            vshufps(ymm13, Ymm(2 * t), Ymm(2 * u), 0xEE);
+            vaddps(Ymm(2 * t + 1), ymm12, ymm13);
+        }
+        // 3. token quads: H = [row0: t0 t1 t2 t3 | row1: t0 t1 t2 t3]; interleave rows per token, 8-byte stores
+        for (int q = 0; q < (np + 1) / 2; ++q) {
+            const int pa = 2 * q, pb = std::min(2 * q + 1, np - 1);
+            const Ymm h(4 * q);  // ymm(4q) is free after step 2 (its S was consumed)
+            vhaddps(h, Ymm(4 * pa + 1), Ymm(4 * pb + 1));
+            vextractf128(xmm12, h, 1);
+            vunpcklps(xmm13, Xmm(h.getIdx()), xmm12);  // [t0 r0, t0 r1, t1 r0, t1 r1]
+            vunpckhps(xmm14, Xmm(h.getIdx()), xmm12);  // [t2 r0, t2 r1, t3 r0, t3 r1]
+            const int t0 = 4 * q;
+            auto addr = [&](int t) {
+                switch (t) {
+                    case 0: return ptr[r8];
+                    case 1: return ptr[r8 + r11];
+                    case 2: return ptr[r8 + r11 * 2];
+                    case 3: return ptr[r8 + r12];
+                    case 4: return ptr[r8 + r11 * 4];
+                    default: return ptr[r8 + r13];
+                }
+            };
+            if (t0 < toks) vmovlps(addr(t0), xmm13);
+            if (t0 + 1 < toks) vmovhps(addr(t0 + 1), xmm13);
+            if (t0 + 2 < toks) vmovlps(addr(t0 + 2), xmm14);
+            if (t0 + 3 < toks) vmovhps(addr(t0 + 3), xmm14);
+        }
+    }
+};
+
 }  // namespace
+
+std::unique_ptr<JitBase> make_gemm_tb(bool bf16, int rb, int as, int ksteps, int toks, int mode, int unroll) {
+    return std::make_unique<GemmTbJit>(bf16, rb, as, ksteps, toks, mode, unroll);
+}
 
 std::unique_ptr<JitBase> make_gemv_bf16(int n_in, const Options& o) { return std::make_unique<GemvBf16Jit>(n_in, o); }
 std::unique_ptr<JitBase> make_gemv_f32(int n_in, const Options& o) { return std::make_unique<GemvF32Jit>(n_in, o); }

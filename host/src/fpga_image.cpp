@@ -236,6 +236,8 @@ ImageManifest read_image_manifest(const fs::path& dir) {
             const json::Value* f = sp2->get(split_class_name(static_cast<SplitClass>(i)));
             p.split.frac[i] = f && f->is_num() ? f->num() : 0.0;
         }
+        const json::Value* fo = sp2->get("out");  // WP-3.3 per-role share (absent: class shares)
+        p.split.out_frac = fo && fo->is_num() ? fo->num() : -1.0;
         read_channels(pf->get("channels"), p.ch, "prefill.channels");
         if (p.ch[0].words != p.expert_base) fail("manifest: prefill image words != prefill.expert_base");
     }
@@ -534,6 +536,7 @@ void write_manifest(const fs::path& dir, const ImageSignature& sig, const DdrMap
                      static_cast<unsigned long long>(prefill->trunk_packed_bytes));
         for (int i = 0; i < kNumSplitClasses; ++i)
             std::fprintf(f, "%s\"%s\":%.17g", i ? "," : "", split_class_name(static_cast<SplitClass>(i)), prefill->split.frac[i]);
+        if (prefill->split.out_frac >= 0.0) std::fprintf(f, ",\"out\":%.17g", prefill->split.out_frac);
         std::fprintf(f, "},\"channels\":[\n");
         for (int c = 0; c < 2; ++c) {
             std::fprintf(f, " {\"ch\":%d,\"file\":\"%s\",\"words\":%llu,\"bytes\":%llu,\"root_xxh64\":\"%s\",\"pieces\":[", c,

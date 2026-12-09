@@ -82,6 +82,10 @@ bool parse_fpga_option(int argc, char** argv, int& i, FpgaCliOptions& o) {
     else if (a == "--fpga-prefill-q4k-frac") o.prefill_q4k = parse_frac(a, val());
     else if (a == "--fpga-prefill-q6k-frac") o.prefill_q6k = parse_frac(a, val());
     else if (a == "--fpga-prefill-moe-host-share") o.prefill_moe_host_share = static_cast<int>(parse_long(a, val(), 0, cfg::N_EXPERTS_USED));
+    else if (a == "--fpga-prefill-out-frac") {
+        const std::string v = val();
+        o.prefill_out = v == "class" ? -1.0 : parse_frac(a, v.c_str());
+    }
     else throw std::invalid_argument("unknown FPGA option " + a);
     o.resolve();
     return true;
@@ -111,8 +115,11 @@ const char* fpga_options_usage() {
            "                               tokens (default when the image carries a prefill record), on = every multi-token prefill\n"
            "    --fpga-prefill-auto        same as --fpga-prefill auto;  --fpga-prefill-min N (default 4096)\n"
            "    --fpga-prefill-q4k-frac F --fpga-prefill-q6k-frac F   K-quant device shares of the prefill map (default: the image's, else\n"
-           "                               0.48 / 0.45 = the measured balance point)\n"
-           "    --fpga-prefill-moe-host-share K   MoE host share during the prefill phase (default 4)\n";
+           "                               0.60 / 0.60 = the measured 32k optimum of the WP-3.3 micro-batch pipeline)\n"
+           "    --fpga-prefill-moe-host-share K   MoE host share during the prefill phase (default 0; with --fast-math 0.55 / 0.55,\n"
+           "                               out 0.80, MoE host share 1)\n"
+           "    --fpga-prefill-out-frac F|class   WP-3.3: device share of ssm_out / attn_output in the prefill map (default: the\n"
+           "                               image's, else the measured default; class = the Q4_K / Q6_K class shares)\n";
 }
 
 fs::path default_hotness_path(const fs::path& build_oracle_root) {
@@ -180,11 +187,15 @@ FpgaSession::FpgaSession(const FpgaCliOptions& o, const Qwen4Model& model, const
         pmode = man_err.empty() && man.prefill.present ? FpgaCliOptions::Prefill::Auto : FpgaCliOptions::Prefill::Off;
     o_.prefill = pmode;
     pf_enabled_ = pmode != FpgaCliOptions::Prefill::Off;
-    pf_moe_share_ = o.prefill_moe_host_share >= 0 ? o.prefill_moe_host_share : kDefaultPrefillMoeHostShare;
-    SplitConfig pf_split = prefill_split();  // measured defaults (kPrefillQ4kShare / kPrefillQ6kShare)
+    // measured defaults per numerics mode (WP-3.3: the micro-batch pipeline's 32k optima)
+    pf_moe_share_ = o.prefill_moe_host_share >= 0 ? o.prefill_moe_host_share
+                    : o.fast_math                  ? kDefaultPrefillMoeHostShareFast
+                                                   : kDefaultPrefillMoeHostShare;
+    SplitConfig pf_split = o.fast_math ? prefill_split(kPrefillQ4kShareFast, kPrefillQ6kShareFast, kPrefillOutShareFast) : prefill_split();
     if (man_err.empty() && man.prefill.present) pf_split = man.prefill.split;
     if (o.prefill_q4k >= 0) pf_split[SplitClass::Q4K] = o.prefill_q4k;
     if (o.prefill_q6k >= 0) pf_split[SplitClass::Q6K] = o.prefill_q6k;
+    if (o.prefill_out >= -1.0) pf_split.out_frac = o.prefill_out;
 
     const int64_t tp0 = qpc_now();
     hot_ = load_hotness(hotness_path);

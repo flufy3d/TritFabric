@@ -217,7 +217,11 @@ public:
     const RingConfig& config() const { return cfg_; }
     uint32_t ring_entries() const { return entries_; }
 
-    // ---- I/O arena (bump allocator, never crosses a 4 MiB chunk) ----
+    // ---- I/O arena (ring allocator, never crosses a 4 MiB chunk) ----
+    // Allocations advance a cursor through the chunks and wrap around; the fence (WP-3.3: the first byte of the
+    // oldest batch still live) bounds the cursor to one lap past it, so outstanding batches keep their buffers.
+    // arena_reset() (nothing live) restarts at the arena's first byte with the fence there — exactly the WP-3.1
+    // bump allocator when batches complete one at a time.
     struct Buf {
         uint8_t* va = nullptr;
         uint64_t bus = 0;
@@ -227,6 +231,11 @@ public:
     // Returns an empty Buf when the arena cannot hold `bytes` (caller flushes and resets).
     Buf arena_alloc(size_t bytes, size_t align = 64);
     void arena_reset();
+    uint64_t arena_mark() const { return arena_pos_; }  // cursor (virtual position: lap * span + offset)
+    void arena_fence(uint64_t pos) {                     // first byte of the oldest live batch (<= cursor)
+        arena_fence_ = pos;
+        arena_fenced_ = true;
+    }
     size_t arena_max_alloc() const;  // largest single allocation (one chunk)
     size_t arena_capacity() const;
     // Whole chunks [first, first + n) as a staging area (startup weight upload; arena unused).
@@ -269,9 +278,10 @@ private:
     uint32_t completed_ = 0;     // free-running index up to which every descriptor completed
     uint32_t seq_ = 0;           // next seq_id
     uint64_t doorbells_ = 0;
-    // arena cursor
-    uint32_t arena_chunk_ = 0;
-    size_t arena_off_ = 0;
+    // arena ring: virtual positions lap * span + chunk * 4 MiB + offset (chunk 0 starts at the 128 KiB arena base)
+    uint64_t arena_pos_ = 0;
+    uint64_t arena_fence_ = 0;
+    bool arena_fenced_ = false;
 };
 
 // QPC helpers shared by the backend and the tools.

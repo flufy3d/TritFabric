@@ -79,7 +79,8 @@ struct Options {
     double hc_all = -1, hc_down = -1, hc_up = -1;
     bool prefill = false;                  // WP-3.2 phase pair
     bool prefill_only = false;             // add the prefill image to an existing matching decode image directory
-    double prefill_q4k = kPrefillQ4kShare, prefill_q6k = kPrefillQ6kShare;  // measured balance (ADR 0007, WP-3.2)
+    double prefill_q4k = kPrefillQ4kShare, prefill_q6k = kPrefillQ6kShare;  // measured balance (WP-3.3 micro-batch pipeline)
+    double prefill_out = kPrefillOutShare;  // ssm_out / attn_output share (--prefill-out-frac F | class)
 };
 
 double parse_frac(const std::string& name, const std::string& v) {
@@ -235,13 +236,18 @@ int main(int argc, char** argv) {
         } else if (a == "--prefill-q6k-frac") {
             o.prefill_q6k = parse_frac(a, next());
             o.prefill = true;
+        } else if (a == "--prefill-out-frac") {
+            const std::string v = next();
+            o.prefill_out = v == "class" ? -1.0 : parse_frac(a, v);
+            o.prefill = true;
         } else {
             std::fprintf(stderr,
                          "usage: fpga_pack_weights [--model GGUF] [--hotness JSON] [--out JSON] [--verify] [--images DIR] [--out-dir DIR]\n"
                          "                         [--hc-fpga-frac F] [--hc-down-fpga-frac F] [--hc-up-fpga-frac F] [--q4k-fpga-frac F]\n"
                          "                         [--q6k-fpga-frac F] [--lm-fpga-frac F]\n"
                          "                         [--bf16-fpga-frac F] [--f32-fpga-frac F] [--threads N] [--bf16-raw]\n"
-                         "                         [--prefill | --prefill-only] [--prefill-q4k-frac F] [--prefill-q6k-frac F]\n");
+                         "                         [--prefill | --prefill-only] [--prefill-q4k-frac F] [--prefill-q6k-frac F]\n"
+                         "                         [--prefill-out-frac F|class]\n");
             return 2;
         }
     }
@@ -263,7 +269,7 @@ int main(int argc, char** argv) {
         const auto tpl = std::chrono::steady_clock::now();
         PhaseMaps pm;
         if (o.prefill)
-            pm = plan_phase_maps(w, hot, po, prefill_split(o.prefill_q4k, o.prefill_q6k));
+            pm = plan_phase_maps(w, hot, po, prefill_split(o.prefill_q4k, o.prefill_q6k, o.prefill_out));
         else
             pm.decode = plan_ddr_map(w, hot, po);
         const DdrMap& m = pm.decode;

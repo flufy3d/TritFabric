@@ -277,6 +277,50 @@ void hc_pre_gated_range(const float* xn, const float* gate, float* mixed, int n_
     }
 }
 
+void hc_pre_gated_strided(const float* xn, int64_t xn_ld, const float* gate, int64_t gate_ld, float* mixed, int n, int hc,
+                          float scale, bool fast_math) {
+    constexpr int kMaxHc = 8;
+    const __m256 one = _mm256_set1_ps(1.0f);
+    const __m256 vs = _mm256_set1_ps(scale);
+    int i = 0;
+    if (fast_math) {
+        const __m256 zero = _mm256_setzero_ps();
+        for (; i + 8 <= n; i += 8) {
+            __m256 sum = _mm256_setzero_ps();
+            for (int s = 0; s < hc; ++s) {
+                const __m256 gv = _mm256_loadu_ps(gate + s * gate_ld + i);
+                const __m256 ev = simd::v_expf(_mm256_sub_ps(zero, gv));
+                const __m256 wv = _mm256_div_ps(one, _mm256_add_ps(one, ev));
+                sum = _mm256_add_ps(sum, _mm256_mul_ps(_mm256_loadu_ps(xn + s * xn_ld + i), wv));
+            }
+            _mm256_storeu_ps(mixed + i, _mm256_mul_ps(vs, sum));
+        }
+    } else {
+        for (; i + 8 <= n; i += 8) {
+            // sigmoid(g) = 1 / (1 + expf(-g)): the expf calls stay scalar (UCRT, oracle-identical)
+            alignas(32) float e[kMaxHc][8];
+            for (int s = 0; s < hc; ++s)
+                for (int k = 0; k < 8; ++k) e[s][k] = std::exp(-gate[s * gate_ld + i + k]);
+            __m256 sum = _mm256_setzero_ps();
+            for (int s = 0; s < hc; ++s) {
+                const __m256 wv = _mm256_div_ps(one, _mm256_add_ps(one, _mm256_load_ps(e[s])));
+                sum = _mm256_add_ps(sum, _mm256_mul_ps(_mm256_loadu_ps(xn + s * xn_ld + i), wv));
+            }
+            _mm256_storeu_ps(mixed + i, _mm256_mul_ps(vs, sum));
+        }
+    }
+    for (; i < n; ++i) {
+        float sum = 0.0f;
+        for (int s = 0; s < hc; ++s) {
+            const float xv = xn[s * xn_ld + i];
+            const float gv = gate[s * gate_ld + i];
+            const float wv = 1.0f / (1.0f + std::exp(-gv));
+            sum += xv * wv;
+        }
+        mixed[i] = scale * sum;
+    }
+}
+
 void hc_post_range(const float* x, const float* res, const float* post, float* out, int n_embd, int hc, int i0, int i1) {
     for (int s = 0; s < hc; ++s) {
         const __m256 pv = _mm256_set1_ps(post[s]);

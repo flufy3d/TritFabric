@@ -92,6 +92,17 @@ struct EngineOptions {
     // fused projection groups. A device backend gets the device slices of each group as
     // descriptors (submit/wait around the host dispatch); epilogues then run after wait().
     accel::AcceleratorBackend* accel = nullptr;
+    // WP-3.3 interleaved micro-batch prefill (Host || FPGA): a chunk of >= prefill_mb_min tokens runs its layers as
+    // two interleaved micro-batches u0 = [0, T0), u1 = [T0, T) (T0 = T / 2 rounded down to a multiple of 4; with
+    // crop_before_nextn the last layer up to its token mixer). Device groups are split into begin (device half in
+    // flight as a backend ticket, host rows computed) and end (join + epilogues needing every row), scheduled so the
+    // device always has the next group queued while the host runs CPU-only stages (HC mixers, GDN recurrence,
+    // indexer / Top-K / FA, router, MoE host slots). Causal stages keep u0 -> u1 order, and every matmul keeps the
+    // whole chunk's ubatch semantics (n_total = T, t_off), so the result is bit-identical to the serial order.
+    // 0 = auto (on while the backend's map keeps those host-only stages free of device rows, i.e. the ADR 0007
+    // prefill map), 1 = off, 2 = on whenever a device backend owns rows.
+    int prefill_mb = 0;
+    int prefill_mb_min = 128;
 };
 
 struct ForwardTimings {
@@ -138,6 +149,8 @@ public:
     size_t workspace_bytes() const { return ws_.capacity(); }
     size_t state_bytes() const { return state_.bytes(); }
     size_t for32_bytes() const { return for32_bytes_; }
+    // WP-3.3: chunks that ran as interleaved micro-batches (EngineOptions::prefill_mb) since construction
+    uint64_t mb_chunks() const { return mb_chunks_; }
     ThreadPool& pool() { return pool_; }
     // Direct state access for benchmarks and snapshot tooling (synthetic long-context fills).
     StateCache& state() { return state_; }
@@ -155,6 +168,7 @@ public:
 private:
     struct Buffers;
     struct Group;
+    struct Stage;  // WP-3.3: a device stage between begin (ticket) and end
     struct Verify;  // WP-1.5 rollback inputs of the pending verify batch  // one fused projection group (jobs + device descriptors + epilogue ranges)
 
     void forward_chunk(const int32_t* tokens, int T, int32_t pos0, int n_out, float* logits_out, const OracleHook* hook);
@@ -173,9 +187,15 @@ private:
                   int64_t ldy, int epi_tag);
     // epilogue tag's full logical row range (used when the epilogue cannot run per chunk)
     void set_epi_rows(Group& g, int epi_tag, int64_t rows);
+    // WP-3.3: fuse the epilogue per 6-token tile (trunk::Job::tile_epi) when the group is host-only
+    void set_tile_epi(Group& g, trunk::Job::TileEpiFn fn, void* ctx);
     template <class Epi>
     void run_group(Group& g, Epi&& epi);
     void run_group(Group& g);
+    template <class Epi>
+    uint64_t run_group_begin(Group& g, Epi&& epi);  // WP-3.3: submit + host rows; returns the device half's ticket
+    template <class Epi>
+    void run_group_end(Group& g, uint64_t ticket, Epi&& epi);  // join + epilogues needing every row
     uint64_t group_bytes(const Group& g) const;
 
     void hc_mix(int T, const TensorView& norm_w, const TensorView& down_inject, const TensorView& up, float* inject);
@@ -183,20 +203,39 @@ private:
     void hc_post_coefs(int T, const float* inject);              // b.post = 2 * sigmoid(inject)
     void combine_rows(int T, const float* blk, int64_t r0, int64_t r1);  // fused hc_combine slice
     void ple_block(int T, const LayerWeights& lw);
-    void gdn_layer(int T, int il, bool fuse_combine);
+    // ---- WP-3.3 layer stages: the serial layers below call them in order; forward_chunk_mb interleaves them
+    //      over two micro-batches: device stages split into begin (st != nullptr: device half in flight as a ticket,
+    //      host rows done) and *_end (join + epilogues), host-only stages run in between ----
+    void gdn_layer(int T, int il, bool fuse_combine);  // = gdn_qkv, gdn_rec, gdn_out
+    void gdn_qkv(int T, int il, Stage* st);             // device stage: qkv_gate + beta_alpha
+    void gdn_qkv_end(Stage& st);
+    void gdn_rec(int T, int il, bool fuse_combine);     // host: gates, conv4, L2, recurrence, gated norm (causal)
+    void gdn_out(int T, int il, bool fuse_combine, Stage* st);  // device stage: ssm_out (+ residual combine)
+    void gdn_out_end(Stage& st);
+    // the layers of one chunk, interleaved; with crop_last the last layer only up to its token mixer. Returns the
+    // first layer the serial loop still has to (finish to) run (N_LAYERS: none)
+    int forward_layers_mb(int T, int32_t pos0, bool crop_last);
+    bool use_microbatches(int T, const OracleHook* hook) const;
     // gates + conv4 (+ state update) + L2 norm + recurrence of T tokens (batched form). qkv: rows of
     // the q|k|v conv channels (ldq floats apart), ba: beta|alpha rows (ldba apart). S_out == nullptr
     // updates the active GDN state in place; otherwise the result goes to S_out (verify ping-pong).
     void gdn_core(int T, int g, const LayerWeights& lw, const float* qkv, int64_t ldq, const float* ba, int64_t ldba,
                   float* S_out);
-    void qsa_layer(int T, int32_t pos0, int il, const OracleHook* hook, bool fuse_combine);
+    void qsa_layer(int T, int32_t pos0, int il, const OracleHook* hook, bool fuse_combine);  // = proj, attn, out
+    void qsa_proj(int T, int il, Stage* st);  // device stage: indexer k / q, q (+ gate), k, v
+    void qsa_proj_end(Stage& st);
+    void qsa_attn(int T, int32_t pos0, int il, const OracleHook* hook, bool fuse_combine);  // host: indexer, Top-K, KV, FA
+    void qsa_out(int T, int il, bool fuse_combine, Stage* st);  // device stage: output gate, wo (+ residual combine)
+    void qsa_out_end(Stage& st);
     void qsa_index_select(int T, int32_t pos0, int qsa_layer, int n_pool);  // scores + exact Top-K -> kv_rows
     void qsa_sparse_fa(int T, int qsa_layer);                               // GQA-8 compact-row Q8_0 FA
-    void ffn_layer(int T, int il, const OracleHook* hook);
+    void ffn_layer(int T, int il, const OracleHook* hook);  // = ffn_router, ffn_moe
+    void ffn_router(int T, int il, const OracleHook* hook);  // host: router + shared gate / up, softmax, top-8
+    void ffn_moe(int T, int il, const OracleHook* hook, Stage* st);  // device stage: routed experts, shared down (+ combine)
+    void ffn_moe_end(Stage& st, const OracleHook* hook);
+    void shexp_out_rows(int T, int64_t r0, int64_t r1);  // blk = moe + shared down * gate, FFN combine
     // routed experts of layer il -> b.moe (host-only, or WP-3.1 Hit/Miss co-execution with the backend)
     void routed_moe(int T, int il);
-    // WP-3.2: same, with the shared-expert down GEMM computed inside the device window (T > 1 offload)
-    void routed_moe_overlap(int T, int il);
     void init_moe_offload();
     void output_head(const float* res_rows, int n_rows, float* logits);
 
@@ -212,6 +251,14 @@ private:
     StateCache state_;
     Workspace ws_;
     std::unique_ptr<Buffers> b_;
+    // WP-3.3: per-token buffers of the rows being computed (== b_ except inside forward_chunk_mb, where every
+    // stage runs on its micro-batch's view), the ubatch the GEMMs reproduce (0 = the call's T rows) and the
+    // MoE slot offset of the view
+    Buffers* bv_ = nullptr;
+    int ub_total_ = 0, ub_off_ = 0;
+    size_t slot_off_ = 0;
+    bool mb_capable_ = false;  // the backend's map keeps every host-only stage free of device rows
+    uint64_t mb_chunks_ = 0;
     std::array<moe::ExpertSet, cfg::N_LAYERS> experts_{};  // routed PTQ1_0 experts per layer
     std::unique_ptr<moe::RoutedMoe> moe_;                  // WP-1.3b Xbyak routed-expert MoE
     std::unique_ptr<Verify> v_;     // WP-1.5 (max_verify > 0)

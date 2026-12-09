@@ -107,6 +107,23 @@ void run_dynamic(ThreadPool& pool, int n_items, F&& fn) {
 // WP-3.1b: starts a projection group's deferred device half from the dispatching thread (trunk::run_pre).
 void kick_accel(void* backend) { static_cast<accel::AcceleratorBackend*>(backend)->kick(); }
 
+// WP-3.3: consumer of the HC up GEMM's 6-token tiles (batched, host rows): mixed[t][r0, r1) = dsv4_hc_pre_gated of
+// the tile's 4 stream slices (tile[(t - t0) * ld + s * (r1 - r0) + i]) and xn while the gate values are still in L1
+// (the gate matrix itself is never written); element for element the arithmetic of hc_pre_gated_range.
+struct PreGatedTile {
+    const float* xn;
+    float* mixed;
+    float scale;
+    bool fast_math;
+    static void run(void* ctx, int64_t r0, int64_t r1, int t0, int t1, const float* tile, int64_t ld) {
+        const PreGatedTile& p = *static_cast<const PreGatedTile*>(ctx);
+        const int64_t n = r1 - r0;
+        for (int t = t0; t < t1; ++t)
+            kern::hc_pre_gated_strided(p.xn + static_cast<size_t>(t) * HCD + r0, E, tile + static_cast<int64_t>(t - t0) * ld, n,
+                                       p.mixed + static_cast<size_t>(t) * E + r0, static_cast<int>(n), HC, p.scale, p.fast_math);
+    }
+};
+
 // Out-of-line cold helper for --qsa-overlap so hot engine.cpp functions keep unchanged layout/inlining.
 #if defined(__clang__) || defined(__GNUC__)
 __attribute__((noinline))
@@ -344,6 +361,25 @@ struct Qwen4Engine::Buffers {
         act.bf16_floats = trunk::act_store_bf16_floats(rows_q, kMaxBf16In);
         act.bf16 = c.take<float>(act.bf16_floats);
     }
+
+    // WP-3.3: the same plan seen from token row t0 on (a micro-batch's view of the chunk). Per-thread scratch,
+    // decode-only, output-head and activation-store buffers are shared by every view.
+    Buffers shifted(int64_t t0) const {
+        Buffers v = *this;
+        const size_t t = static_cast<size_t>(t0);
+        auto sh = [t](auto*& ptr, size_t stride) { ptr += t * stride; };
+        sh(v.emb, E), sh(v.ple_emb, E), sh(v.res, HCD), sh(v.xn, HCD), sh(v.lo_inj, INJ), sh(v.lo, LR), sh(v.gate, HCD);
+        sh(v.mixed, E), sh(v.inj_attn, HC), sh(v.inj_ffn, HC), sh(v.blk, E), sh(v.post, HC);
+        sh(v.qkvz, QKVZ), sh(v.ba, 2 * GDN_HV), sh(v.g_beta, GDN_HV), sh(v.g_gate, GDN_HV), sh(v.g_eg, GDN_HV);
+        sh(v.conv_out, CONV_CH), sh(v.core, GDN_INNER), sh(v.gnorm, GDN_INNER);
+        sh(v.qfull, cfg::ATTN_Q_OUT), sh(v.kcur, cfg::ATTN_KV_OUT), sh(v.vcur, cfg::ATTN_KV_OUT), sh(v.qrot, cfg::ATTN_O_IN);
+        sh(v.kqv, cfg::ATTN_O_IN), sh(v.attn_gate, cfg::ATTN_O_IN), sh(v.idx_q, cfg::QSA_IDX_Q_OUT), sh(v.idx_k, IDX_D);
+        sh(v.scores, static_cast<size_t>(n_pool_pad_max)), sh(v.kv_rows, MAX_KV_ROWS), sh(v.kv_nrows, 1), sh(v.tok_nv, 1);
+        sh(v.router, NE), sh(v.probs, NE), sh(v.wts, NEU), sh(v.moe, E), sh(v.sel, NEU);
+        sh(v.su, FS), sh(v.sg, FS), sh(v.sact, FS), sh(v.sdown, E), sh(v.sgate, 1), sh(v.shg, 1);
+        sh(v.pkey, HCD), sh(v.pval, E), sh(v.pquery, HCD), sh(v.pgated, HCD), sh(v.pnorm, HCD), sh(v.pconv, HCD);
+        return v;
+    }
 };
 
 // One fused projection group.
@@ -360,6 +396,15 @@ struct Qwen4Engine::Group {
     EpiRange epi[4];
     int n_epi = 0;
     bool post_epi = false;  // epilogues run after the dispatch (device slices, mixed-type pairs)
+};
+
+// WP-3.3: a device stage between its begin (device half submitted as a ticket, host rows computed) and its end
+// (ticket joined, epilogues over every row).
+struct Qwen4Engine::Stage {
+    Group g;
+    uint64_t ticket = 0;
+    int T = 0, il = 0;
+    int n_dev = 0;  // MoE: device slots
 };
 
 // WP-1.5: everything accept() needs to rebuild the recurrent state after n_keep < B tokens of a
@@ -416,6 +461,7 @@ Qwen4Engine::Qwen4Engine(const Qwen4Model& model, const EngineOptions& opt)
     real.base = ws_.base();
     b.carve(real);
     ws_.alloc_bytes(real.off);  // account the plan in the arena (pointers already carved)
+    bv_ = b_.get();
 
     for (int il = 0; il < cfg::N_LAYERS; ++il) {
         const LayerWeights& lw = model_.w.layers[static_cast<size_t>(il)];
@@ -544,6 +590,15 @@ void Qwen4Engine::register_accel_rows() {
     reg(W.output_hc_down);
     reg(W.output_hc_up);
     reg(W.output);
+    // WP-3.3: the host-only stages the micro-batch pipeline overlaps with device work (HC mixers, router + shared
+    // expert) must stay host-only
+    bool cap = false;
+    for (const auto& kv : splits_) cap = cap || kv.second.device_owns_rows();
+    for (const LayerWeights& lw : W.layers)
+        for (const TensorView* t : {lw.hc_attn_down_inject, lw.hc_attn_up, lw.hc_ffn_down_inject, lw.hc_ffn_up, lw.ffn_gate_inp,
+                                    lw.ffn_gate_inp_shexp, lw.ffn_gate_shexp, lw.ffn_up_shexp, lw.ffn_down_shexp})
+            if (t && split_of(*t).device_owns_rows()) cap = false;
+    mb_capable_ = cap;
 }
 
 void Qwen4Engine::replan_accel() {
@@ -584,7 +639,12 @@ void Qwen4Engine::emit(const OracleHook* hook, const char* name, const void* dat
 trunk::Acts Qwen4Engine::prepare(const float* x, int64_t ldx, int64_t n_in, int T, unsigned need) {
     // the ubatch of every group is the current chunk (T rows, starting at its first token)
     // decode numerics (verify): every row is its own B = 1 ubatch (n_total = 1)
-    return trunk::prepare(&pool_, x, ldx, n_in, T, decode_numerics_ ? 1 : T, 0, need, b_->act);
+    // WP-3.3: batched BF16 rows are rounded inside the GEMM's activation packing (no separate T x n_in pass)
+    if (T > 1 && !decode_numerics_ && (need & trunk::kNeedBF16)) need = (need & ~trunk::kNeedBF16) | trunk::kNeedBF16Lazy;
+    // WP-3.3: a micro-batch's rows keep the whole chunk's ubatch semantics (n_total = chunk, t_off = its first row)
+    const int n_total = decode_numerics_ ? 1 : ub_total_ > 0 ? ub_total_ : T;
+    const int t_off = decode_numerics_ ? 0 : ub_off_;
+    return trunk::prepare(&pool_, x, ldx, n_in, T, n_total, t_off, need, b_->act);
 }
 
 void Qwen4Engine::add_matrix(Group& g, const TensorView& w, const trunk::Acts& a, float* y, int64_t ldy, int epi_tag) {
@@ -666,6 +726,13 @@ void Qwen4Engine::add_pair(Group& g, const TensorView& w0, float* y0, const Tens
     g.jobs[g.n_jobs++] = j;
 }
 
+void Qwen4Engine::set_tile_epi(Group& g, trunk::Job::TileEpiFn fn, void* ctx) {
+    // WP-3.3: only a host-only single-job group fuses per token tile (device rows arrive after wait(): post_epi)
+    if (g.post_epi || g.n_jobs != 1) return;
+    g.jobs[0].tile_epi = fn;
+    g.jobs[0].tile_ctx = ctx;
+}
+
 void Qwen4Engine::set_epi_rows(Group& g, int epi_tag, int64_t rows) {
     if (epi_tag < 0) return;
     for (int i = 0; i < g.n_epi; ++i)
@@ -688,7 +755,10 @@ void Qwen4Engine::run_group(Group& g, Epi&& epi) {
     if (!g.post_epi) {
         trunk::run_pre(pool_, g.jobs, g.n_jobs, pre, accel_, epi);
     } else {
-        for (int i = 0; i < g.n_jobs; ++i) g.jobs[i].epi_tag = -1;
+        for (int i = 0; i < g.n_jobs; ++i) {
+            g.jobs[i].epi_tag = -1;
+            g.jobs[i].tile_epi = nullptr;
+        }
         trunk::run_pre(pool_, g.jobs, g.n_jobs, pre, accel_);
     }
     if (dev) accel_->wait();
@@ -707,6 +777,41 @@ void Qwen4Engine::run_group(Group& g, Epi&& epi) {
 
 void Qwen4Engine::run_group(Group& g) {
     run_group(g, [](int, int64_t, int64_t, int) {});
+}
+
+// WP-3.3 deep pipeline: run_group() in two halves. begin submits the device half, computes the host rows (fused
+// epilogues when no device rows need them) and detaches the device half as a ticket; end waits for it and runs
+// the epilogues that need every row (device slices). With a backend without tickets, begin already joins.
+template <class Epi>
+uint64_t Qwen4Engine::run_group_begin(Group& g, Epi&& epi) {
+    const bool dev = accel_ && g.n_dev > 0;
+    if (dev) accel_->submit(g.dev, g.n_dev);
+    const trunk::PreFn pre = dev ? &kick_accel : nullptr;
+    if (!g.post_epi) {
+        trunk::run_pre(pool_, g.jobs, g.n_jobs, pre, accel_, epi);
+    } else {
+        for (int i = 0; i < g.n_jobs; ++i) {
+            g.jobs[i].epi_tag = -1;
+            g.jobs[i].tile_epi = nullptr;
+        }
+        trunk::run_pre(pool_, g.jobs, g.n_jobs, pre, accel_);
+    }
+    return dev ? accel_->take_ticket() : 0;
+}
+
+template <class Epi>
+void Qwen4Engine::run_group_end(Group& g, uint64_t ticket, Epi&& epi) {
+    if (ticket) accel_->wait_ticket(ticket);
+    if (g.post_epi) {
+        for (int e = 0; e < g.n_epi; ++e) {
+            const int tag = g.epi[e].tag;
+            const int64_t rows = g.epi[e].rows;
+            constexpr int64_t kStep = 64;
+            pool_.parallel_for((rows + kStep - 1) / kStep, [&](int64_t c0, int64_t c1, int tid) {
+                for (int64_t c = c0; c < c1; ++c) epi(tag, c * kStep, std::min(rows, (c + 1) * kStep), tid);
+            });
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -762,7 +867,7 @@ std::span<const float> Qwen4Engine::forward(std::span<const int32_t> tokens, int
 
 void Qwen4Engine::forward_chunk(const int32_t* tok, int T, int32_t pos0, int n_out, float* logits_out,
                                 const OracleHook* hook) {
-    Buffers& b = *b_;
+    Buffers& b = *bv_;
     const Qwen4Weights& W = model_.w;
     cur_pos0_ = pos0;
     char name[64];
@@ -810,9 +915,21 @@ void Qwen4Engine::forward_chunk(const int32_t* tok, int T, int32_t pos0, int n_o
     }
     emit(hook, "hc_init", b.res, HCD, HCD, T, pos0);
 
-    for (int il = 0; il < cfg::N_LAYERS; ++il) {
+    // WP-3.3: the layers as two interleaved micro-batches; with crop_before_nextn the last layer's HC mixer and
+    // token mixer run interleaved too and the serial code below continues from its crop
+    int il0 = 0;
+    bool mixer_done = false;
+    if (use_microbatches(T, hook)) {
+        il0 = forward_layers_mb(T, pos0, n_out < T);
+        mixer_done = il0 < cfg::N_LAYERS;
+        ++mb_chunks_;
+    }
+    for (int il = il0; il < cfg::N_LAYERS; ++il) {
         const LayerWeights& lw = W.layers[static_cast<size_t>(il)];
-
+        // crop_before_nextn: after the last token mixer only the output rows are kept; the
+        // residual combine is then run on the cropped rows instead of fused into the block
+        const bool crop = il == cfg::N_LAYERS - 1 && n_out < T;
+        if (!(il == il0 && mixer_done)) {
         if (lw.has_ple) {
             {
                 TF_PROF(prof_, ple);
@@ -830,9 +947,6 @@ void Qwen4Engine::forward_chunk(const int32_t* tok, int T, int32_t pos0, int n_o
             emit(hook, name, b.mixed, E, E, T, pos0);
         }
 
-        // crop_before_nextn: after the last token mixer only the output rows are kept; the
-        // residual combine is then run on the cropped rows instead of fused into the block
-        const bool crop = il == cfg::N_LAYERS - 1 && n_out < T;
         if (lw.kind == LayerKind::GDN) {
             gdn_layer(T, il, !crop);
             if (hook) {
@@ -841,6 +955,7 @@ void Qwen4Engine::forward_chunk(const int32_t* tok, int T, int32_t pos0, int n_o
             }
         } else {
             qsa_layer(T, pos0, il, hook, !crop);
+        }
         }
 
         if (crop) {
@@ -894,12 +1009,188 @@ void Qwen4Engine::forward_chunk(const int32_t* tok, int T, int32_t pos0, int n_o
 }
 
 // ---------------------------------------------------------------------------
+// WP-3.3 interleaved micro-batch prefill (deep Host || FPGA pipeline)
+// ---------------------------------------------------------------------------
+//
+// A chunk of T tokens runs its layers as two micro-batches u0 = rows [0, T0), u1 = [T0, T) (with crop_before_nextn
+// the last layer up to its token mixer). Every device stage is split into begin (device half submitted -> ticket,
+// host rows computed) and end (wait_ticket, post-epilogue). Begins are issued as early as their inputs exist and ends
+// as late as their consumers allow, so the FPGA always has the next group queued (<= 2 tickets in flight, completed
+// in submission order) while the host runs CPU-only stages. GDN layer (QSA: projections / attention / wo instead of
+// qkv_gate / recurrence / ssm_out):
+//
+//   host timeline                                   FPGA queue (oldest first)
+//   [u0 HC attn; u0 qkv begin]  (previous layer)
+//   u1 HC attn; u1 qkv begin                         u0 qkv, u1 qkv
+//   u0 qkv end; u0 recurrence; u0 ssm_out begin      u1 qkv, u0 ssm_out
+//   u1 qkv end; u1 recurrence; u1 ssm_out begin      u0 ssm_out, u1 ssm_out
+//   u0 ssm_out end; u0 HC ffn + router; u0 MoE begin u1 ssm_out, u0 MoE
+//   u1 ssm_out end; u1 HC ffn + router; u1 MoE begin u0 MoE, u1 MoE
+//   u0 MoE end; u0 HC attn + qkv begin (next layer)  u1 MoE, u0 qkv'
+//   u1 MoE end
+//
+// Causal state (conv4 / GDN states, KV and indexer caches) is only touched by host stages, always u0 before u1.
+// Every matmul keeps the chunk's ubatch (n_total = T, t_off = 0 / T0), every other op is per token, so all rows
+// are bit-identical to the serial layer order. Layer 1's PLE block runs serially on the whole chunk with nothing in
+// flight; with crop_before_nextn the last layer is interleaved up to its token mixer and the caller crops.
+
+bool Qwen4Engine::use_microbatches(int T, const OracleHook* hook) const {
+    if (hook || decode_numerics_ || !accel_ || opt_.prefill_mb == 1) return false;
+    if (T < std::max(16, opt_.prefill_mb_min)) return false;
+    return opt_.prefill_mb == 2 || mb_capable_;
+}
+
+int Qwen4Engine::forward_layers_mb(int T, int32_t pos0, bool crop_last) {
+    const Qwen4Weights& W = model_.w;
+    const int T0 = std::max(4, (T / 2) & ~3);
+    struct Mb {
+        Buffers buf;
+        int T;
+        int32_t pos0;
+        int off;
+    };
+    Mb mb[2] = {{b_->shifted(0), T0, pos0, 0}, {b_->shifted(T0), T - T0, pos0 + T0, T0}};
+    auto view = [&](int u) {
+        bv_ = &mb[u].buf;
+        ub_total_ = T;
+        ub_off_ = mb[u].off;
+        slot_off_ = static_cast<size_t>(mb[u].off) * NEU;
+        cur_pos0_ = mb[u].pos0;
+    };
+    auto gdn = [&](int il) { return W.layers[static_cast<size_t>(il)].kind == LayerKind::GDN; };
+    // host-only stages
+    auto hc_attn = [&](int u, int il) {
+        view(u);
+        const LayerWeights& lw = W.layers[static_cast<size_t>(il)];
+        hc_mix(mb[u].T, *lw.hc_attn_norm, *lw.hc_attn_down_inject, *lw.hc_attn_up, mb[u].buf.inj_attn);
+    };
+    auto mixer = [&](int u, int il, bool fuse) {
+        view(u);
+        if (gdn(il))
+            gdn_rec(mb[u].T, il, fuse);
+        else
+            qsa_attn(mb[u].T, mb[u].pos0, il, nullptr, fuse);
+    };
+    auto ffn_in = [&](int u, int il) {
+        view(u);
+        const LayerWeights& lw = W.layers[static_cast<size_t>(il)];
+        hc_mix(mb[u].T, *lw.hc_ffn_norm, *lw.hc_ffn_down_inject, *lw.hc_ffn_up, mb[u].buf.inj_ffn);
+        ffn_router(mb[u].T, il, nullptr);
+    };
+    // device stages: begin / end
+    Stage s_in[2], s_out[2], s_moe[2];
+    auto in_begin = [&](int u, int il) {
+        view(u);
+        if (gdn(il))
+            gdn_qkv(mb[u].T, il, &s_in[u]);
+        else
+            qsa_proj(mb[u].T, il, &s_in[u]);
+    };
+    auto in_end = [&](int u, int il) {
+        view(u);
+        if (gdn(il))
+            gdn_qkv_end(s_in[u]);
+        else
+            qsa_proj_end(s_in[u]);
+    };
+    auto out_begin = [&](int u, int il, bool fuse) {
+        view(u);
+        if (gdn(il))
+            gdn_out(mb[u].T, il, fuse, &s_out[u]);
+        else
+            qsa_out(mb[u].T, il, fuse, &s_out[u]);
+    };
+    auto out_end = [&](int u, int il) {
+        view(u);
+        if (gdn(il))
+            gdn_out_end(s_out[u]);
+        else
+            qsa_out_end(s_out[u]);
+    };
+    auto moe_begin = [&](int u, int il) {
+        view(u);
+        ffn_moe(mb[u].T, il, nullptr, &s_moe[u]);
+    };
+    auto moe_end = [&](int u) {
+        view(u);
+        ffn_moe_end(s_moe[u], nullptr);
+    };
+
+    // every layer interleaved; with crop_before_nextn the last one only up to its token mixer (no fused combine):
+    // the caller's serial code crops to the output rows and runs the rest
+    const int n_full = crop_last ? cfg::N_LAYERS - 1 : cfg::N_LAYERS;
+    bool u0_in_begun = false;  // u0's HC attn + first device stage of layer il already issued
+    for (int il = 0; il < n_full; ++il) {
+        const LayerWeights& lw = W.layers[static_cast<size_t>(il)];
+        if (lw.has_ple) {  // PLE block (layer 1): the whole chunk at once, nothing in flight (causal conv history)
+            bv_ = b_.get();
+            ub_total_ = 0;
+            ub_off_ = 0;
+            slot_off_ = 0;
+            cur_pos0_ = pos0;
+            TF_PROF(prof_, ple);
+            ple_block(T, lw);
+            u0_in_begun = false;
+        }
+        if (!u0_in_begun) {
+            hc_attn(0, il);
+            in_begin(0, il);
+        }
+        hc_attn(1, il);
+        in_begin(1, il);
+        in_end(0, il);
+        mixer(0, il, true);
+        out_begin(0, il, true);
+        in_end(1, il);
+        mixer(1, il, true);
+        out_begin(1, il, true);
+        out_end(0, il);
+        ffn_in(0, il);
+        moe_begin(0, il);
+        out_end(1, il);
+        ffn_in(1, il);
+        moe_begin(1, il);
+        moe_end(0);
+        // u0 enters the next layer under u1's MoE unless it starts with the PLE block
+        u0_in_begun = il + 1 < cfg::N_LAYERS && !W.layers[static_cast<size_t>(il + 1)].has_ple;
+        if (u0_in_begun) {
+            hc_attn(0, il + 1);
+            in_begin(0, il + 1);
+        }
+        moe_end(1);
+    }
+    if (crop_last) {  // the last layer's HC mixer + token mixer, interleaved; no fused combine
+        const int il = cfg::N_LAYERS - 1;
+        if (!u0_in_begun) {
+            hc_attn(0, il);
+            in_begin(0, il);
+        }
+        hc_attn(1, il);
+        in_begin(1, il);
+        in_end(0, il);
+        mixer(0, il, false);
+        out_begin(0, il, false);
+        in_end(1, il);
+        mixer(1, il, false);
+        out_begin(1, il, false);
+        out_end(0, il);
+        out_end(1, il);
+    }
+    bv_ = b_.get();
+    ub_total_ = 0;
+    ub_off_ = 0;
+    slot_off_ = 0;
+    cur_pos0_ = pos0;
+    return n_full;
+}
+
+// ---------------------------------------------------------------------------
 // Hyper-Connections (build_hc_mix / build_hc_combine)
 // ---------------------------------------------------------------------------
 
 void Qwen4Engine::hc_mix(int T, const TensorView& norm_w, const TensorView& down_inject, const TensorView& up,
                          float* inject) {
-    Buffers& b = *b_;
+    Buffers& b = *bv_;
     const float* nw = norm_w.as<float>();
     // grouped RMSNorm over each stream, gamma [n_embd, hc]: the 4 streams' exact double sums run
     // as the lanes of one chain
@@ -939,6 +1230,8 @@ void Qwen4Engine::hc_mix(int T, const TensorView& norm_w, const TensorView& down
         add_streams(g, up, a, b.gate, HCD, HC, kEpiPreGated);
         if (prof_) prof_->add_bytes(group_bytes(g));
         const float scale = 1.0f / static_cast<float>(HC);
+        PreGatedTile pt{b.xn, b.mixed, scale, opt_.fast_math};
+        set_tile_epi(g, &PreGatedTile::run, &pt);
         run_group(g, [&](int, int64_t r0, int64_t r1, int) {
             for (int t = 0; t < T; ++t)
                 kern::hc_pre_gated_range(b.xn + static_cast<size_t>(t) * HCD, b.gate + static_cast<size_t>(t) * HCD,
@@ -950,11 +1243,11 @@ void Qwen4Engine::hc_mix(int T, const TensorView& norm_w, const TensorView& down
 
 void Qwen4Engine::hc_post_coefs(int T, const float* inject) {
     for (int t = 0; t < T; ++t)
-        for (int s = 0; s < HC; ++s) b_->post[t * HC + s] = kern::sigmoid_scalar(inject[t * HC + s]) * 2.0f;
+        for (int s = 0; s < HC; ++s) bv_->post[t * HC + s] = kern::sigmoid_scalar(inject[t * HC + s]) * 2.0f;
 }
 
 void Qwen4Engine::combine_rows(int T, const float* blk, int64_t r0, int64_t r1) {
-    Buffers& b = *b_;
+    Buffers& b = *bv_;
     for (int t = 0; t < T; ++t) {
         float* r = b.res + static_cast<size_t>(t) * HCD;
         kern::hc_post_range(blk + static_cast<size_t>(t) * E, r, b.post + t * HC, r, E, HC, static_cast<int>(r0),
@@ -966,8 +1259,8 @@ void Qwen4Engine::hc_combine(int T, const float* blk, const float* inject) {
     TF_PROF(prof_, hc_misc);
     hc_post_coefs(T, inject);
     par_tokens(T, [&](int t) {
-        float* r = b_->res + static_cast<size_t>(t) * HCD;
-        kern::hc_post_range(blk + static_cast<size_t>(t) * E, r, b_->post + t * HC, r, E, HC, 0, E);
+        float* r = bv_->res + static_cast<size_t>(t) * HCD;
+        kern::hc_post_range(blk + static_cast<size_t>(t) * E, r, bv_->post + t * HC, r, E, HC, 0, E);
     });
 }
 
@@ -976,7 +1269,7 @@ void Qwen4Engine::hc_combine(int T, const float* blk, const float* inject) {
 // ---------------------------------------------------------------------------
 
 void Qwen4Engine::ple_block(int T, const LayerWeights& lw) {
-    Buffers& b = *b_;
+    Buffers& b = *bv_;
     {
         const trunk::Acts a = prepare(b.ple_emb, E, E, T, trunk::act_need(lw.ple_key->type) | trunk::act_need(lw.ple_value->type));
         Group g;
@@ -1033,21 +1326,39 @@ void Qwen4Engine::ple_block(int T, const LayerWeights& lw) {
 // ---------------------------------------------------------------------------
 
 void Qwen4Engine::gdn_layer(int T, int il, bool fuse_combine) {
-    Buffers& b = *b_;
+    gdn_qkv(T, il, nullptr);
+    gdn_rec(T, il, fuse_combine);
+    gdn_out(T, il, fuse_combine, nullptr);
+}
+
+void Qwen4Engine::gdn_qkv(int T, int il, Stage* st) {
+    Buffers& b = *bv_;
+    const LayerWeights& lw = model_.w.layers[static_cast<size_t>(il)];
+    TF_PROF(prof_, gdn_gemv);
+    const trunk::Acts a =
+        prepare(b.mixed, E, E, T, trunk::act_need(lw.attn_qkv_gate->type) | trunk::act_need(lw.ssm_beta_alpha->type));
+    Group local;  // serial path: constructed once, as before WP-3.3 (a Group is ~6 KB: no second reset per call)
+    Group& grp = st ? st->g : local;
+    if (st) grp = Group{};
+    add_matrix(grp, *lw.attn_qkv_gate, a, b.qkvz, QKVZ);
+    add_matrix(grp, *lw.ssm_beta_alpha, a, b.ba, 2 * GDN_HV);
+    if (prof_) prof_->add_bytes(group_bytes(grp));
+    if (st) {  // WP-3.3: device half in flight, host rows done; gdn_qkv_end() joins
+        st->ticket = run_group_begin(grp, [](int, int64_t, int64_t, int) {});
+        return;
+    }
+    run_group(grp);
+}
+
+void Qwen4Engine::gdn_qkv_end(Stage& st) {
+    TF_PROF(prof_, gdn_gemv);
+    run_group_end(st.g, st.ticket, [](int, int64_t, int64_t, int) {});
+}
+
+void Qwen4Engine::gdn_rec(int T, int il, bool fuse_combine) {
+    Buffers& b = *bv_;
     const LayerWeights& lw = model_.w.layers[static_cast<size_t>(il)];
     const int g = cfg::gdn_index(il);
-
-    {
-        TF_PROF(prof_, gdn_gemv);
-        const trunk::Acts a =
-            prepare(b.mixed, E, E, T, trunk::act_need(lw.attn_qkv_gate->type) | trunk::act_need(lw.ssm_beta_alpha->type));
-        Group grp;
-        add_matrix(grp, *lw.attn_qkv_gate, a, b.qkvz, QKVZ);
-        add_matrix(grp, *lw.ssm_beta_alpha, a, b.ba, 2 * GDN_HV);
-        if (prof_) prof_->add_bytes(group_bytes(grp));
-        run_group(grp);
-    }
-
     const bool out_q8k = trunk::act_need(lw.ssm_out->type) == trunk::kNeedQ8K;
     // verify batches (decode_numerics_) always take the batched path: it writes the shadow bank
     const bool decode = T == 1 && out_q8k && !decode_numerics_;
@@ -1104,30 +1415,49 @@ void Qwen4Engine::gdn_layer(int T, int il, bool fuse_combine) {
         TF_PROF(prof_, hc_misc);
         hc_post_coefs(T, b.inj_attn);
     }
-    {
-        TF_PROF(prof_, gdn_gemv);
-        trunk::Acts a;
-        if (decode) {  // gdn_decode already wrote the Q8_K rows of gnorm into the activation store
-            a.T = 1;
-            a.n_total = 1;
-            a.n_in = GDN_INNER;
-            a.src = b.gnorm;
-            a.ld_src = GDN_INNER;
-            a.q8k = {b.act.q8k, static_cast<size_t>(GDN_INNER / QK_K) * sizeof(kern::BlockQ8_K)};
-        } else {
-            a = prepare(b.gnorm, GDN_INNER, GDN_INNER, T, trunk::act_need(lw.ssm_out->type));
-        }
-        Group grp;
-        add_matrix(grp, *lw.ssm_out, a, b.blk, E, fuse_combine ? kEpiCombine : -1);
-        set_epi_rows(grp, fuse_combine ? kEpiCombine : -1, E);
-        if (prof_) prof_->add_bytes(group_bytes(grp));
-        run_group(grp, [&](int, int64_t r0, int64_t r1, int) { combine_rows(T, b.blk, r0, r1); });
+}
+
+void Qwen4Engine::gdn_out(int T, int il, bool fuse_combine, Stage* st) {
+    Buffers& b = *bv_;
+    const LayerWeights& lw = model_.w.layers[static_cast<size_t>(il)];
+    const bool out_q8k = trunk::act_need(lw.ssm_out->type) == trunk::kNeedQ8K;
+    const bool decode = T == 1 && out_q8k && !decode_numerics_;
+    TF_PROF(prof_, gdn_gemv);
+    trunk::Acts a;
+    if (decode) {  // gdn_decode already wrote the Q8_K rows of gnorm into the activation store
+        a.T = 1;
+        a.n_total = 1;
+        a.n_in = GDN_INNER;
+        a.src = b.gnorm;
+        a.ld_src = GDN_INNER;
+        a.q8k = {b.act.q8k, static_cast<size_t>(GDN_INNER / QK_K) * sizeof(kern::BlockQ8_K)};
+    } else {
+        a = prepare(b.gnorm, GDN_INNER, GDN_INNER, T, trunk::act_need(lw.ssm_out->type));
     }
+    Group local;
+    Group& grp = st ? st->g : local;
+    if (st) grp = Group{};
+    add_matrix(grp, *lw.ssm_out, a, b.blk, E, fuse_combine ? kEpiCombine : -1);
+    set_epi_rows(grp, fuse_combine ? kEpiCombine : -1, E);
+    if (prof_) prof_->add_bytes(group_bytes(grp));
+    const auto combine = [&](int, int64_t r0, int64_t r1, int) { combine_rows(T, b.blk, r0, r1); };
+    if (st) {
+        st->T = T;
+        st->ticket = run_group_begin(grp, combine);
+        return;
+    }
+    run_group(grp, combine);
+}
+
+void Qwen4Engine::gdn_out_end(Stage& st) {
+    Buffers& b = *bv_;
+    TF_PROF(prof_, gdn_gemv);
+    run_group_end(st.g, st.ticket, [&](int, int64_t r0, int64_t r1, int) { combine_rows(st.T, b.blk, r0, r1); });
 }
 
 void Qwen4Engine::gdn_core(int T, int g, const LayerWeights& lw, const float* qkv, int64_t ldq, const float* ba_rows,
                            int64_t ldba, float* S_out) {
-    Buffers& b = *b_;
+    Buffers& b = *bv_;
     const float* dt = lw.ssm_dt_bias->as<float>();
     const float* A = lw.ssm_a->as<float>();
     for (int t = 0; t < T; ++t) {
@@ -1244,11 +1574,14 @@ void Qwen4Engine::accept(int n_keep, ProfileStats* prof) {
 // ---------------------------------------------------------------------------
 
 void Qwen4Engine::qsa_layer(int T, int32_t pos0, int il, const OracleHook* hook, bool fuse_combine) {
-    Buffers& b = *b_;
-    const LayerWeights& lw = model_.w.layers[static_cast<size_t>(il)];
-    const int L = cfg::qsa_index(il);
-    char name[64];
+    qsa_proj(T, il, nullptr);
+    qsa_attn(T, pos0, il, hook, fuse_combine);
+    qsa_out(T, il, fuse_combine, nullptr);
+}
 
+void Qwen4Engine::qsa_proj(int T, int il, Stage* st) {
+    Buffers& b = *bv_;
+    const LayerWeights& lw = model_.w.layers[static_cast<size_t>(il)];
     // ---- every projection of the mixed input in one group: indexer k / q, q (+ output gate), k, v
     {
         TF_PROF(prof_, qsa_proj);
@@ -1256,15 +1589,33 @@ void Qwen4Engine::qsa_layer(int T, int32_t pos0, int il, const OracleHook* hook,
         for (const TensorView* t : {lw.idx_k_proj, lw.idx_q_proj, lw.attn_q, lw.attn_k, lw.attn_v})
             need |= trunk::act_need(t->type);
         const trunk::Acts a = prepare(b.mixed, E, E, T, need);
-        Group g;
+        Group local;
+        Group& g = st ? st->g : local;
+        if (st) g = Group{};
         add_matrix(g, *lw.idx_k_proj, a, b.idx_k, IDX_D);
         add_matrix(g, *lw.idx_q_proj, a, b.idx_q, IDX_H * IDX_D);
         add_matrix(g, *lw.attn_q, a, b.qfull, cfg::ATTN_Q_OUT);
         add_matrix(g, *lw.attn_k, a, b.kcur, cfg::ATTN_KV_OUT);
         add_matrix(g, *lw.attn_v, a, b.vcur, cfg::ATTN_KV_OUT);
         if (prof_) prof_->add_bytes(group_bytes(g));
+        if (st) {  // WP-3.3: device half in flight, host rows done; qsa_proj_end() joins
+            st->ticket = run_group_begin(g, [](int, int64_t, int64_t, int) {});
+            return;
+        }
         run_group(g);
     }
+}
+
+void Qwen4Engine::qsa_proj_end(Stage& st) {
+    TF_PROF(prof_, qsa_proj);
+    run_group_end(st.g, st.ticket, [](int, int64_t, int64_t, int) {});
+}
+
+void Qwen4Engine::qsa_attn(int T, int32_t pos0, int il, const OracleHook* hook, bool fuse_combine) {
+    Buffers& b = *bv_;
+    const LayerWeights& lw = model_.w.layers[static_cast<size_t>(il)];
+    const int L = cfg::qsa_index(il);
+    char name[64];
 
     // ---- indexer raw keys -> Q8_0 cache rows (cpy_k of [k_raw | 0])
     const int n_pool = (pos0 + T) / KPOOL;
@@ -1362,6 +1713,11 @@ void Qwen4Engine::qsa_layer(int T, int32_t pos0, int il, const OracleHook* hook,
         TF_PROF(prof_, hc_misc);
         hc_post_coefs(T, b.inj_attn);
     }
+}
+
+void Qwen4Engine::qsa_out(int T, int il, bool fuse_combine, Stage* st) {
+    Buffers& b = *bv_;
+    const LayerWeights& lw = model_.w.layers[static_cast<size_t>(il)];
     // ---- undo the V rotation, sigmoid output gate, wo (+ fused residual combine)
     {
         TF_PROF(prof_, qsa_proj);
@@ -1392,12 +1748,26 @@ void Qwen4Engine::qsa_layer(int T, int32_t pos0, int il, const OracleHook* hook,
             });
             a = prepare(b.kqv, cfg::ATTN_O_IN, cfg::ATTN_O_IN, T, trunk::act_need(lw.attn_output->type));
         }
-        Group g;
+        Group local;
+        Group& g = st ? st->g : local;
+        if (st) g = Group{};
         add_matrix(g, *lw.attn_output, a, b.blk, E, fuse_combine ? kEpiCombine : -1);
         set_epi_rows(g, fuse_combine ? kEpiCombine : -1, E);
         if (prof_) prof_->add_bytes(group_bytes(g));
-        run_group(g, [&](int, int64_t r0, int64_t r1, int) { combine_rows(T, b.blk, r0, r1); });
+        const auto combine = [&](int, int64_t r0, int64_t r1, int) { combine_rows(T, b.blk, r0, r1); };
+        if (st) {
+            st->T = T;
+            st->ticket = run_group_begin(g, combine);
+            return;
+        }
+        run_group(g, combine);
     }
+}
+
+void Qwen4Engine::qsa_out_end(Stage& st) {
+    Buffers& b = *bv_;
+    TF_PROF(prof_, qsa_proj);
+    run_group_end(st.g, st.ticket, [&](int, int64_t r0, int64_t r1, int) { combine_rows(st.T, b.blk, r0, r1); });
 }
 
 // ---------------------------------------------------------------------------
@@ -1413,7 +1783,7 @@ void Qwen4Engine::qsa_layer(int T, int32_t pos0, int il, const OracleHook* hook,
 // a tie straddles the boundary or a score is NaN.
 
 void Qwen4Engine::qsa_index_select(int T, int32_t pos0, int L, int n_pool) {
-    Buffers& b = *b_;
+    Buffers& b = *bv_;
     const int n_pool_pad = kpool_pad(n_pool);
     const int n_top = std::min(n_pool_pad, TOPK_POOLS);
     const float w_idx = 1.0f / std::sqrt(static_cast<float>(IDX_D));
@@ -1541,7 +1911,7 @@ void Qwen4Engine::qsa_index_select(int T, int32_t pos0, int L, int n_pool) {
 // sequence bit for bit.
 
 void Qwen4Engine::qsa_sparse_fa(int T, int L) {
-    Buffers& b = *b_;
+    Buffers& b = *bv_;
     TF_PROF(prof_, qsa_fa);
     const float kq_scale = 1.0f / std::sqrt(static_cast<float>(HD));
     const BlockQ8_0* k0 = state_.k_cell(L, 0);
@@ -1636,7 +2006,12 @@ void Qwen4Engine::qsa_sparse_fa(int T, int L) {
 // ---------------------------------------------------------------------------
 
 void Qwen4Engine::ffn_layer(int T, int il, const OracleHook* hook) {
-    Buffers& b = *b_;
+    ffn_router(T, il, hook);
+    ffn_moe(T, il, hook, nullptr);
+}
+
+void Qwen4Engine::ffn_router(int T, int il, const OracleHook* hook) {
+    Buffers& b = *bv_;
     const LayerWeights& lw = model_.w.layers[static_cast<size_t>(il)];
     char name[64];
 
@@ -1693,58 +2068,65 @@ void Qwen4Engine::ffn_layer(int T, int il, const OracleHook* hook) {
         std::snprintf(name, sizeof(name), "ffn_moe_weights_norm-%d", il);
         emit(hook, name, b.wts, NEU, NEU, T, cur_pos0_);
     }
+}
+
+void Qwen4Engine::ffn_moe(int T, int il, const OracleHook* hook, Stage* st) {
+    Buffers& b = *bv_;
+    const LayerWeights& lw = model_.w.layers[static_cast<size_t>(il)];
 
     // WP-3.2: with the device computing hot experts of a multi-token chunk, the shared-expert down GEMM
-    // runs on the host inside the device window (before the MoE join) instead of after it
+    // runs on the host inside the device window (before the MoE join) instead of after it.
+    // WP-3.3: that window is a ticket: the begin half below submits the hot experts, computes the host
+    // slots and the shared down; ffn_moe_end() joins and runs the weighted sum and the epilogues.
     const bool shexp_overlap = moe_offload_ && T > 1 && !decode_numerics_;
+    if (shexp_overlap) {
+        Stage local;
+        Stage& s = st ? *st : local;
+        if (st) s = Stage{};
+        s.T = T;
+        s.il = il;
+        {
+            TF_PROF(prof_, moe_ptq1);
+            const moe::ExpertSet& es = experts_[static_cast<size_t>(il)];
+            uint8_t* on_dev = moe_on_dev_.data() + slot_off_;
+            float* dev_out = moe_dev_out_.data() + slot_off_ * static_cast<size_t>(E);
+            s.n_dev = accel_->submit_moe_hot_experts(il, T, b.mixed, E, b.sel, on_dev, dev_out);
+            s.ticket = s.n_dev > 0 ? accel_->take_ticket() : 0;
+            // routed experts (moe_ptq1.cpp): the host's slots (misses + host share), expert-grouped
+            moe_->forward_split_host(pool_, es, T, b.mixed, E, b.sel, on_dev, static_cast<int>(slot_off_));
+            // shared-expert down GEMM (b.sact -> b.sdown, host rows, no epilogue) inside the device window
+            const trunk::Acts a = prepare(b.sact, FS, FS, T, trunk::act_need(lw.ffn_down_shexp->type));
+            Group g;
+            add_matrix(g, *lw.ffn_down_shexp, a, b.sdown, E);
+            if (prof_) prof_->add_bytes(group_bytes(g));
+            run_group(g);  // host-only group (the shared expert has no device rows in any map)
+            // every used expert's gate, up and down slices are streamed once per chunk
+            if (prof_) prof_->add_bytes(static_cast<uint64_t>(moe_->last_experts_used()) * moe::kExpertBytes);
+        }
+        if (!st) ffn_moe_end(s, hook);
+        return;
+    }
+
     {
         TF_PROF(prof_, moe_ptq1);
         // routed experts (moe_ptq1.cpp): FWHT-512 + Q8_0 input, Xbyak PTQ1_0 gate/up + SwiGLU,
         // FWHT-512 + Q8_0 activation, down, router-weighted sum -> b.moe. T == 1 is one dispatch;
         // T > 1 decodes every used expert once for all of its tokens.
-        if (shexp_overlap)
-            routed_moe_overlap(T, il);
-        else
-            routed_moe(T, il);
-        // every used expert's gate, up and down slices are streamed once per chunk
+        routed_moe(T, il);
         if (prof_) prof_->add_bytes(static_cast<uint64_t>(moe_->last_experts_used()) * moe::kExpertBytes);
     }
+    char name[64];
     if (hook) {
         std::snprintf(name, sizeof(name), "ffn_moe_out-%d", il);
         emit(hook, name, b.moe, E, E, T, cur_pos0_);
     }
-
     {
         TF_PROF(prof_, hc_misc);
         hc_post_coefs(T, b.inj_ffn);
     }
     // ---- shared-expert down + sigmoid shared gate, fused: blk = moe + down * sigmoid(gate) and the
     //      residual combine of the FFN, per chunk of output rows
-    const auto shexp_out = [&](int64_t r0, int64_t r1) {
-        for (int t = 0; t < T; ++t) {
-            const __m256 gv = _mm256_set1_ps(b.shg[t]);
-            const float* m = b.moe + static_cast<size_t>(t) * E;
-            const float* d = b.sdown + static_cast<size_t>(t) * E;
-            float* o = b.blk + static_cast<size_t>(t) * E;
-            int64_t i = r0;
-            for (; i + 8 <= r1; i += 8)  // sh = d * g; o = m + sh (two roundings)
-                _mm256_storeu_ps(o + i, _mm256_add_ps(_mm256_loadu_ps(m + i), _mm256_mul_ps(_mm256_loadu_ps(d + i), gv)));
-            for (; i < r1; ++i) {
-                const float sh = d[i] * b.shg[t];
-                o[i] = m[i] + sh;
-            }
-        }
-        combine_rows(T, b.blk, r0, r1);
-    };
-    if (shexp_overlap) {
-        // the down rows are final (computed during the device window): same epilogue, element for element
-        TF_PROF(prof_, moe_shexp);
-        for (int t = 0; t < T; ++t) b.shg[t] = kern::sigmoid_scalar(b.sgate[t]);
-        constexpr int64_t kStep = 64;
-        pool_.parallel_for((E + kStep - 1) / kStep, [&](int64_t c0, int64_t c1, int) {
-            for (int64_t c = c0; c < c1; ++c) shexp_out(c * kStep, std::min<int64_t>(E, (c + 1) * kStep));
-        });
-    } else {
+    {
         TF_PROF(prof_, moe_shexp);
         for (int t = 0; t < T; ++t) b.shg[t] = kern::sigmoid_scalar(b.sgate[t]);
         const trunk::Acts a = prepare(b.sact, FS, FS, T, trunk::act_need(lw.ffn_down_shexp->type));
@@ -1752,10 +2134,62 @@ void Qwen4Engine::ffn_layer(int T, int il, const OracleHook* hook) {
         add_matrix(g, *lw.ffn_down_shexp, a, b.sdown, E, kEpiShexpOut);
         set_epi_rows(g, kEpiShexpOut, E);
         if (prof_) prof_->add_bytes(group_bytes(g));
-        run_group(g, [&](int, int64_t r0, int64_t r1, int) { shexp_out(r0, r1); });
+        run_group(g, [&](int, int64_t r0, int64_t r1, int) { shexp_out_rows(T, r0, r1); });
     }
     if (hook) {
         std::snprintf(name, sizeof(name), "ffn_out-%d", il);
+        emit(hook, name, b.blk, E, E, T, cur_pos0_);
+    }
+}
+
+// blk = moe + down * sigmoid(gate) (two roundings) and the FFN's residual combine, rows [r0, r1) of every token
+void Qwen4Engine::shexp_out_rows(int T, int64_t r0, int64_t r1) {
+    Buffers& b = *bv_;
+    for (int t = 0; t < T; ++t) {
+        const __m256 gv = _mm256_set1_ps(b.shg[t]);
+        const float* m = b.moe + static_cast<size_t>(t) * E;
+        const float* d = b.sdown + static_cast<size_t>(t) * E;
+        float* o = b.blk + static_cast<size_t>(t) * E;
+        int64_t i = r0;
+        for (; i + 8 <= r1; i += 8)  // sh = d * g; o = m + sh (two roundings)
+            _mm256_storeu_ps(o + i, _mm256_add_ps(_mm256_loadu_ps(m + i), _mm256_mul_ps(_mm256_loadu_ps(d + i), gv)));
+        for (; i < r1; ++i) {
+            const float sh = d[i] * b.shg[t];
+            o[i] = m[i] + sh;
+        }
+    }
+    combine_rows(T, b.blk, r0, r1);
+}
+
+void Qwen4Engine::ffn_moe_end(Stage& s, const OracleHook* hook) {
+    Buffers& b = *bv_;
+    const int T = s.T;
+    {
+        TF_PROF(prof_, moe_ptq1);
+        if (s.ticket) accel_->wait_ticket(s.ticket);  // device hot experts are in moe_dev_out_ from here on
+        moe_->forward_split_sum(pool_, T, b.wts, moe_on_dev_.data() + slot_off_, moe_dev_out_.data() + slot_off_ * static_cast<size_t>(E),
+                                b.moe, E, static_cast<int>(slot_off_));
+    }
+    char name[64];
+    if (hook) {
+        std::snprintf(name, sizeof(name), "ffn_moe_out-%d", s.il);
+        emit(hook, name, b.moe, E, E, T, cur_pos0_);
+    }
+    {
+        TF_PROF(prof_, hc_misc);
+        hc_post_coefs(T, b.inj_ffn);
+    }
+    {
+        // the down rows are final (computed during the device window): same epilogue, element for element
+        TF_PROF(prof_, moe_shexp);
+        for (int t = 0; t < T; ++t) b.shg[t] = kern::sigmoid_scalar(b.sgate[t]);
+        constexpr int64_t kStep = 64;
+        pool_.parallel_for((E + kStep - 1) / kStep, [&](int64_t c0, int64_t c1, int) {
+            for (int64_t c = c0; c < c1; ++c) shexp_out_rows(T, c * kStep, std::min<int64_t>(E, (c + 1) * kStep));
+        });
+    }
+    if (hook) {
+        std::snprintf(name, sizeof(name), "ffn_out-%d", s.il);
         emit(hook, name, b.blk, E, E, T, cur_pos0_);
     }
 }
@@ -1769,7 +2203,7 @@ void Qwen4Engine::init_moe_offload() {
 }
 
 void Qwen4Engine::routed_moe(int T, int il) {
-    Buffers& b = *b_;
+    Buffers& b = *bv_;
     const moe::ExpertSet& es = experts_[static_cast<size_t>(il)];
     if (!moe_offload_) {
         moe_->forward(pool_, es, T, b.mixed, E, b.sel, b.wts, b.moe, E);
@@ -1778,40 +2212,14 @@ void Qwen4Engine::routed_moe(int T, int il) {
     // WP-3.1: the device starts the resident hot experts of the top-8 BEFORE the host computes the
     // cold misses; the join runs right after the host's last expert, then the router-weighted sum
     // (router order, host and device slots mixed) is bit-identical to the host-only path.
-    const int n_dev = accel_->submit_moe_hot_experts(il, T, b.mixed, E, b.sel, moe_on_dev_.data(), moe_dev_out_.data());
+    uint8_t* on_dev = moe_on_dev_.data() + slot_off_;
+    float* dev_out = moe_dev_out_.data() + slot_off_ * static_cast<size_t>(E);
+    const int n_dev = accel_->submit_moe_hot_experts(il, T, b.mixed, E, b.sel, on_dev, dev_out);
     struct Join {
         accel::AcceleratorBackend* be;
         static void run(void* u) { static_cast<Join*>(u)->be->wait_moe_hot_experts(); }
     } join{accel_};
-    moe_->forward_split(pool_, es, T, b.mixed, E, b.sel, b.wts, moe_on_dev_.data(), n_dev > 0 ? &Join::run : nullptr,
-                        &join, moe_dev_out_.data(), b.moe, E);
-}
-
-// WP-3.2 (ADR 0007 prefill overlap): routed_moe() whose join first computes the shared-expert down GEMM
-// (b.sact -> b.sdown, host rows; no epilogue) while the device still runs the chunk's hot experts. Same
-// arithmetic as the fused path in ffn_layer (the epilogue runs afterwards over the whole row range).
-void Qwen4Engine::routed_moe_overlap(int T, int il) {
-    Buffers& b = *b_;
-    const LayerWeights& lw = model_.w.layers[static_cast<size_t>(il)];
-    const moe::ExpertSet& es = experts_[static_cast<size_t>(il)];
-    const int n_dev = accel_->submit_moe_hot_experts(il, T, b.mixed, E, b.sel, moe_on_dev_.data(), moe_dev_out_.data());
-    struct Join {
-        Qwen4Engine* eng;
-        const LayerWeights* lw;
-        int T;
-        int n_dev;
-        static void run(void* u) {
-            Join& j = *static_cast<Join*>(u);
-            Buffers& bb = *j.eng->b_;
-            const trunk::Acts a = j.eng->prepare(bb.sact, FS, FS, j.T, trunk::act_need(j.lw->ffn_down_shexp->type));
-            Group g;
-            j.eng->add_matrix(g, *j.lw->ffn_down_shexp, a, bb.sdown, E);
-            if (j.eng->prof_) j.eng->prof_->add_bytes(j.eng->group_bytes(g));
-            j.eng->run_group(g);  // host-only group (the shared expert has no device rows in any map)
-            if (j.n_dev > 0) j.eng->accel_->wait_moe_hot_experts();
-        }
-    } join{this, &lw, T, n_dev};
-    moe_->forward_split(pool_, es, T, b.mixed, E, b.sel, b.wts, moe_on_dev_.data(), &Join::run, &join, moe_dev_out_.data(), b.moe, E);
+    moe_->forward_split(pool_, es, T, b.mixed, E, b.sel, b.wts, on_dev, n_dev > 0 ? &Join::run : nullptr, &join, dev_out, b.moe, E);
 }
 
 // ---------------------------------------------------------------------------
@@ -1854,6 +2262,8 @@ void Qwen4Engine::output_head(const float* res_rows, int n_rows, float* logits) 
         add_streams(g, *W.output_hc_up, a, b.hgate, HCD, HC, kEpiPreGated);
         if (prof_) prof_->add_bytes(group_bytes(g));
         const float scale = 1.0f / static_cast<float>(HC);
+        PreGatedTile pt{b.hxn, b.hres_norm, scale, opt_.fast_math};
+        set_tile_epi(g, &PreGatedTile::run, &pt);
         run_group(g, [&](int, int64_t r0, int64_t r1, int) {
             for (int r = 0; r < n_rows; ++r)
                 kern::hc_pre_gated_range(b.hxn + static_cast<size_t>(r) * HCD, b.hgate + static_cast<size_t>(r) * HCD,

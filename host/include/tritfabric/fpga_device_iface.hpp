@@ -111,6 +111,20 @@ public:
     }
     // Blocks until every device slot of the last submit_moe_hot_experts() is in slot_out.
     virtual void wait_moe_hot_experts() {}
+
+    // ---- WP-3.3 outstanding device groups (deep Host || FPGA pipeline) ---------------------------
+    // Right after submit() (+ kick()) or submit_moe_hot_experts(), take_ticket() detaches that batch: later
+    // submits no longer join it, so several batches can be in flight (the device runs them in submission order).
+    // wait_ticket(t) blocks until the outputs of ticket t and of every older ticket are in host memory. Tickets
+    // are > 0; take_ticket() returns 0 when nothing is pending (wait_ticket(0) is a no-op). Without ticket support
+    // take_ticket() simply joins the batch (synchronous behaviour, same results).
+    virtual bool supports_tickets() const noexcept { return false; }
+    virtual uint64_t take_ticket() {
+        wait();
+        wait_moe_hot_experts();
+        return 0;
+    }
+    virtual void wait_ticket(uint64_t ticket) { (void)ticket; }
 };
 
 // Default backend: the host owns every row; submit / wait are never called by the engine.

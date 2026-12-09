@@ -558,6 +558,7 @@ int main(int argc, char** argv) {
             const double tf = now_ms();
             const std::filesystem::path hot =
                 opt.fpga.hotness.empty() ? fpga::default_hotness_path(TRITFABRIC_ORACLE_ROOT) : opt.fpga.hotness;
+            opt.fpga.fast_math = opt.fast_math;  // selects the measured prefill-map defaults of this numerics mode
             fsess = std::make_unique<fpga::FpgaSession>(opt.fpga, model, opt.model, hot, opt.threads);
             g_fpga = fsess.get();
             std::printf("fpga: ready in %.0f ms: %s\n", now_ms() - tf, fsess->describe().c_str());

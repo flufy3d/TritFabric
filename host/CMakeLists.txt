@@ -341,6 +341,11 @@ set_tests_properties(fpga1768_images_split PROPERTIES TIMEOUT 3600 LABELS long D
 add_test(NAME fpga1768_phase_switch
     COMMAND test_fpga1768_backend --model "${TRITFABRIC_MODEL_GGUF}" --skip-golden --phase-only --n-gen 16)
 set_tests_properties(fpga1768_phase_switch PROPERTIES TIMEOUT 3600 DEPENDS fpga_export_golden)
+# WP-3.3: interleaved micro-batch prefill (Host || FPGA pipeline) on a mixed-split prefill map, mock M3 numerics:
+# micro-batched == serial == host-only for every logits row, a 500-token multi-chunk prompt and greedy decode
+add_test(NAME fpga1768_microbatch
+    COMMAND test_fpga1768_backend --model "${TRITFABRIC_MODEL_GGUF}" --skip-golden --mb-only --n-gen 8)
+set_tests_properties(fpga1768_microbatch PROPERTIES TIMEOUT 3600)
 
 # WP-0.2b / WP-0.3 oracle + expert-hotness extraction tool (links the external llama.cpp oracle build)
 if (TRITFABRIC_BUILD_ORACLE_TOOLS)

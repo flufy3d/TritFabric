@@ -29,7 +29,7 @@
 // in a COFF object (.loop.obj) for `llvm-objdump -d` -> `llvm-mca -mcpu=haswell`.
 //
 // Usage: test_trunk_xbyak [--model PATH] [--no-model] [--bench] [--sweep] [--reps 5] [--threads 6]
-//                         [--dump-code DIR]
+//                         [--dump-code DIR] [--bench-hc [--hc-T 512]]
 #if defined(__clang__)
 #pragma clang fp contract(off)  // reference sequences below must round like the engine (mul, then add)
 #endif
@@ -78,6 +78,8 @@ struct Options {
     int reps = 5;
     int threads = 6;
     std::string dump_dir;
+    bool bench_hc = false;  // WP-3.3: only the prefill hc_gemv benchmark (no parity run)
+    int hc_T = 512;
 };
 
 struct Rng {
@@ -1385,6 +1387,139 @@ void bench_prefill_trunk(const Qwen4Weights& W, ThreadPool& pool, int reps) {
     }
 }
 
+// WP-3.3: the prefill hc_gemv bucket of ONE hc_mix (T tokens, real layer-0 weights, the engine's exact call
+// sequence): BF16 activation prep of xn (8192 wide, lazy on the WP-3.3 kernels), the down_inject GEMM (260 x 8192),
+// prep of lo, the up GEMM (4 streams x 2048 x 256) alone and with the hc_pre_gated epilogue (Exact UCRT expf /
+// fast-math v_expf; fused per chunk on the legacy kernels, per 6-token tile on the WP-3.3 kernels, as in the engine),
+// plus the epilogue as a separate pass. Variants run round-robin per rep; medians. Every variant's lo_inj and mixed
+// (Exact and fast-math) are compared bit for bit with the legacy kernels. "ms/tok" = 80 hc_mix calls per token.
+void bench_hc_prefill(const Qwen4Weights& W, ThreadPool& pool, int reps, int T) {
+    constexpr int E = cfg::N_EMBD, HC = cfg::HC_MULT, HCD = cfg::HC_DIM, LR = cfg::HC_LOW_RANK, INJ = cfg::HC_INJECT;
+    std::printf("\n[bench] prefill hc_gemv pieces of one hc_mix (T = %d, real layer-0 weights, %d threads), median of %d\n", T,
+                pool.n_threads(), reps);
+    const LayerWeights& l = W.layers[0];
+    Store s(T, HCD);
+    const size_t nx = static_cast<size_t>(T) * HCD, ni = static_cast<size_t>(T) * INJ, nm = static_cast<size_t>(T) * E;
+    ABuf<float> xn(nx), lo_inj(ni), lo(static_cast<size_t>(T) * LR), gate(nx), mixed(nm), ref_inj(ni), ref_mx[2] = {ABuf<float>(nm), ABuf<float>(nm)};
+    Rng rng(17);
+    for (size_t i = 0; i < xn.n; ++i) xn[i] = rng.gauss();
+    for (size_t i = 0; i < lo.n; ++i) lo[i] = 0.5f * rng.gauss();
+    const kern::WeightRef wd = kern::weight_ref(*l.hc_attn_down_inject);
+    const kern::WeightRef wu = kern::weight_ref(*l.hc_attn_up);
+    const double macs_d = static_cast<double>(T) * wd.n_in * wd.n_out, macs_u = static_cast<double>(T) * wu.n_in * wu.n_out;
+    const tj::Options base = tj::options();
+    struct Var {
+        const char* name;
+        int prefill_gemm, kc, group, unroll;
+    };
+    const Var vars[] = {{"legacy tinyBLAS 4x3", 0, 512, 1, 0},
+                        {"WP-3.3 2x6 g2 unroll 4", 1, 512, 2, 4},
+                        {"WP-3.3 2x6 g2 unroll 8", 1, 512, 2, 8},
+                        {"WP-3.3 2x6 g2 unroll 32 (straight)", 1, 512, 2, 32}};
+    constexpr int NV = static_cast<int>(sizeof(vars) / sizeof(vars[0]));
+    enum Piece { kPrepX, kDown, kPrepLo, kUpNoEpi, kUpExact, kUpFast, kEpiExact, kEpiFast, kPieces };
+    std::vector<double> t[NV][kPieces];
+    bool same[NV] = {};
+    const float scale = 1.0f / static_cast<float>(HC);
+    struct Tile {  // == the engine's PreGatedTile
+        const float* xn;
+        float* mixed;
+        float scale;
+        bool fast;
+        static void run(void* ctx, int64_t r0, int64_t r1, int t0, int t1, const float* tile, int64_t ld) {
+            const Tile& p = *static_cast<const Tile*>(ctx);
+            for (int tt = t0; tt < t1; ++tt)
+                kern::hc_pre_gated_strided(p.xn + static_cast<size_t>(tt) * HCD + r0, E, tile + static_cast<int64_t>(tt - t0) * ld,
+                                           r1 - r0, p.mixed + static_cast<size_t>(tt) * E + r0, static_cast<int>(r1 - r0), HC,
+                                           p.scale, p.fast);
+        }
+    };
+    for (int r = 0; r < reps + 1; ++r) {
+        for (int v = 0; v < NV; ++v) {
+            tj::Options o = base;
+            o.prefill_gemm = vars[v].prefill_gemm;
+            o.tb_kc = vars[v].kc;
+            o.tb_group = vars[v].group;
+            o.tb_unroll = vars[v].unroll;
+            tj::set_options(o);
+            double ms[kPieces];
+            int64_t q0 = qpc_now();
+            const trunk::Acts ax = trunk::prepare(&pool, xn.p, HCD, HCD, T, T, 0, trunk::kNeedBF16Lazy, s.st);
+            ms[kPrepX] = qpc_to_ms(qpc_now() - q0);
+            trunk::Job jd = trunk::make_job(wd, &ax, lo_inj.p, INJ);
+            q0 = qpc_now();
+            trunk::run(pool, &jd, 1);
+            ms[kDown] = qpc_to_ms(qpc_now() - q0);
+            q0 = qpc_now();
+            const trunk::Acts al = trunk::prepare(&pool, lo.p, LR, LR, T, T, 0, trunk::kNeedBF16Lazy, s.st);
+            ms[kPrepLo] = qpc_to_ms(qpc_now() - q0);
+            auto up_job = [&] {
+                const int64_t per = wu.n_out / HC;
+                trunk::Job j = trunk::make_job(wu, &al, gate.p, HCD, 0, per);
+                j.n_sub = HC;
+                for (int sidx = 0; sidx < HC; ++sidx)
+                    j.sub[sidx] = {static_cast<const uint8_t*>(wu.data) + static_cast<size_t>(sidx * per) * wu.row_bytes,
+                                   gate.p + sidx * per};
+                j.epi_tag = 0;
+                return j;
+            };
+            for (int fm = -1; fm <= 1; ++fm) {  // -1: no epilogue, 0: Exact, 1: fast-math
+                trunk::Job ju = up_job();
+                Tile tile{xn.p, mixed.p, scale, fm == 1};
+                if (fm < 0) {
+                    ju.epi_tag = -1;
+                } else {
+                    ju.tile_epi = &Tile::run;  // ignored by the legacy kernels (per-chunk epilogue below)
+                    ju.tile_ctx = &tile;
+                }
+                q0 = qpc_now();
+                trunk::run(pool, &ju, 1, [&](int, int64_t r0, int64_t r1, int) {
+                    for (int tt = 0; tt < T; ++tt)
+                        kern::hc_pre_gated_range(xn.p + static_cast<size_t>(tt) * HCD, gate.p + static_cast<size_t>(tt) * HCD,
+                                                 mixed.p + static_cast<size_t>(tt) * E, E, HC, scale, static_cast<int>(r0),
+                                                 static_cast<int>(r1), fm == 1);
+                });
+                ms[fm < 0 ? kUpNoEpi : fm == 0 ? kUpExact : kUpFast] = qpc_to_ms(qpc_now() - q0);
+                if (r == 0 && fm >= 0) {  // mixed of every variant == the legacy kernels' (Exact, fast-math)
+                    if (v == 0) std::memcpy(ref_mx[fm].p, mixed.p, nm * sizeof(float));
+                    same[v] = (fm == 0 || same[v]) && std::memcmp(ref_mx[fm].p, mixed.p, nm * sizeof(float)) == 0;
+                }
+            }
+            for (int fm = 0; fm <= 1; ++fm) {
+                // (separate pass over the gate matrix written by the no-epilogue run above)
+                q0 = qpc_now();
+                pool.parallel_for(T, [&](int64_t bb, int64_t e, int) {
+                    for (int64_t tt = bb; tt < e; ++tt)
+                        kern::hc_pre_gated_range(xn.p + static_cast<size_t>(tt) * HCD, gate.p + static_cast<size_t>(tt) * HCD,
+                                                 mixed.p + static_cast<size_t>(tt) * E, E, HC, scale, 0, E, fm == 1);
+                });
+                ms[fm == 0 ? kEpiExact : kEpiFast] = qpc_to_ms(qpc_now() - q0);
+            }
+            if (r == 0) {
+                if (v == 0) std::memcpy(ref_inj.p, lo_inj.p, ni * sizeof(float));
+                same[v] = same[v] && std::memcmp(ref_inj.p, lo_inj.p, ni * sizeof(float)) == 0;
+            } else {
+                for (int p = 0; p < kPieces; ++p) t[v][p].push_back(ms[p]);
+            }
+        }
+    }
+    tj::set_options(base);
+    const double tok = 80.0 / T;  // ms per call -> ms per token of the 80 hc_mix calls
+    for (int v = 0; v < NV; ++v) {
+        const double d = median(t[v][kDown]), u = median(t[v][kUpNoEpi]);
+        const double px = median(t[v][kPrepX]), pl = median(t[v][kPrepLo]);
+        const double ue = median(t[v][kUpExact]), uf = median(t[v][kUpFast]);
+        std::printf("  %-24s %s\n", vars[v].name, same[v] ? "(lo_inj, mixed Exact / fast == legacy, bit-exact)" : "OUTPUT MISMATCH vs legacy");
+        std::printf("    prep xn %6.3f  down_inject %7.3f ms (%6.1f GMAC/s)  prep lo %6.3f  up %7.3f ms (%6.1f GMAC/s)\n", px, d,
+                    macs_d / (d * 1e6), pl, u, macs_u / (u * 1e6));
+        std::printf("    up + epilogue: Exact %7.3f  fast-math %7.3f ms   epilogue as a separate pass: Exact %6.3f  fast-math %6.3f ms\n",
+                    ue, uf, median(t[v][kEpiExact]), median(t[v][kEpiFast]));
+        std::printf("    => hc_gemv per token (80 hc_mix): Exact %.3f ms/tok, fast-math %.3f ms/tok  (GEMMs alone %.3f)\n",
+                    (px + d + pl + ue) * tok, (px + d + pl + uf) * tok, (d + u) * tok);
+        if (!same[v]) g_all_ok = false;
+    }
+}
+
 // Batched (prefill, T = 512) GDN token mixer of one layer, phase by phase (engine T > 1 path).
 void bench_gdn_prefill(ThreadPool& pool, int reps) {
     constexpr int T = 512, HV = cfg::GDN_V_HEADS, HK = cfg::GDN_K_HEADS, D = cfg::GDN_STATE, QK = cfg::GDN_QK_DIM;
@@ -1579,10 +1714,14 @@ bool parse_args(int argc, char** argv, Options& o) {
             o.threads = std::atoi(v);
         else if (a == "--dump-code" && (v = next()))
             o.dump_dir = v;
+        else if (a == "--bench-hc")
+            o.bench_hc = true;
+        else if (a == "--hc-T" && (v = next()))
+            o.hc_T = std::atoi(v);
         else
             return false;
     }
-    return o.reps > 0 && o.threads > 0;
+    return o.reps > 0 && o.threads > 0 && o.hc_T > 0;
 }
 
 }  // namespace
@@ -1592,13 +1731,20 @@ int main(int argc, char** argv) {
     if (!parse_args(argc, argv, opt)) {
         std::fprintf(stderr,
                      "usage: test_trunk_xbyak [--model PATH] [--no-model] [--bench] [--sweep] [--reps 5] [--threads 6]"
-                     " [--dump-code DIR]\n");
+                     " [--dump-code DIR] [--bench-hc [--hc-T 512]]\n");
         return 2;
     }
     std::setvbuf(stdout, nullptr, _IOLBF, 1 << 16);
     try {
         if (!opt.dump_dir.empty()) dump_code(opt.dump_dir);
         ThreadPool pool(ThreadPoolOptions{opt.threads, 2000, true});
+        if (opt.bench_hc) {  // WP-3.3 prefill hc_gemv benchmark only
+            if (!SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS)) std::fprintf(stderr, "warning: SetPriorityClass failed\n");
+            Qwen4Model m(opt.model);
+            bench_hc_prefill(m.w, pool, opt.reps, opt.hc_T);
+            std::printf("%s\n", g_all_ok ? "BENCH HC OK" : "BENCH HC FAILED");
+            return g_all_ok ? 0 : 1;
+        }
         Store store(64, 16384);
         bool ok = parity_acts();
         ok = parity_synthetic(store) && ok;

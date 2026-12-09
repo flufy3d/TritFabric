@@ -78,6 +78,13 @@ public:
     void forward_split(ThreadPool& pool, const ExpertSet& w, int T, const float* x, int64_t ldx, const int32_t* sel,
                        const float* wts, const uint8_t* on_dev, void (*join)(void*), void* join_user,
                        const float* dev_out, float* out, int64_t ldo);
+    // WP-3.3: forward_split in two halves around the device window. _host computes the host slots of T tokens into
+    // the slot range [slot_base, slot_base + T * kTopK) of an internal buffer (two micro-batches keep disjoint
+    // ranges); _sum runs the router-weighted sum over host and device slots afterwards (same slot_base).
+    void forward_split_host(ThreadPool& pool, const ExpertSet& w, int T, const float* x, int64_t ldx, const int32_t* sel,
+                            const uint8_t* on_dev, int slot_base);
+    void forward_split_sum(ThreadPool& pool, int T, const float* wts, const uint8_t* on_dev, const float* dev_out, float* out,
+                           int64_t ldo, int slot_base);
 
     // Number of distinct experts used by the last forward (for byte accounting).
     int last_experts_used() const { return last_used_; }

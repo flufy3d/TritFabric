@@ -35,6 +35,7 @@
 #include <vector>
 
 #include "tritfabric/engine.hpp"
+#include "tritfabric/xbyak_trunk.hpp"
 #include "tritfabric/fpga_session.hpp"
 #include "tritfabric/json_lite.hpp"
 #include "tritfabric/profiler.hpp"
@@ -85,6 +86,11 @@ struct Options {
     bool ppl = false;               // WP-3.1b teacher-forced quality evaluation over the prompt
     int ppl_max = 0;                // evaluate at most this many prompt tokens (0 = all)
     std::string ppl_out, ppl_ref;
+    int prefill_mb = 0;       // WP-3.3: 0 auto / 1 off / 2 on (EngineOptions::prefill_mb)
+    int prefill_mb_min = 128;
+    int prefill_gemm = -1;    // WP-3.3 xjit::trunk::Options (-1 = default)
+    int tb_group = -1;
+    int tb_kc = -1;
     fpga::FpgaCliOptions fpga;
 };
 
@@ -106,6 +112,7 @@ void usage() {
                  "                  [--spec-ngram [K=3]] [--spec-fixed] [--snapshot-save <path>] [--snapshot-load <path>]\n"
                  "                  [--profile] [--qsa-overlap] [--no-for32] [--fast-math] [--special] [--no-stop] [--priority high|normal] [--quiet]\n"
                  "                  [--trace-out <file>] [--trace-ref <file>] [--prefault-experts] [--fpga | --fpga-mock | --fpga-mock-dsp ...]\n"
+                 "                  [--prefill-mb 0|1|2] [--prefill-mb-min N] [--prefill-gemm 0|1] [--tb-group N] [--tb-kc N]\n"
                  "  --tokens-file: a JSON array of token ids, or an object with \"prompt_tokens\" (oracle manifest)\n"
                  "  --spec-ngram:  zero-memory prompt/suffix n-gram drafts, K per B = K + 1 verify batch (output\n"
                  "                 identical to B = 1); k <= K is chosen per step from measured verify cost and\n"
@@ -120,7 +127,13 @@ void usage() {
                  "  --ppl [--ppl-max N] [--ppl-out <file>] [--ppl-ref <file>]: teacher-forced evaluation of the prompt instead of\n"
                  "                 generation (chunks of --chunk with every logits row): per position the NLL of the next prompt\n"
                  "                 token and the argmax; --ppl-ref pairs the positions with another run (mean dNLL +- 95%% CI,\n"
-                 "                 argmax agreement)\n");
+                 "                 argmax agreement)\n"
+                 "  --prefill-mb:  WP-3.3 interleaved micro-batch prefill (Host || FPGA): 0 = auto (on with a device backend\n"
+                 "                 whose map keeps the HC / router / shared-expert stages host-only, i.e. the ADR 0007 prefill\n"
+                 "                 map), 1 = off (serial layer order), 2 = on with any device backend; chunks of at least\n"
+                 "                 --prefill-mb-min tokens (128) run layers 0..38 as two interleaved micro-batches (bit-identical)\n"
+                 "  --prefill-gemm 0|1, --tb-group N, --tb-kc N: WP-3.3 batched BF16 / F32 GEMM kernels (1 = 2 x 6 tiles,\n"
+                 "                 default; 0 = WP-1.3c 4 x 3), token tiles per weight pass (2) and k block (512); same results\n");
     std::fprintf(stderr, "%s", fpga::fpga_options_usage());
 }
 
@@ -174,6 +187,11 @@ bool parse_args(int argc, char** argv, Options& o) {
         else if (a == "--ppl-max" && (v = next())) { if (!parse_int(v, o.ppl_max)) return false; }
         else if (a == "--ppl-out" && (v = next())) o.ppl_out = v;
         else if (a == "--ppl-ref" && (v = next())) o.ppl_ref = v;
+        else if (a == "--prefill-mb" && (v = next())) { if (!parse_int(v, o.prefill_mb) || o.prefill_mb < 0 || o.prefill_mb > 2) return false; }
+        else if (a == "--prefill-mb-min" && (v = next())) { if (!parse_int(v, o.prefill_mb_min)) return false; }
+        else if (a == "--prefill-gemm" && (v = next())) { if (!parse_int(v, o.prefill_gemm)) return false; }
+        else if (a == "--tb-group" && (v = next())) { if (!parse_int(v, o.tb_group)) return false; }
+        else if (a == "--tb-kc" && (v = next())) { if (!parse_int(v, o.tb_kc)) return false; }
         else if (a == "-h" || a == "--help") return false;
         else {
             std::fprintf(stderr, "unknown or incomplete argument: %s\n", a.c_str());
@@ -415,15 +433,26 @@ int run(const Options& o) {
     if (o.fpga.active()) {
         const double tf = now_ms();
         const fs::path hot = o.fpga.hotness.empty() ? fpga::default_hotness_path(TRITFABRIC_ORACLE_ROOT) : o.fpga.hotness;
-        fsess = std::make_unique<fpga::FpgaSession>(o.fpga, model, model_path, hot, std::max(o.threads, o.threads_prefill));
+        fpga::FpgaCliOptions fo = o.fpga;
+        fo.fast_math = o.fast_math;  // selects the measured prefill-map defaults of this numerics mode
+        fsess = std::make_unique<fpga::FpgaSession>(fo, model, model_path, hot, std::max(o.threads, o.threads_prefill));
         std::printf("[tritfabric] FPGA ready in %.0f ms: %s\n", now_ms() - tf, fsess->describe().c_str());
         std::fflush(stdout);
     }
     const double clk = fsess ? fsess->clk_hz() : 0.0;
 
+    if (o.prefill_gemm >= 0 || o.tb_group > 0 || o.tb_kc > 0) {  // WP-3.3 kernel options (before any kernel runs)
+        xjit::trunk::Options to = xjit::trunk::options();
+        if (o.prefill_gemm >= 0) to.prefill_gemm = o.prefill_gemm;
+        if (o.tb_group > 0) to.tb_group = o.tb_group;
+        if (o.tb_kc > 0) to.tb_kc = o.tb_kc;
+        xjit::trunk::set_options(to);
+    }
     EngineOptions eo;
     eo.max_ctx = o.n_ctx;
     eo.max_chunk = o.chunk;
+    eo.prefill_mb = o.prefill_mb;
+    eo.prefill_mb_min = o.prefill_mb_min;
     eo.max_logit_rows = o.ppl ? o.chunk : 1;
     eo.max_verify = o.spec_k > 0 ? o.spec_k + 1 : 0;
     eo.n_threads = std::max(o.threads, o.threads_prefill);
@@ -509,6 +538,9 @@ int run(const Options& o) {
                     "forward %.1f ms (%.2f tok/s), total %.1f ms\n",
                     n, n - 1, o.chunk, mean, std::exp(mean), 100.0 * static_cast<double>(hit) / static_cast<double>(n - 1), fwd_ms,
                     1000.0 * static_cast<double>(n) / fwd_ms, total_ms);
+        if (eng.mb_chunks() > 0)
+            std::printf("[tritfabric] WP-3.3 interleaved micro-batches: %llu of the ppl chunks (u0 / u1 Host || FPGA pipeline)\n",
+                        static_cast<unsigned long long>(eng.mb_chunks()));
         if (fsess) {
             fsess->backend().set_profile(nullptr);
             const fpga::FpgaWindow w1 = fsess->window();
@@ -595,6 +627,9 @@ int run(const Options& o) {
         std::printf("[tritfabric] prefill: %zu tokens in %.1f ms = %.2f tok/s (%.2f GB/token touched on the host)\n", prompt.size(),
                     prefill_ms, 1000.0 * static_cast<double>(prompt.size()) / prefill_ms,
                     static_cast<double>(pprof.total_bytes()) / 1e9 / static_cast<double>(prompt.size()));
+        if (eng.mb_chunks() > 0)
+            std::printf("[tritfabric] WP-3.3 interleaved micro-batches: %llu of the prefill chunks (u0 / u1 Host || FPGA pipeline)\n",
+                        static_cast<unsigned long long>(eng.mb_chunks()));
         std::fflush(stdout);
         if (fsess) {
             fsess->backend().set_profile(nullptr);

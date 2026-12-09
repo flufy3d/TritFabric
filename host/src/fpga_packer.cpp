@@ -467,7 +467,7 @@ SplitClass split_class_of(const std::string& n, GgmlType t, bool lm_head) {
 bool SplitConfig::is_default() const {
     for (double f : frac)
         if (f != 0.5) return false;
-    return true;
+    return out_frac < 0.0;
 }
 
 std::string SplitConfig::describe() const {
@@ -475,6 +475,10 @@ std::string SplitConfig::describe() const {
     char b[48];
     for (int i = 0; i < kNumSplitClasses; ++i) {
         std::snprintf(b, sizeof(b), "%s%s=%.3f", i ? " " : "", split_class_name(static_cast<SplitClass>(i)), frac[i]);
+        s += b;
+    }
+    if (out_frac >= 0.0) {
+        std::snprintf(b, sizeof(b), " out=%.3f", out_frac);
         s += b;
     }
     return s;
@@ -723,7 +727,10 @@ DdrMap plan_ddr_map(const Qwen4Weights& w, const HotnessData& hot, const PlanOpt
         const std::string nm(t->name);
         const int64_t M = t->n_dims >= 2 ? t->ne[1] : 1;
         const PackFmt f = fmt_of(t->type, opt.bf16_fmt, nm);
-        const double frac = opt.split[split_class_of(nm, t->type, kind == RegionKind::LmHead)];
+        double frac = opt.split[split_class_of(nm, t->type, kind == RegionKind::LmHead)];
+        if (opt.split.out_frac >= 0.0 && (t->type == GgmlType::Q4_K || t->type == GgmlType::Q6_K) &&
+            (nm.find("ssm_out.weight") != std::string::npos || nm.find("attn_output.weight") != std::string::npos))
+            frac = opt.split.out_frac;  // WP-3.3 per-role prefill share
         Entry e{kind, t, layer, false, {}, {}, {}};
         if (frac == 0.5) {
             e.split = device_split(M);  // frozen WP-2.1 split
@@ -860,11 +867,12 @@ void place_experts(DdrMap& m, const HotnessData& hot, uint32_t expert_base, uint
 
 }  // namespace
 
-SplitConfig prefill_split(double q4k, double q6k) {
+SplitConfig prefill_split(double q4k, double q6k, double out) {
     SplitConfig s;
     for (double& f : s.frac) f = 0.0;
     s[SplitClass::Q4K] = q4k;
     s[SplitClass::Q6K] = q6k;
+    s.out_frac = out >= 0.0 ? out : -1.0;
     return s;
 }
 
@@ -972,6 +980,7 @@ void write_ddr_map_json(const DdrMap& m, const HotnessData& hot, const std::file
     std::fprintf(f, "\"split\":{\"default_50_50\":%s", m.split.is_default() ? "true" : "false");
     for (int i = 0; i < kNumSplitClasses; ++i)
         std::fprintf(f, ",\"%s\":%.6f", split_class_name(static_cast<SplitClass>(i)), m.split.frac[i]);
+    if (m.split.out_frac >= 0.0) std::fprintf(f, ",\"out\":%.6f", m.split.out_frac);
     std::fprintf(f, "},\"bf16_fmt\":\"%s\",\n", pack_fmt_name(m.bf16_fmt));
     std::fprintf(f,
                  "\"geometry\":{\"channels\":2,\"word_bytes\":%u,\"words_per_ch\":%u,\"bytes_per_ch\":%llu,\"bytes_total\":%llu,"

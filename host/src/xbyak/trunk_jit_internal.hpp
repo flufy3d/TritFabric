@@ -42,6 +42,17 @@ std::unique_ptr<JitBase> make_gemm_fp(int n_in, bool bf16, int toks);  // 4 rows
 std::unique_ptr<JitBase> make_gemm_fp_kblock(int row_elems, int k_elems, bool bf16, int toks);
 inline constexpr int kFpKBlock = 1024;  // k-block of wide BF16 / F32 rows in batched GEMMs
 
+// ---- WP-3.3 tinyBLAS-order 2-row x toks-token BF16 / F32 GEMM (bf16_jit.cpp) ----
+// void fn(const uint8_t* w, const float* act, float* y, int64_t n_pairs, float* acc, int64_t ldy_bytes)
+// modes: kTbFull = zero accumulators -> k block -> hsum -> y; kTbFirst = zero -> acc; kTbMid = acc -> acc;
+// kTbLast = acc -> hsum -> y (k-blocked rows: every lane's FMA chain continues exactly through `acc`)
+enum TbMode : int { kTbFull = 0, kTbFirst = 1, kTbMid = 2, kTbLast = 3 };
+inline constexpr int kTbToks = 6;  // tokens per register tile (2 rows x 6 tokens = 12 accumulators)
+using GemmTbFn = void (*)(const uint8_t*, const float*, float*, int64_t, float*, int64_t);
+// rb: weight row stride (bytes), as: activation token stride (bytes), ksteps: 8-element k steps per call
+// unroll: k steps per loop iteration (a divisor of ksteps; == ksteps: straight-line code)
+std::unique_ptr<JitBase> make_gemm_tb(bool bf16, int rb, int as, int ksteps, int toks, int mode, int unroll);
+
 // ---- generators (q4k_q6k_jit.cpp) ----
 std::unique_ptr<JitBase> make_gemv_q4k(int nb, const Options& o);      // 4-row tiles, repack gemv order
 std::unique_ptr<JitBase> make_gemv_q6k(int nb, const Options& o);      // 4-row tiles, vec_dot_q6_K

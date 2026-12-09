@@ -65,7 +65,10 @@ struct ActStore {
 size_t act_store_q8k_bytes(int max_tokens, int64_t max_n_in);
 size_t act_store_bf16_floats(int max_tokens, int64_t max_n_in);
 
-enum ActNeed : unsigned { kNeedQ8K = 1u, kNeedBF16 = 2u, kNeedF32 = 4u };
+// kNeedBF16Lazy (WP-3.3): BF16 weights of an n_total >= 2 group whose tinyBLAS kernels (gemm_fp_tb) round the
+// f32 input to bf16 while packing their activation panels: the bf16 view stays empty (data == nullptr) and no
+// T x n_in pass is spent on it. Falls back to kNeedBF16 when that path is unavailable (n_total == 1, legacy kernels).
+enum ActNeed : unsigned { kNeedQ8K = 1u, kNeedBF16 = 2u, kNeedF32 = 4u, kNeedBF16Lazy = 8u };
 unsigned act_need(GgmlType weight_type);
 
 // Converts x (T rows, ldx floats apart) into the requested formats. T == 1 runs on the calling
@@ -93,6 +96,13 @@ struct Job {
     int64_t chunk_rows = 0;      // 0 = automatic (whole kernel tiles)
     const Acts* acts = nullptr;
     int epi_tag = -1;            // >= 0: epilogue(tag, r0, r1) after each chunk of this job
+    // WP-3.3 per-token-tile epilogue (tinyBLAS jobs only: BF16 / F32 rows of an n_total >= 2 group on the WP-3.3
+    // kernels; otherwise the job's epi_tag epilogue runs as usual). The rows are NOT written to sub[].y: right after
+    // a chunk's rows [r0, r1) of every sub are final for tokens [t0, t1) (one register tile), tile_epi receives them
+    // in a per-thread scratch tile[(t - t0) * ld + s * (r1 - r0) + (r - r0)], with the data still in L1.
+    using TileEpiFn = void (*)(void* ctx, int64_t r0, int64_t r1, int t0, int t1, const float* tile, int64_t ld);
+    TileEpiFn tile_epi = nullptr;
+    void* tile_ctx = nullptr;
 };
 
 // A job over rows [row_begin, row_end) of one 2-D weight (n_sub = 1).

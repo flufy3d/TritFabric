@@ -108,6 +108,10 @@ const char* split_class_name(SplitClass c);  // "hc", "q4k", "q6k", "lm_head", "
 SplitClass split_class_of(const std::string& tensor_name, GgmlType type, bool lm_head);
 struct SplitConfig {
     double frac[kNumSplitClasses] = {0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5};
+    // WP-3.3 (prefill maps): when >= 0, the device share of the K-quant block-output projections (ssm_out,
+    // attn_output) instead of their Q4K / Q6K class share. The micro-batch pipeline runs those groups under the
+    // host-heavy recurrence / attention stages, the input projections (qkv_gate, attn_q / k / v) under lighter ones.
+    double out_frac = -1.0;
     double& operator[](SplitClass c) { return frac[static_cast<int>(c)]; }
     double operator[](SplitClass c) const { return frac[static_cast<int>(c)]; }
     bool is_default() const;
@@ -207,11 +211,23 @@ DdrMap plan_ddr_map(const Qwen4Weights& w, const HotnessData& hot, const PlanOpt
 // Default K-quant device shares of the prefill map: the measured balance point on the live 1768 at 175 MHz
 // (the device's Q4_K / Q6_K engines run at ~0.164 TMAC/s, the 12-thread host at ~0.19: device time ==
 // host time at ~0.48 / ~0.45 with operator-level overlap; reports/m5-prefill-adr0007-g5.md, sweeps A / B).
-inline constexpr double kPrefillQ4kShare = 0.48;
-inline constexpr double kPrefillQ6kShare = 0.45;
+// WP-3.3: with the interleaved micro-batch pipeline (Qwen4Engine, EngineOptions::prefill_mb) the device's queue
+// keeps it busy under the host-only operators, so the balance moves to the device: q4k / q6k 0.60 with the block
+// output projections (ssm_out / attn_output, run under the host-heavy recurrence / attention stages) at 0.85 — the
+// measured optimum of the 32k text (the long prompts this map serves; 4k hot_code peaks at 0.55 / 0.80, within 2 %;
+// reports/m5-wp33-prefill-opt.md §3.2 / §5; the WP-3.2 serial balance was 0.48 / 0.45, class shares).
+inline constexpr double kPrefillQ4kShare = 0.60;
+inline constexpr double kPrefillQ6kShare = 0.60;
+inline constexpr double kPrefillOutShare = 0.85;
+// --fast-math leaves the host less work (vectorized HC sigmoid, FA softmax, gated norm): its 32k optimum keeps more on
+// the host (0.60 / 0.85 / MoE share 0 would make the device the bottleneck: 314.5 vs 310.4 s)
+inline constexpr double kPrefillQ4kShareFast = 0.55;
+inline constexpr double kPrefillQ6kShareFast = 0.55;
+inline constexpr double kPrefillOutShareFast = 0.80;
 // The long-prefill map keeps only the K-quant trunk on the device (Q4_K / Q6_K shares q4k / q6k); every
 // BF16 (hc, hc_up, indexer, beta_alpha), F32 (router) and lm_head row stays on the host.
-SplitConfig prefill_split(double q4k = kPrefillQ4kShare, double q6k = kPrefillQ6kShare);
+// out >= 0: the ssm_out / attn_output share (SplitConfig::out_frac); < 0: their class shares
+SplitConfig prefill_split(double q4k = kPrefillQ4kShare, double q6k = kPrefillQ6kShare, double out = kPrefillOutShare);
 struct PhaseMaps {
     DdrMap decode;   // the decode map (split = PlanOptions::split)
     DdrMap prefill;  // the prefill map (split = prefill_split(...))

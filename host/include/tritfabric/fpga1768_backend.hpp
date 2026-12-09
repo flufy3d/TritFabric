@@ -39,6 +39,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <deque>
 #include <unordered_map>
 #include <vector>
 
@@ -99,6 +100,8 @@ struct FpgaTelemetry {
     uint64_t ddr_words = 0;          // device DDR4 words streamed by GEMM descriptors (core_stream_words, both channels)
     uint64_t flushes = 0;            // arena / ring exhaustion -> synchronous partial flush
     uint64_t act_reused = 0;         // descriptors that reused an activation staged earlier in the same group
+    uint64_t tickets = 0;            // WP-3.3 detached batches (take_ticket)
+    uint64_t max_inflight = 0;       // most detached batches outstanding at once
     double last_temp_c = 0;
     FpgaClassStats cls[kDevClasses];
 };
@@ -176,6 +179,12 @@ public:
     int submit_moe_hot_experts(int layer, int T, const float* x, int64_t ldx, const int32_t* sel, uint8_t* on_dev,
                                float* slot_out) override;
     void wait_moe_hot_experts() override;
+    // WP-3.3: detached batches stay in flight (FIFO) until wait_ticket(); their pinned buffers are fenced off in
+    // the arena ring, every synchronous wait / flush / map switch / upload first completes the older tickets.
+    bool supports_tickets() const noexcept override { return true; }
+    uint64_t take_ticket() override;
+    void wait_ticket(uint64_t ticket) override;
+    size_t tickets_in_flight() const { return inflight_.size(); }
 
     // WP-3.1b per-op attribution: link / wait times, device cycles, descriptors and bytes of every
     // ticket go to p->cur (the engine's active profiler bucket) until set_profile(nullptr).
@@ -207,6 +216,8 @@ private:
         std::vector<uint8_t> cls;  // device class of every enqueued descriptor (ring order)
         int64_t t_ready = 0;       // QPC right after the doorbell (the host half starts)
         bool deferred = false;     // enqueued, doorbell waits for kick()
+        uint64_t id = 0;           // WP-3.3 ticket (detached batches)
+        uint64_t arena_start = 0;  // arena cursor when the batch began (its buffers lie at or after it)
     };
     struct Staged {                // an activation staged in pinned memory for this group
         const float* act;
@@ -229,7 +240,12 @@ private:
     };
     void run_staging();
     void flush(Pending& p);                       // doorbell (if anything enqueued) + finish
-    void finish(Pending& p, const RingTicket& tk);  // wait + error check + copy-out + arena reset
+    void finish(Pending& p, const RingTicket& tk);  // older tickets first, then wait + error check + copy-out + arena reset
+    void complete(Pending& p, const RingTicket& tk);  // wait + error check + copy-out of one batch (no arena change)
+    void drain_inflight();                        // completes every detached batch (FIFO)
+    void begin_batch(Pending& p);                 // a new batch starts building at the arena cursor
+    std::deque<Pending> inflight_;                // WP-3.3 detached batches, oldest first
+    uint64_t ticket_seq_ = 0;
     bool reserve(size_t act_bytes, size_t out_bytes, FpgaRing::Buf& a, FpgaRing::Buf& o);
     void enqueue(const TfFpgaDesc& d, int cls, size_t act_bytes, const RefHint* hint = nullptr);
     RingTicket doorbell_timed(bool overlapped = false);
