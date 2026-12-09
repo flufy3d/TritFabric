@@ -199,8 +199,8 @@ endif()
 target_compile_definitions(tritfabric PRIVATE "TRITFABRIC_MODEL_GGUF=\"${TRITFABRIC_MODEL_GGUF}\"")
 
 # WP-1.5 tokenizer parity, prefix snapshot round trip and B = 4 n-gram speculative losslessness
-set(TRITFABRIC_PROMPTS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../runs/m2b-prompts"
-    CACHE PATH "Prompt texts (runs/m2b-prompts) matching the oracle manifests")
+# tracked prompt of the CLI smoke tests (the oracle `short` prompt)
+set(TRITFABRIC_SHORT_PROMPT "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/short_prompt.txt")
 set(TRITFABRIC_SNAPSHOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../runs/snapshots"
     CACHE PATH "Where the WP-1.5 tests write TFSS snapshots")
 add_executable(test_snapshot_and_spec
@@ -213,7 +213,6 @@ endif()
 target_compile_definitions(test_snapshot_and_spec PRIVATE
     "TRITFABRIC_MODEL_GGUF=\"${TRITFABRIC_MODEL_GGUF}\""
     "TRITFABRIC_ORACLE_ROOT=\"${TRITFABRIC_ORACLE_ROOT}\""
-    "TRITFABRIC_PROMPTS_DIR=\"${TRITFABRIC_PROMPTS_DIR}\""
     "TRITFABRIC_SNAPSHOT_DIR=\"${TRITFABRIC_SNAPSHOT_DIR}\""
 )
 add_test(NAME tokenizer_parity COMMAND test_snapshot_and_spec --only tokenizer)
@@ -222,7 +221,7 @@ set_tests_properties(tokenizer_parity PROPERTIES TIMEOUT 600)
 set_tests_properties(snapshot_and_spec PROPERTIES TIMEOUT 7200 LABELS long)
 # CLI smoke: prefill + snapshot save + speculative decode, then snapshot load + B = 1 decode
 add_test(NAME cli_spec_snapshot_save
-    COMMAND tritfabric --model "${TRITFABRIC_MODEL_GGUF}" --prompt-file "${TRITFABRIC_PROMPTS_DIR}/short.txt"
+    COMMAND tritfabric --model "${TRITFABRIC_MODEL_GGUF}" --prompt-file "${TRITFABRIC_SHORT_PROMPT}"
             --n-ctx 512 --n-gen 16 --spec-ngram 3 --no-stop --snapshot-save "${TRITFABRIC_SNAPSHOT_DIR}/cli_short.tfss")
 add_test(NAME cli_snapshot_load
     COMMAND tritfabric --model "${TRITFABRIC_MODEL_GGUF}" --snapshot-load "${TRITFABRIC_SNAPSHOT_DIR}/cli_short.tfss"
@@ -232,7 +231,7 @@ set_tests_properties(cli_snapshot_load PROPERTIES DEPENDS cli_spec_snapshot_save
 # M6 (WP-4.0): answering an appended question from a restored snapshot == continuing directly in one process
 # (prompt -> --snapshot-save -> --append-prompt-file segment -> decode), every token and logits row (--trace-strict)
 add_test(NAME cli_append_direct
-    COMMAND tritfabric --model "${TRITFABRIC_MODEL_GGUF}" --prompt-file "${TRITFABRIC_PROMPTS_DIR}/short.txt"
+    COMMAND tritfabric --model "${TRITFABRIC_MODEL_GGUF}" --prompt-file "${TRITFABRIC_SHORT_PROMPT}"
             --n-ctx 512 --n-gen 12 --no-stop --snapshot-save "${TRITFABRIC_SNAPSHOT_DIR}/cli_append.tfss"
             --append-prompt-file "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/append_question.txt"
             --trace-out "${TRITFABRIC_SNAPSHOT_DIR}/cli_append_direct.trace")

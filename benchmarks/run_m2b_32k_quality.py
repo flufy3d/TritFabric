@@ -769,10 +769,23 @@ BASE_PROMPTS = {"short": (ROOT / "runs" / "m2b-prompts" / "short.txt", 2048),
                 "ctx8k": (ROOT / "runs" / "m2b-prompts" / "ctx8k.txt", 16384)}
 
 
+def base_prompt(name: str) -> Path:
+    """The baseline prompt file; rewritten from the oracle manifest's prompt text when it is missing."""
+    prompt, _ = BASE_PROMPTS[name]
+    if not prompt.exists():
+        manifest = ROOT / "runs" / "oracle" / name / "manifest.json"
+        if not manifest.exists():
+            raise SystemExit(f"{prompt} is missing and {manifest} does not exist (run oracle_dumper first)")
+        prompt.parent.mkdir(parents=True, exist_ok=True)
+        prompt.write_bytes(json.loads(manifest.read_text(encoding="utf-8"))["prompt"].encode("utf-8"))
+        print(f"[baseline] rewrote {prompt} from {manifest}", flush=True)
+    return prompt
+
+
 def stage_baseline(args) -> None:
     bdir = OUT / "baseline"
     for name in args.contexts:
-        prompt, n_ctx = BASE_PROMPTS[name]
+        prompt, n_ctx = base_prompt(name), BASE_PROMPTS[name][1]
         for rep in range(1, args.reps + 1):
             order = ("llama", "tf") if rep % 2 == 1 else ("tf", "llama")
             for eng in order:

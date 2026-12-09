@@ -1,7 +1,7 @@
 // TritFabric — WP-1.5 tests: standalone tokenizer parity, TFSS prefix snapshots, and lossless
 // B = K + 1 n-gram speculative decoding with exact rollback.
 //
-//   1. tokenizer   encode runs/m2b-prompts/{short,ctx4k,ctx8k}.txt == oracle manifest prompt_tokens,
+//   1. tokenizer   encode the oracle manifests' prompt text ({short,ctx4k,ctx8k}) == their prompt_tokens,
 //                  decode(generated_tokens) == generated_text, decode(encode(x)) == x.
 //   2. per case (short, ctx4k from the oracle manifests; a ~512-token code-editing prompt):
 //      a. prefill on engine A, save runs/snapshots/test_<case>.tfss;
@@ -51,9 +51,6 @@
 #endif
 #ifndef TRITFABRIC_ORACLE_ROOT
 #define TRITFABRIC_ORACLE_ROOT "E:/Projects/TritFabric/runs/oracle"
-#endif
-#ifndef TRITFABRIC_PROMPTS_DIR
-#define TRITFABRIC_PROMPTS_DIR "E:/Projects/TritFabric/runs/m2b-prompts"
 #endif
 #ifndef TRITFABRIC_SNAPSHOT_DIR
 #define TRITFABRIC_SNAPSHOT_DIR "E:/Projects/TritFabric/runs/snapshots"
@@ -179,13 +176,17 @@ void test_tokenizer(const Tokenizer& tok) {
                 tok.eog().size());
     for (const char* name : {"short", "ctx4k", "ctx8k"}) {
         const fs::path mp = fs::path(TRITFABRIC_ORACLE_ROOT) / name / "manifest.json";
-        const fs::path pp = fs::path(TRITFABRIC_PROMPTS_DIR) / (std::string(name) + ".txt");
-        if (!fs::exists(mp) || !fs::exists(pp)) {
-            std::printf("  [%s] skipped (manifest or prompt missing)\n", name);
+        if (!fs::exists(mp)) {
+            std::printf("  [%s] skipped (no oracle manifest)\n", name);
             continue;
         }
         const json::Value m = json::parse_file(mp);
-        const std::string text = json::read_file(pp);
+        const json::Value* prompt = m.get("prompt");  // the text the oracle tokenized (oracle_dumper writes it)
+        if (!prompt || !prompt->is_str() || !m.get("prompt_tokens")) {
+            std::printf("  [%s] skipped (manifest without prompt text)\n", name);
+            continue;
+        }
+        const std::string& text = prompt->str();
         const std::vector<int32_t> ref = m.get("prompt_tokens")->ints();
         const double t0 = now_ms();
         const std::vector<int32_t> ids = tok.encode(text);

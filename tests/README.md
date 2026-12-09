@@ -13,9 +13,9 @@ test is bit-exact (rel L2 = 0) against the `llama.cpp` oracle (`flufy3d/llama.cp
 | `qsa_kernels` | | QSA indexer scoring, exact Top-K, GQA-8 sparse FA == reference kernels; **M6: Top-K over 32,768 / 33,023 pools, FA rows up to cell 132,094, `StateCache(132096)` layout / digest** |
 | `ptq1_xbyak`, `trunk_xbyak` | | Xbyak PTQ1_0 / BF16 / F32 / Q4_K / Q6_K kernels, fused groups, TP seam == reference |
 | `bench_decode_profile_smoke` | `bench` | the decode benchmark runs |
-| `tokenizer_parity` | | standalone BPE tokenizer == oracle prompt tokens |
+| `tokenizer_parity` | | standalone BPE tokenizer == oracle prompt tokens (prompt text and tokens both from `runs/oracle/*/manifest.json`) |
 | `snapshot_and_spec` | `long` | TFSS snapshot round trips, lossless n-gram `B = 4` speculation, synthetic 64k snapshot |
-| `cli_spec_snapshot_save`, `cli_snapshot_load` | | CLI snapshot save / load |
+| `cli_spec_snapshot_save`, `cli_snapshot_load` | | CLI snapshot save / load (tracked prompt `host/tests/data/short_prompt.txt`) |
 | `cli_append_direct`, `cli_append_from_snapshot` | | **M6: answering an appended segment from a restored snapshot == continuing directly (`--append-prompt-file`, `--trace-strict`: every token and logits row)** |
 | `snapshot_synthetic_128k` | `long` | **M6: 131,072-token synthetic snapshot (1.7 GB) digest round trip, foreign-model and smaller-`max_ctx` refusals** |
 | `fpga_pack_weights`, `fpga_export_golden`, `fpga_packer` | | frozen ABI 1.0 DDR4 packers / map, golden vectors |
