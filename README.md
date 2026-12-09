@@ -18,9 +18,10 @@ ultra-long-context ternary MoE inference — without retraining or GPUs.**
 efforts, prefix caching). Full reference: [`docs/server.md`](docs/server.md).
 
 **You need:** Windows 10 x64, an AVX2 / FMA CPU, 32 GB of RAM, the toolchain of the [Environment](#environment) table
-(VS 2022, LLVM `clang-cl`, CMake + Ninja), and the model GGUF in `models\qwen4-ternary\`
-([`models/README.md`](models/README.md)). The FPGA 1768 is optional: without it the same server runs on the host-only
-engine.
+(VS 2022, LLVM `clang-cl`, CMake + Ninja), and the model GGUF ([`models/README.md`](models/README.md)) **on an SSD**:
+`start_server.ps1` looks in `C:\TritFabric\models\` first (`-ModelDir` / `-Model` / `$env:TRITFABRIC_MODEL` change
+that), then in `models\qwen4-ternary\`. From a hard disk the same server is 2.5x slower on new text and 4x slower on
+new prompts ([FAQ](#faq)). The FPGA 1768 is optional: without it the same server runs on the host-only engine.
 
 ```powershell
 # 1. start (builds tritfabric_server.exe on first use; uses the FPGA when the board and its DDR4 images are there)
@@ -42,9 +43,9 @@ pwsh -File scripts\start_server.ps1 -Stop
   in-RAM checkpoints of the last prompts, and prefix snapshots on disk (`runs\server-cache`, default budget 8 GiB,
   least recently used snapshots are deleted first; `-CacheGb` changes it). A coding agent's ~10k-token system prompt
   is computed once (~1.8 min) and restored in ~0.1 s by every later session, also after a server restart.
-- **Measured through the API on the dev box** (FPGA backend, defaults): decode ~21 tok/s on warm pages, cold prefill
-  ~95 tok/s, 11.6 GiB working set at a 64k context. See [Performance and tuning](docs/server.md#performance-and-tuning)
-  for what "warm" means on a 32 GB machine.
+- **Measured through the API on the dev box** (FPGA backend, defaults, model on a SATA SSD): 16.4 tok/s on text seen
+  for the first time at a 10k-token context (17.9 when repeated, ~21 at a short context), cold prefill 93.5 tok/s,
+  11.9 GiB working set at a 64k context window. See [Performance and tuning](docs/server.md#performance-and-tuning).
 
 **opencode** (2.3.2): add this to `~/.config/opencode/opencode.jsonc`, then pick `TritFabric (local)` with `/models`;
 `ctrl+t` cycles the reasoning effort.
@@ -200,7 +201,7 @@ three most expensive engine buckets and tells them apart.
 |---|---|---|
 | ~5 tok/s, every bucket inflated | 12 decode threads at normal priority: another busy process preempts a spinning pool thread and every parallel phase waits for it | the defaults: `-Threads 6 -Priority high` (20.7 – 21.0 tok/s; 12 threads only with high priority) |
 | ~3 tok/s, `ple` ~260 ms/step | cold file cache: each token reads 16 rows of the 13.1 GiB PLE table at random offsets, 16 disk seeks on an HDD | wait for `PLE n-gram table: ... read into the file cache` in the log (~1 min after start); do not pass `--no-warm-ple` |
-| 9 – 13 tok/s on new text, `ple` 25 – 45 ms/step | 32 GB cannot hold the whole model next to other applications, so n-grams not touched recently still fault | close memory-heavy applications, add RAM, or put the GGUF on an SSD; repeated text reaches ~21 tok/s |
+| 6 – 10 tok/s on new text and new prompts at ~23 tok/s, `ple` 40 – 90 ms/step | the GGUF is on a hard disk: 32 GB cannot keep the whole PLE table cached next to other applications, so n-grams not touched recently are disk seeks | **put the GGUF on an SSD** (`C:\TritFabric\models\` is picked up automatically; the script prints a note when the model is on an HDD). Same request, same tokens: decode 6.47 -> 11.96 tok/s right after the move and 16 – 18 tok/s in steady state, cold prefill of 11k tokens 491.8 s -> 122.2 s |
 | first long prompt stalls for minutes, process at 0 % CPU | hot weights read through page faults (7 MB/s from an HDD) | the defaults read and pin them at startup; do not pass `--no-prefault` / `--no-lock-weights` |
 | prompts are processed at ~13 tok/s instead of ~95 | the FPGA stayed on its decode map during prefill | `start_server.ps1` passes `--fpga-prefill auto`; do the same when starting `tritfabric_server.exe` by hand |
 | prompts at ~38 tok/s | 6 prefill threads | the default `-PrefillThreads 12` |

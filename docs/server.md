@@ -36,6 +36,7 @@ detached from the terminal, waits for `/health` and prints the endpoint. Options
 | `-SpecK K` | `3` | Lossless n-gram speculation, up to K drafts per step (`0` = off). |
 | `-CacheGb G`, `-CacheDir DIR` | `8`, `runs\server-cache` | Disk budget and location of the prefix snapshot cache (`0` = off). |
 | `-Alias NAME` | `aitherzeal-35b` | Model id reported by `/v1/models`. |
+| `-Model PATH`, `-ModelDir DIR` | `C:\TritFabric\models` | Where the GGUF is read from: `-Model`, else `$env:TRITFABRIC_MODEL`, else `-ModelDir` if the file is there, else `models\qwen4-ternary\`. **Keep it on an SSD** (see [Performance and tuning](#performance-and-tuning)); the script prints a note when it sits on a hard disk. |
 | `-Foreground` | off | Run in the console (Ctrl+C stops it) instead of the background. |
 | `-ExtraArgs '...'` | none | More `tritfabric_server.exe` options, e.g. `-ExtraArgs '--temp 0.7 --top-k 40'` (`tritfabric_server --help`). |
 
@@ -174,7 +175,8 @@ Any other OpenAI-compatible client (Open WebUI, the `openai` SDK, `curl`) works 
 
 ## Performance and tuning
 
-Measured through the HTTP API on the dev box (i7-5820K, 32 GB DDR4-2133, FPGA 1768 with `tf_shell.sof` @ 175 MHz,
+Measured through the HTTP API on the dev box (i7-5820K, 32 GB DDR4-2133, model on a Samsung 850 PRO SATA SSD unless a
+row says HDD, FPGA 1768 with `tf_shell.sof` @ 175 MHz,
 decode map `runs\fpga-images-rebal`, ADR 0007 prefill map, release build, 2026-12-09; the box also runs other
 services). These are single smoke measurements of the server path, not the 3-rep medians of the milestone reports:
 
@@ -184,7 +186,12 @@ services). These are single smoke measurements of the server path, not the 3-rep
 | | 12 threads, high priority | 21.0 – 23.1 tok/s |
 | | 6 threads, normal priority | 17.7 – 19.0 tok/s |
 | | 12 threads, normal priority | 4.9 – 5.6 tok/s |
-| Cold prefill, 10,468-token prompt | 12 prefill threads, high priority (default) | 94.7 tok/s (110.6 s) |
+| Text seen for the first time, 10,411-token context, 196 tokens | model on the SSD (default) | prefill 93.5 tok/s (111.4 s), decode 16.4 tok/s; repeated: 17.9 tok/s |
+| Same request before / after moving the GGUF, 11,158-token context, 216 tokens | model on the HDD | prefill 22.7 tok/s (491.8 s), decode 6.47 tok/s (`ple` 86.9 ms/step) |
+| | model on the SSD, minutes after the copy | prefill 91.3 tok/s (122.2 s), decode 11.96 tok/s |
+| | model on the SSD, pages resident, 6 / 12 decode threads | 18.0 / 20.2 tok/s |
+| Startup with the model on the SSD | hot weights pinned / PLE table read | 8.8 s / 2 s (file already in the OS cache) |
+| Cold prefill, 10,468-token prompt (PLE rows already cached) | 12 prefill threads, high priority (default) | 94.7 tok/s (110.6 s) |
 | | 6 prefill threads, high priority | 37.9 tok/s (276.5 s) |
 | New opencode session, 9,940-token system prefix | restored from the disk cache | 87 ms (192 MB snapshot) |
 | Snapshot write, 10k tokens | to the HDD cache directory | 193 MB in 0.4 – 0.5 s |
@@ -209,10 +216,13 @@ services). These are single smoke measurements of the server path, not the 3-rep
     reads the table into the OS file cache in the background after startup (71 – 81 s here; `--no-warm-ple` disables
     it, and it is skipped when the machine's RAM cannot hold the model file at all). The read pauses while a
     request runs, so a request in that first minute is slowed by its own cold rows only.
-  - With 32 GB of RAM the table does not quite fit next to the pinned weights, the server's private memory and
-    other applications, so text whose n-grams were not touched recently still pays two or three page faults per
-    token: such requests decode at 9 – 13 tok/s (`ple` 25 – 45 ms/step) and reach ~21 tok/s once their pages are
-    resident. More free RAM, or the model on an SSD, removes this.
+  - With 32 GB of RAM the table does not stay cached next to the pinned weights, the server's private memory and
+    other applications (9.7 GB of file cache for a 14.1 GB table in a real session), so text whose n-grams were
+    not touched recently pays several page faults per token. **Where the file lives decides what a fault costs.**
+    On the HDD a real opencode session decoded at 6.3 – 9.8 tok/s (`ple` 41 – 79 ms/step) and its first 9.8k-token
+    prompt took 344 s; on the SSD a fault is ~0.1 ms, `ple` drops out of the profile, and the same class of request
+    runs at 16 – 18 tok/s with prefill at 91 – 94 tok/s. That is why the script looks for the model on an SSD path
+    first. More free RAM has the same effect.
 - **Speculation.** `--spec-ngram K` verifies up to K draft tokens (copied from earlier context by n-gram match) in one
   batch; a draft is kept only when the token sampled from its own logits row equals it, so the output distribution is
   unchanged. It pays off on repetitive output (code edits, quoted text) and costs nothing otherwise.
