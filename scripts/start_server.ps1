@@ -51,7 +51,8 @@ param(
     [double]$CacheGb = 8,                       # disk budget of the prefix snapshot cache (0 = off)
     [string]$CacheDir = 'runs\server-cache',
     [string]$FpgaImages = 'runs\fpga-images-rebal',
-    [string]$Model = '',
+    [string]$Model = '',                        # GGUF path; default: $env:TRITFABRIC_MODEL, else -ModelDir, else models\qwen4-ternary
+    [string]$ModelDir = 'C:\TritFabric\models',  # preferred model location: keep the GGUF on an SSD (see docs/server.md)
     [ValidateSet('normal', 'high')]
     [string]$Priority = 'high',                 # normal: other busy processes preempt the engine's spinning threads (slow)
     [string]$ExtraArgs = '',                    # more tritfabric_server.exe options, e.g. -ExtraArgs '--temp 0.7 --top-k 40'
@@ -67,7 +68,10 @@ $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $HostDir = Join-Path $RepoRoot 'host'
 $RunDir = Join-Path $RepoRoot 'runs\server'
 $StateFile = Join-Path $RunDir 'server.json'
-if (-not $Model) { $Model = Join-Path $RepoRoot 'models\qwen4-ternary\AitherZeal-35B-v2-PTQ1_0-MoTE.gguf' }
+$ModelName = 'AitherZeal-35B-v2-PTQ1_0-MoTE.gguf'
+if (-not $Model -and $env:TRITFABRIC_MODEL) { $Model = $env:TRITFABRIC_MODEL }
+if (-not $Model -and $ModelDir -and (Test-Path (Join-Path $ModelDir $ModelName))) { $Model = Join-Path $ModelDir $ModelName }
+if (-not $Model) { $Model = Join-Path $RepoRoot (Join-Path 'models\qwen4-ternary' $ModelName) }
 New-Item -ItemType Directory -Force -Path $RunDir | Out-Null
 
 function Get-State {
@@ -173,8 +177,17 @@ if ($running) {
 
 try {
     if (-not (Test-Path $Model)) {
-        throw "model not found: $Model`n  Place AitherZeal-35B-v2-PTQ1_0-MoTE.gguf there (see models\README.md) or pass -Model <path>."
+        throw "model not found: $Model`n  Place $ModelName in $ModelDir (an SSD) or in models\qwen4-ternary (see models\README.md), or pass -Model <path>."
     }
+    # the 13.1 GiB PLE n-gram table is read 16 rows per token at random offsets: from a hard disk that is the bottleneck
+    try {
+        $letter = (Resolve-Path $Model).Drive.Name
+        $media = (Get-Partition -DriveLetter $letter -ErrorAction Stop | Get-Disk | Get-PhysicalDisk).MediaType
+        if ($media -eq 'HDD') {
+            Write-Host "NOTE: the model is on a hard disk (${letter}:). New text will decode at 6 - 10 tok/s instead of ~16 because PLE rows are" -ForegroundColor Yellow
+            Write-Host "      disk seeks. Copy $ModelName to an SSD, e.g. $ModelDir (picked up automatically), or pass -Model." -ForegroundColor Yellow
+        }
+    } catch { }
     # ---- binary
     $presetUse = $Preset
     if ($Preset -eq 'auto') {
@@ -246,6 +259,7 @@ try {
     Write-Host ''
     Write-Host "tritfabric_server is up (PID $($created.ProcessId), $backendName)." -ForegroundColor Green
     Write-Host "  OpenAI base URL : $url/v1"
+    Write-Host "  model file      : $Model"
     Write-Host "  model id        : $Alias   (reasoning effort per request: reasoning_effort = off | low | high | xhigh)"
     if ($ApiKey) { Write-Host '  API key         : required (Authorization: Bearer <key>)' }
     Write-Host "  log             : $log"

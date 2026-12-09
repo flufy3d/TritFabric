@@ -21,7 +21,8 @@ pwsh -File scripts\start_server.ps1 -Restart -Ctx 131072 -Effort low  # stop, th
 pwsh -File scripts\start_server.ps1 -BindHost 0.0.0.0 -ApiKey <key>   # serve other machines
 ```
 
-Builds `tritfabric_server.exe` when it is missing (`-Preset auto`: `pgo-use` if that build has the server, else
+Reads the GGUF from `-Model`, else `$env:TRITFABRIC_MODEL`, else `-ModelDir` (default `C:\TritFabric\models`, meant to
+be an SSD), else `models\qwen4-ternary\`, and prints a note when the file sits on a hard disk. Builds `tritfabric_server.exe` when it is missing (`-Preset auto`: `pgo-use` if that build has the server, else
 `release`), selects the backend (`-Backend auto`: FPGA 1768 when PCI `1172:E003` is present and
 `runs\fpga-images-rebal\manifest.json` exists, else host-only), creates the process detached from the terminal
 (WMI, so it outlives the shell and piping the script's output does not block), and polls `/health` for up to
