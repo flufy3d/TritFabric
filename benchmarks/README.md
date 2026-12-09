@@ -11,7 +11,6 @@ Reusable benchmark definitions. Results live in `runs/` (git-ignored) and are su
 | [`run_m2b_32k_quality.py`](run_m2b_32k_quality.py) | Gate G2b / G5: 32k RULER (7) + NoLiMa (3) + multi-hop from snapshots, paired runs (`--out`, `--tf-extra "--fpga ..."`) | `reports/m2b-32k-quality-g2b.md`, M5 |
 | [`run_m6_128k_quality.py`](run_m6_128k_quality.py) | **M6**: ~128,000-token haystack (G2b filler), exact needles at 5 / 35 / 65 / 95 % + 2 zero-overlap NoLiMa clues, 128k prefill on the live FPGA, `m6_128k.tfss` save / restore, 6 answers from the snapshot, snapshot-vs-direct and `n_ctx` 131,072 vs 132,096 bit-identity | `reports/m6-128k-and-hardening.md` |
 | [`audit_bf16_entropy.py`](audit_bf16_entropy.py) | BF16 exponent entropy / lossless compression of the HC tensors | `reports/m2b-bf16-entropy.md` |
-| [`host/`](host/) | G1 STREAM / int8 / PTQ1_0 GEMV micro-benchmarks (archived 27B route) | `reports/m1-*` |
 | `fpga_gate_g4_verify --live` | Gate G4: DDR4 read GB/s, golden-vector bit-exactness, `OP_NOP` round trip, loopback | `reports/m4-gate-g4-onboard.md` |
 | [`../scripts/verify_tritfabric.ps1`](../scripts/verify_tritfabric.ps1) | one-click build / CTest / Gate G4 / 64k + 128k decode + 32k prefill regression guards | M6 |
 

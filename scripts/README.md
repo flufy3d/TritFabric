@@ -2,11 +2,9 @@
 
 | Script | Purpose |
 |---|---|
-| [`verify_tritfabric.ps1`](verify_tritfabric.ps1) | **M6 one-click build / verify / reproduce** (below) |
-| [`fetch-model.ps1`](fetch-model.ps1) | historical M1 download of the archived Bonsai 27B GGUF (pinned revision + SHA-256) |
+| [`verify_tritfabric.ps1`](verify_tritfabric.ps1) | **One-click build / verify / reproduce** (below) |
 | [`inspect-gguf-header.py`](inspect-gguf-header.py) | read a GGUF header / tensor table from a (possibly truncated) file, stdlib only |
-| [`monitor-ram.ps1`](monitor-ram.ps1) | sample a process's working set to CSV (M1 llama.cpp baselines) |
-| [`watch-agent.ps1`](watch-agent.ps1) | poll a local agent session until it is idle |
+| [`monitor-ram.ps1`](monitor-ram.ps1) | sample a process's working set to CSV |
 
 Rules: scripts write outputs to `runs/` (git-ignored) and never commit model files; every script records the git
 commit and its inputs; nothing downloads weights without a checksum; **no script programs, flashes or reboots the

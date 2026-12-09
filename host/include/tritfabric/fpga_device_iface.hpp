@@ -1,7 +1,6 @@
-// TritFabric — accelerator seam for the M5 50/50 heterogeneous tensor parallelism
-// (docs/dev-plan.md: "fpga/device_iface: unified acceleration interface (local CPU mock /
-// 1768 PCIe ring)"; WP-2.1 frozen descriptor fields op_type / batch / ddr_addr / M,N,K /
-// expert_ids[8] / bf16_packed_flag; WP-3.1 polling backend).
+// TritFabric — accelerator seam for heterogeneous tensor parallelism and MoE offload
+// (unified acceleration interface for local CPU mock / FPGA 1768 PCIe ring; frozen ABI 1.0
+// descriptor fields op_type / batch / ddr_addr / M,N,K / expert_ids[8] / bf16_packed_flag).
 //
 // Contract
 // --------

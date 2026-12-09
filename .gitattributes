@@ -12,8 +12,6 @@
 *.tcl text eol=lf
 *.sdc text eol=lf
 *.qsf text eol=lf
-# Vendored patches must stay byte-identical to their published SHA256.
-patches/*.patch -text
 
 *.gguf binary
 *.safetensors binary

@@ -140,7 +140,7 @@ facts:
   gpu_role:
     value: 'optional development/measurement only; not a deployment dependency; the 3070 may be idle or absent for G1/G3/G5'
     method: 'project policy'
-    command: 'read docs/plan.md sections 2 and 14; configs/hardware/host.yaml gpu.role'
+    command: 'read docs/decisions/0006-qwen4-specialized-engine.md; configs/hardware/host.yaml gpu.role'
     date: '2026-12-05'
     status: verified
     basis: policy

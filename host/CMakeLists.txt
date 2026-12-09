@@ -381,19 +381,6 @@ if (TRITFABRIC_BUILD_ORACLE_TOOLS)
     )
 endif()
 
-if (TRITFABRIC_BUILD_FPGA_TOOLS AND EXISTS "${TRITFABRIC_LAB_DIR}/projects/02_pcie_pio/driver/pcie_bar.h")
-    add_executable(fpga_wp20_probe
-        tools/fpga_wp20_probe.cpp
-    )
-    target_include_directories(fpga_wp20_probe SYSTEM PRIVATE
-        "${TRITFABRIC_LAB_DIR}/projects/02_pcie_pio/driver"
-    )
-    target_link_libraries(fpga_wp20_probe PRIVATE
-        tritfabric_compile_opts
-        setupapi
-    )
-endif()
-
 # WP-1.4 PGO: the profile is trained on tritfabric_core + bench_decode_profile + tritfabric only.
 # Every other executable's `main` shares its name with the two profiled `main` records but not
 # their CFG hash, so clang reports "1 function has mismatched data" once per such TU. Silence
@@ -406,9 +393,6 @@ if (TRITFABRIC_PGO_USE AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
         test_fpga_packer fpga_gate_g4_verify test_fpga1768_backend)
     if (TRITFABRIC_BUILD_ORACLE_TOOLS)
         list(APPEND _tf_pgo_untrained oracle_dumper)
-    endif()
-    if (TARGET fpga_wp20_probe)
-        list(APPEND _tf_pgo_untrained fpga_wp20_probe)
     endif()
     foreach(_t IN LISTS _tf_pgo_untrained)
         target_compile_options(${_t} PRIVATE -Wno-profile-instr-out-of-date)

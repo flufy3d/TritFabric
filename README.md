@@ -107,10 +107,9 @@ pwsh -File scripts\verify_tritfabric.ps1 -Mode all -Preset pgo-use
 
 | Path | Contents |
 |---|---|
-| [`docs/plan.md`](docs/plan.md) | Milestones, gates, risks, fallbacks, status (source of truth) |
 | [`docs/architecture.md`](docs/architecture.md) | Dataflow, 4.5 GiB DDR map, C++20/Xbyak host & FPGA matrix core |
-| [`docs/decisions/`](docs/decisions/) | ADRs `0001`–`0007` |
-| [`reports/`](reports/) | Measured reports, M1 → M6 |
+| [`docs/decisions/`](docs/decisions/) | Active ADRs (`0006`, `0007`) |
+| [`reports/`](reports/) | Measured reports, M2b → M6 |
 | [`host/`](host/) | Standalone C++20/Clang/AVX2/Xbyak engine, FPGA 1768 runtime, CLI, tests |
 | [`fpga/`](fpga/) | Arria 10 dual-format matrix core RTL, flat PCIe + DDR4 shell, Quartus project, Questa sims |
 | [`benchmarks/`](benchmarks/) | Quality harnesses (32k G2b / G5, 128k M6) and micro-benchmarks |

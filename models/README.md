@@ -1,32 +1,14 @@
 # Local model cache
 
-Model files are **not committed**. Put them here or under `runs/models/`.
-
-Primary target:
+Model files are **not committed** (git-ignored). Place the target GGUF at:
 
 ```text
-models/bonsai25-27b/
-  Ternary-Bonsai-2.5-27B-PTQ1_0-QSA-bonsai-v1-mtp.gguf   6.00 GiB
-  patches/bonsai-qsa-engine.patch
-  SHA256SUMS
-  release-manifest.json
+models/qwen4-ternary/
+  AitherZeal-35B-v2-PTQ1_0-MoTE.gguf   23,550,832,512 bytes (21.93 GiB)
 ```
 
-Fallback dense:
+Expected SHA-256 (see [`configs/models/qwen4-35b-a3b-mote.yaml`](../configs/models/qwen4-35b-a3b-mote.yaml)):
 
 ```text
-models/bonsai25-27b/
-  Ternary-Bonsai-2.5-27B-PTQ1_0.gguf
+100ba4d5f1bcc919d419416a03ae137d26d902785e11f52207d28cbfbf97c637
 ```
-
-Verification:
-
-```bash
-sha256sum -c SHA256SUMS
-```
-
-Record the actual SHA256 in `configs/models/bonsai25-27b-qsa.yaml` and in the
-experiment report before running any benchmark.
-
-The QSA model is a community graft; verify that the upstream ternary tensors are
-bit-identical to the official `prism-ml` release before trusting quality claims.

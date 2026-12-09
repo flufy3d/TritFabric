@@ -1,81 +1,47 @@
 # TritFabric — project conventions
 
-## Scope invariants
+## Architecture invariants
 
-- **Inference only.** No training, fine-tuning, distillation, pruning, QAT, or
-  architecture changes. Using released QSA indexers and draft heads is allowed.
-- **Active deployment target is Qwen4-35B-A3B ternary (`AitherZeal-35B-v2-PTQ1_0-MoTE`).**
-  Per ADR 0006, both host engine and FPGA RTL are specialized exclusively for
-  this target model. (The paused Bonsai 2.5 27B dense route is archived on
-  `backup/route-27b-dense-fpga`.) 4B/2B/1B models are draft/ablation references
-  only.
-- **64k is the primary product target.** 128k is a gated extension.
-- **Full Q8 KV, no irreversible eviction or pure sliding window.** Sparse reads
-  (QSA) must retain the full KV store.
-- **GDN state stays f32.** Do not quantize the recurrent state to int8/int4.
-- **Host owns state, control, GDN, QSA, KV/FA, PLE, and 50% TP + cold MoE misses.**
-  **FPGA 1768 owns one specialized dual-format streaming matrix core** (50%
-  Trunk/`lm_head` + 55% hot routed experts, `B = 1..64` for decode/spec/prefill).
-  No GDN, QSA Indexer, KV, or FlashAttention RTL on FPGA.
-- **No GPU dependency.** The deployment path is host CPU + 1768. The 3070 is
-  optional development/measurement only, never required for prefill or decode.
-- **PCIe carries hidden/partial tensors only.** Never stream weights per token
-  (including MoE misses and prefill).
-- **No RTL before quality/host gates.** Complete M2b quality/hotness screening
-  and M3 standalone Host engine verification before committing FPGA RTL.
+- **Inference only.** No training, fine-tuning, distillation, pruning, or QAT.
+- **Target model:** `AitherZeal-35B-v2-PTQ1_0-MoTE` (Qwen4-35B-A3B ternary MoE),
+  specialized end-to-end across host C++20 engine and FPGA 1768 RTL (ADR 0006).
+- **Long context:** 64k primary, 128k supported; **full Q8 KV** retained with
+  QSA sparse reads (no irreversible eviction or pure sliding window); **f32 GDN
+  recurrent state**.
+- **Heterogeneous split:** Host owns state, control, GDN, QSA, KV/FA, PLE,
+  rebalanced Trunk/`lm_head` slices, and cold MoE experts. FPGA 1768 owns one
+  dual-format streaming matrix core (`PTQ1_0` + `Q4_K`/`Q6_K`/`BF16`, `B=1..64`)
+  over DDR4-resident weights (ADR 0006 / ADR 0007).
+- **No GPU dependency.** Deployment is strictly CPU + FPGA 1768.
+- **PCIe carries hidden/partial tensors only.** Never stream weights per token.
+- **Default numerics are bit-exact** (`rel L2 = 0` against the `llama.cpp`
+  oracle on host; bit-exact to the DSP reference model on FPGA). Opt-in
+  `--fast-math` must never become the default.
 
 ## Layout
 
-- `docs/plan.md` — milestones, gates, risks, fallbacks. This is the source of truth.
-- `docs/architecture.md` — dataflow, memory map, PCIe protocol, host/FPGA blocks.
-- `docs/decisions/` — immutable decision records (see `0006-qwen4-specialized-engine.md`).
-- `docs/research/` — measurement notes and literature conclusions.
-- `reports/` — measured experiment reports and profiles.
-- `configs/` — model/hardware/experiment manifests.
-- `host/` — TritFabric's own standalone **C++20** specialized inference engine
-  (Clang/LLVM + LTO + PGO, AVX2 SIMD intrinsics, Xbyak JIT microkernels,
-  profile-gated hand-written assembly); Python only for analysis.
-- `fpga/` — specialized Arria 10 RTL, constraints, Quartus build.
-- `experiments/NN-name/` — pre-registered question, protocol, results.
-- `benchmarks/` — reusable benchmark definitions.
-- `tests/` — numerical-parity (against `llama.cpp` oracle) and contract tests.
+- `docs/architecture.md` — dataflow, 4.5 GiB DDR4 map, PCIe protocol, host/FPGA blocks.
+- `docs/decisions/` — active architecture decision records (`0006`, `0007`).
+- `reports/` — measured milestone reports (`m2b`–`m6`).
+- `configs/` — hardware and model manifests.
+- `host/` — standalone C++20 inference engine (`clang-cl` + ThinLTO + PGO + AVX2 + Xbyak).
+- `fpga/` — Arria 10 dual-format matrix core RTL, flat PCIe+DDR4 shell, Quartus project, Questa sims.
+- `benchmarks/` — long-context quality harnesses (32k / 128k) and analysis scripts.
+- `scripts/` — one-click verification (`verify_tritfabric.ps1`) and utilities.
+- `tests/` — CTest suite documentation (executables in `host/tests/`).
 - `models/` and `runs/` are **git-ignored**; never commit checkpoints, secrets,
-  or outputs.
+  build outputs, bitstreams, or logs.
 
 ## Environment
 
-- Host: i7-5820K (6C/12T, Haswell-E AVX2/FMA/F16C/BMI2), 32 GB DDR4-2133 4-channel.
-- Host engine toolchain: **Clang/LLVM** (`clang++`, `lld-link`, `llvm-profdata`)
-  with **C++20**, **LTO**, **PGO**, and **Xbyak**.
-- FPGA: Microsoft 1768 / Arria 10 10AX115 class; Quartus Prime Pro 25.1.
-- Use the hardware lab shell and board scripts from
-  `E:\Projects\MS-FPGA1768-Hardware-Lab`.
-- Oracle & baseline engine: `E:\Projects\llama.cpp` (`flufy3d/llama.cpp`,
-  `feat/qsa-sparse-decode` @ `104431274`). Retained strictly for correctness
-  verification and baseline benchmarking; do not keep a second llama.cpp
-  checkout. Pin the exact commit in experiment reports.
-- Python analysis uses a project-local venv once created; do not use system Python
-  for dependencies (stdlib-only helper scripts are acceptable).
+- Host: i7-5820K (6C/12T Haswell-E AVX2/FMA/F16C/BMI2), 32 GB DDR4-2133 4-channel.
+- Toolchain: LLVM 23.1.7 (`clang-cl`, `lld-link`, `llvm-profdata`), CMake/Ninja, Xbyak v7.46.
+- FPGA: Microsoft FPGA 1768 (Arria 10 10AX115), Quartus Prime Pro 25.1, Questa;
+  driver and JTAG scripts from `E:\Projects\MS-FPGA1768-Hardware-Lab`.
+- Reference oracle: `E:\Projects\llama.cpp` (`flufy3d/llama.cpp`, `feat/qsa-sparse-decode` @ `104431274`).
 
-## Measurement discipline
+## Build, test, and commits
 
-- Every experiment has a pre-registered question, command, seed, and gate.
-- Record `bytes/token`, `tok/s`, latency, peak host RAM, FPGA DDR utilization, and
-  quality together. A tok/s number without bytes/token is not a result.
-- Report medians and at least 3 repetitions for throughput; report paired quality
-  deltas with confidence intervals where applicable.
-- Label estimates as estimates. Do not promote author-reported numbers to gates
-  without reproducing them.
-- Quality gates use RULER, NoLiMa, LongBench-v2, and task-specific sets; PPL alone
-  is not sufficient because sparse-attention failures can be silent.
-- Hand-written assembly is only added after profiling confirms a bottleneck that
-  Clang+LTO+PGO+Xbyak does not saturate.
-
-## Commits
-
-- One logical change per commit.
-- Prefix: `docs:`, `host:`, `fpga:`, `bench:`, `exp:`, `fix:`.
-- Do not commit `models/`, `runs/`, build products, bitstreams, API keys/secrets,
-  or large logs.
-- Update the relevant experiment README and `docs/plan.md` status when a gate passes
-  or fails.
+- Zero compiler/linker warnings under `clang-cl /W4` (`scripts/verify_tritfabric.ps1 -Mode build`).
+- Report `bytes/token`, `tok/s` (3-rep median), peak RAM, FPGA DDR4 bytes, and die temp together.
+- One logical change per commit; prefixes: `docs:`, `host:`, `fpga:`, `bench:`, `fix:`, `chore:`.
