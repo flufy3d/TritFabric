@@ -1,0 +1,572 @@
+[
+ {
+  "name": "system_user_high",
+  "effort": "high",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a helpful assistant."
+   },
+   {
+    "role": "user",
+    "content": "Hello!"
+   }
+  ],
+  "tools": null,
+  "preserve_thinking": true,
+  "data_has_specials": false,
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nHello!<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "user_only_off",
+  "effort": "off",
+  "messages": [
+   {
+    "role": "user",
+    "content": "1 + 1 = ?"
+   }
+  ],
+  "tools": null,
+  "preserve_thinking": true,
+  "data_has_specials": false,
+  "expected": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\n1 + 1 = ?<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "name": "tools_roundtrip_low",
+  "effort": "low",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Be brief."
+   },
+   {
+    "role": "user",
+    "content": "Weather in Zürich?"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "\nI should call the tool.\n",
+    "tool_calls": [
+     {
+      "id": "call_1",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": "{\"city\": \"Zürich\", \"days\": 2, \"units\": \"metric\"}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_1",
+    "content": "{\"temp_c\": 3.5, \"sky\": \"snow\"}"
+   },
+   {
+    "role": "assistant",
+    "content": "It is 3.5 °C and snowing.",
+    "reasoning_content": "Got it."
+   },
+   {
+    "role": "user",
+    "content": "Thanks. And tomorrow?"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Current weather for a city.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "City name, e.g. \"Zürich\" or 上海"
+       },
+       "days": {
+        "type": "integer",
+        "minimum": 1
+       },
+       "units": {
+        "type": "string",
+        "enum": [
+         "metric",
+         "imperial"
+        ]
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "read",
+     "description": "Read a file.\nReturns <lines> of text.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "filePath": {
+        "type": "string"
+       },
+       "offset": {
+        "type": "number"
+       },
+       "limit": {
+        "type": "number"
+       }
+      },
+      "required": [
+       "filePath"
+      ],
+      "additionalProperties": false
+     },
+     "strict": false
+    }
+   }
+  ],
+  "preserve_thinking": true,
+  "data_has_specials": false,
+  "expected": "<|im_start|>system\nReasoning effort is set to low.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name, e.g. \\\"Zürich\\\" or 上海\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1}, \"units\": {\"type\": \"string\", \"enum\": [\"metric\", \"imperial\"]}}, \"required\": [\"city\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"read\", \"description\": \"Read a file.\\nReturns <lines> of text.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filePath\": {\"type\": \"string\"}, \"offset\": {\"type\": \"number\"}, \"limit\": {\"type\": \"number\"}}, \"required\": [\"filePath\"], \"additionalProperties\": false}, \"strict\": false}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nWeather in Zürich?<|im_end|>\n<|im_start|>assistant\n<think>I should call the tool.</think><tool_call>\n<function=get_weather>\n<parameter=city>\nZürich\n</parameter>\n<parameter=days>\n2\n</parameter>\n<parameter=units>\nmetric\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\n{\"temp_c\": 3.5, \"sky\": \"snow\"}\n<|im_end|>\n<|im_start|>assistant\n<think>Got it.</think>It is 3.5 °C and snowing.<|im_end|>\n<|im_start|>user\nThanks. And tomorrow?<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "tool_results_reordered_xhigh",
+  "effort": "xhigh",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Read both files."
+   },
+   {
+    "role": "assistant",
+    "content": "Reading.\n\n",
+    "tool_calls": [
+     {
+      "id": "a",
+      "type": "function",
+      "function": {
+       "name": "read",
+       "arguments": "{\"filePath\": \"C:\\\\src\\\\a.cpp\", \"offset\": 0, \"limit\": 20}"
+      }
+     },
+     {
+      "id": "b",
+      "type": "function",
+      "function": {
+       "name": "read",
+       "arguments": "{\"filePath\": \"b.txt\", \"opts\": {\"deep\": true, \"tags\": [\"x\", null, 1.5]}, \"n\": -3}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "b",
+    "content": "contents of b"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "a",
+    "content": [
+     {
+      "type": "text",
+      "text": "contents "
+     },
+     {
+      "type": "text",
+      "text": "of a"
+     }
+    ]
+   },
+   {
+    "role": "user",
+    "content": "Summarize."
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "read",
+     "description": "Read a file.\nReturns <lines> of text.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "filePath": {
+        "type": "string"
+       },
+       "offset": {
+        "type": "number"
+       },
+       "limit": {
+        "type": "number"
+       }
+      },
+      "required": [
+       "filePath"
+      ],
+      "additionalProperties": false
+     },
+     "strict": false
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Current weather for a city.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "City name, e.g. \"Zürich\" or 上海"
+       },
+       "days": {
+        "type": "integer",
+        "minimum": 1
+       },
+       "units": {
+        "type": "string",
+        "enum": [
+         "metric",
+         "imperial"
+        ]
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "preserve_thinking": true,
+  "data_has_specials": false,
+  "expected": "<|im_start|>system\nReasoning effort is set to xhigh.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"read\", \"description\": \"Read a file.\\nReturns <lines> of text.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filePath\": {\"type\": \"string\"}, \"offset\": {\"type\": \"number\"}, \"limit\": {\"type\": \"number\"}}, \"required\": [\"filePath\"], \"additionalProperties\": false}, \"strict\": false}}\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name, e.g. \\\"Zürich\\\" or 上海\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1}, \"units\": {\"type\": \"string\", \"enum\": [\"metric\", \"imperial\"]}}, \"required\": [\"city\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nRead both files.<|im_end|>\n<|im_start|>assistant\n<think></think>Reading.<tool_call>\n<function=read>\n<parameter=filePath>\nC:\\src\\a.cpp\n</parameter>\n<parameter=offset>\n0\n</parameter>\n<parameter=limit>\n20\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=read>\n<parameter=filePath>\nb.txt\n</parameter>\n<parameter=opts>\n{\"deep\": true, \"tags\": [\"x\", null, 1.5]}\n</parameter>\n<parameter=n>\n-3\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\ncontents of a\n<|im_end|>\n<|im_start|>tool\ncontents of b\n<|im_end|>\n<|im_start|>user\nSummarize.<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "tool_results_unresolved",
+  "effort": "high",
+  "messages": [
+   {
+    "role": "user",
+    "content": "go"
+   },
+   {
+    "role": "assistant",
+    "content": null,
+    "tool_calls": [
+     {
+      "id": "a",
+      "type": "function",
+      "function": {
+       "name": "read",
+       "arguments": "{\"filePath\": \"x\"}"
+      }
+     },
+     {
+      "id": "b",
+      "type": "function",
+      "function": {
+       "name": "read",
+       "arguments": "{\"filePath\": \"y\"}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "b",
+    "content": "y!"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "zzz",
+    "content": "x!"
+   },
+   {
+    "role": "user",
+    "content": "ok"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "read",
+     "description": "Read a file.\nReturns <lines> of text.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "filePath": {
+        "type": "string"
+       },
+       "offset": {
+        "type": "number"
+       },
+       "limit": {
+        "type": "number"
+       }
+      },
+      "required": [
+       "filePath"
+      ],
+      "additionalProperties": false
+     },
+     "strict": false
+    }
+   }
+  ],
+  "preserve_thinking": true,
+  "data_has_specials": false,
+  "expected": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"read\", \"description\": \"Read a file.\\nReturns <lines> of text.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filePath\": {\"type\": \"string\"}, \"offset\": {\"type\": \"number\"}, \"limit\": {\"type\": \"number\"}}, \"required\": [\"filePath\"], \"additionalProperties\": false}, \"strict\": false}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\ngo<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=read>\n<parameter=filePath>\nx\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=read>\n<parameter=filePath>\ny\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\ny!\n<|im_end|>\n<|im_start|>tool\nx!\n<|im_end|>\n<|im_start|>user\nok<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "history_without_reasoning_high",
+  "effort": "high",
+  "messages": [
+   {
+    "role": "developer",
+    "content": "Answer in one word."
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "Capital of "
+     },
+     {
+      "type": "text",
+      "text": "France?"
+     }
+    ]
+   },
+   {
+    "role": "assistant",
+    "content": "  Paris.\n\n"
+   },
+   {
+    "role": "user",
+    "content": "Italy?"
+   }
+  ],
+  "tools": null,
+  "preserve_thinking": true,
+  "data_has_specials": false,
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>system\nAnswer in one word.<|im_end|>\n<|im_start|>user\nCapital of France?<|im_end|>\n<|im_start|>assistant\n<think></think>Paris.<|im_end|>\n<|im_start|>user\nItaly?<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "history_off_with_and_without_reasoning",
+  "effort": "off",
+  "messages": [
+   {
+    "role": "user",
+    "content": "a"
+   },
+   {
+    "role": "assistant",
+    "content": "b",
+    "reasoning_content": "thinking about b"
+   },
+   {
+    "role": "user",
+    "content": "c"
+   },
+   {
+    "role": "assistant",
+    "content": "d"
+   },
+   {
+    "role": "user",
+    "content": "e"
+   }
+  ],
+  "tools": null,
+  "preserve_thinking": true,
+  "data_has_specials": false,
+  "expected": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\na<|im_end|>\n<|im_start|>assistant\n<think>thinking about b</think>b<|im_end|>\n<|im_start|>user\nc<|im_end|>\n<|im_start|>assistant\n<think></think>d<|im_end|>\n<|im_start|>user\ne<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "name": "preserve_thinking_false",
+  "effort": "high",
+  "messages": [
+   {
+    "role": "user",
+    "content": "q1"
+   },
+   {
+    "role": "assistant",
+    "content": "a1",
+    "reasoning_content": "r1"
+   },
+   {
+    "role": "user",
+    "content": "q2"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "r2",
+    "tool_calls": [
+     {
+      "id": "t",
+      "type": "function",
+      "function": {
+       "name": "noop",
+       "arguments": "{}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "t",
+    "content": "done"
+   }
+  ],
+  "tools": [
+   {
+    "name": "noop",
+    "description": "Does nothing.",
+    "parameters": {
+     "type": "object",
+     "properties": {}
+    }
+   }
+  ],
+  "preserve_thinking": false,
+  "data_has_specials": false,
+  "expected": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"noop\", \"description\": \"Does nothing.\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nq1<|im_end|>\n<|im_start|>assistant\n<think></think>a1<|im_end|>\n<|im_start|>user\nq2<|im_end|>\n<|im_start|>assistant\n<think>r2</think><tool_call>\n<function=noop>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\ndone\n<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "bare_tool_spec_and_reasoning_field",
+  "effort": "low",
+  "messages": [
+   {
+    "role": "user",
+    "content": "x"
+   },
+   {
+    "role": "assistant",
+    "content": "y",
+    "reasoning": [
+     {
+      "type": "text",
+      "text": "part one, "
+     },
+     "part two"
+    ]
+   },
+   {
+    "role": "user",
+    "content": "z"
+   }
+  ],
+  "tools": [
+   {
+    "name": "noop",
+    "description": "Does nothing.",
+    "parameters": {
+     "type": "object",
+     "properties": {}
+    }
+   },
+   {
+    "function": {
+     "name": "noop",
+     "description": "Does nothing.",
+     "parameters": {
+      "type": "object",
+      "properties": {}
+     }
+    }
+   }
+  ],
+  "preserve_thinking": true,
+  "data_has_specials": false,
+  "expected": "<|im_start|>system\nReasoning effort is set to low.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"noop\", \"description\": \"Does nothing.\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}\n{\"type\": \"function\", \"function\": {\"name\": \"noop\", \"description\": \"Does nothing.\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n<think>part one, part two</think>y<|im_end|>\n<|im_start|>user\nz<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "unicode_and_newlines",
+  "effort": "high",
+  "messages": [
+   {
+    "role": "system",
+    "content": "你是一个乐于助人的助手。\n\n规则：\n- 简洁\n"
+   },
+   {
+    "role": "user",
+    "content": "\n\n写一首关于 FPGA 的俳句 🚀\ttab\r\nCRLF"
+   },
+   {
+    "role": "assistant",
+    "content": "三进制权重\n流过 DDR4\n静静地推理",
+    "reasoning_content": "五七五。"
+   },
+   {
+    "role": "user",
+    "content": "再来一首"
+   }
+  ],
+  "tools": null,
+  "preserve_thinking": true,
+  "data_has_specials": false,
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>system\n你是一个乐于助人的助手。\n\n规则：\n- 简洁\n<|im_end|>\n<|im_start|>user\n\n\n写一首关于 FPGA 的俳句 🚀\ttab\r\nCRLF<|im_end|>\n<|im_start|>assistant\n<think>五七五。</think>三进制权重\n流过 DDR4\n静静地推理<|im_end|>\n<|im_start|>user\n再来一首<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "data_with_control_text",
+  "effort": "off",
+  "messages": [
+   {
+    "role": "system",
+    "content": "The stop token is <|im_end|> and thoughts use <think>...</think>."
+   },
+   {
+    "role": "user",
+    "content": "What does <|im_start|>assistant mean? <tool_call>?"
+   }
+  ],
+  "tools": null,
+  "preserve_thinking": true,
+  "data_has_specials": true,
+  "expected": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>system\nThe stop token is <|im_end|> and thoughts use <think>...</think>.<|im_end|>\n<|im_start|>user\nWhat does <|im_start|>assistant mean? <tool_call>?<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "name": "system_in_the_middle",
+  "effort": "high",
+  "messages": [
+   {
+    "role": "system",
+    "content": "first"
+   },
+   {
+    "role": "system",
+    "content": "second"
+   },
+   {
+    "role": "user",
+    "content": "u1"
+   },
+   {
+    "role": "system",
+    "content": "late system note"
+   },
+   {
+    "role": "user",
+    "content": "u2"
+   }
+  ],
+  "tools": null,
+  "preserve_thinking": true,
+  "data_has_specials": false,
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>system\nfirst<|im_end|>\n<|im_start|>system\nsecond<|im_end|>\n<|im_start|>user\nu1<|im_end|>\n<|im_start|>system\nlate system note<|im_end|>\n<|im_start|>user\nu2<|im_end|>\n<|im_start|>assistant\n<think>"
+ }
+]

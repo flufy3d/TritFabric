@@ -1,0 +1,401 @@
+// TritFabric — tritfabric_server building blocks (no engine, no weights read: only the GGUF's tokenizer):
+//   * the ordered JSON reader / writer;
+//   * the C++ Qwen4 chat template vs Jinja2 renderings of the GGUF's own template
+//     (tests/data/chat_template_cases.json, tools/gen_chat_template_cases.py), its token form and the
+//     prefix property the server's prefix cache relies on;
+//   * the generated-output parser (reasoning / answer / tool calls, UTF-8 boundaries);
+//   * the disk prefix cache: round trip, index rebuild, least-recently-used eviction under a byte budget.
+//
+//   test_server_chat [--model <gguf>] [--cases <json>] [--tmp <dir>] [--only json|template|parser|cache]
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "../src/server/chat_template.hpp"
+#include "../src/server/json.hpp"
+#include "../src/server/prefix_cache.hpp"
+#include "tritfabric/gguf_loader.hpp"
+#include "tritfabric/state_cache.hpp"
+#include "tritfabric/tokenizer.hpp"
+
+#ifndef TRITFABRIC_MODEL_GGUF
+#define TRITFABRIC_MODEL_GGUF "models/qwen4-ternary/AitherZeal-35B-v2-PTQ1_0-MoTE.gguf"
+#endif
+#ifndef TRITFABRIC_CHAT_CASES
+#define TRITFABRIC_CHAT_CASES "host/tests/data/chat_template_cases.json"
+#endif
+#ifndef TRITFABRIC_TEST_TMP
+#define TRITFABRIC_TEST_TMP "runs/test-server-chat"
+#endif
+
+using namespace tritfabric;
+using namespace tritfabric::srv;
+namespace fs = std::filesystem;
+
+namespace {
+
+int g_fail = 0, g_checks = 0;
+
+void check(bool ok, const std::string& what) {
+    ++g_checks;
+    if (ok) return;
+    ++g_fail;
+    std::printf("  FAIL: %s\n", what.c_str());
+}
+
+std::string read_file(const fs::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    if (!f) throw std::runtime_error("cannot open " + p.string());
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
+
+void show_diff(const std::string& got, const std::string& want) {
+    size_t i = 0;
+    while (i < got.size() && i < want.size() && got[i] == want[i]) ++i;
+    const size_t b = i > 60 ? i - 60 : 0;
+    std::printf("    first difference at byte %zu\n    want: ...%s\n    got:  ...%s\n", i, js::quoted(want.substr(b, 140)).c_str(),
+                js::quoted(got.substr(b, 140)).c_str());
+}
+
+// ---------------------------------------------------------------------------------------------
+void test_json() {
+    std::printf("[json]\n");
+    const std::string src = R"({"z": 1, "a": [true, false, null, -2.50, 1e3, "x\ny\u00e9\ud83d\ude80\"\\"], "m": {"k2": {}, "k1": []}, "s": "tab\there"})";
+    const js::Value v = js::parse(src);
+    check(v.is_obj() && v.obj.size() == 4 && v.obj[0].first == "z" && v.obj[1].first == "a" && v.obj[2].first == "m", "object keys keep input order");
+    check(v.get("a")->arr[3].str == "-2.50" && v.get("a")->arr[3].num == -2.5, "numbers keep their source text");
+    check(v.get("a")->arr[5].str == "x\ny\xC3\xA9\xF0\x9F\x9A\x80\"\\", "escapes, \\u and surrogate pairs decode to UTF-8");
+    check(js::dumps(v, true) ==
+              "{\"z\": 1, \"a\": [true, false, null, -2.50, 1e3, \"x\\ny\xC3\xA9\xF0\x9F\x9A\x80\\\"\\\\\"], \"m\": {\"k2\": {}, \"k1\": []}, \"s\": \"tab\\there\"}",
+          "pythonic dump (json.dumps separators, ensure_ascii = False)");
+    check(js::dumps(js::parse(js::dumps(v))) == js::dumps(v), "compact dump round trip");
+    check(js::dumps(js::Value::number(42)) == "42" && js::dumps(js::Value::number(0.5)) == "0.5", "number formatting");
+    check(js::quoted(std::string("\x01\x1f", 2)) == "\"\\u0001\\u001f\"", "control characters are \\u-escaped");
+    for (const char* bad : {"", "{", "[1,]", "{\"a\" 1}", "\"abc", "tru", "1 2", "{\"a\":1,}", "\"\\x\""}) {
+        bool threw = false;
+        try {
+            js::parse(bad);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        check(threw, std::string("malformed input is rejected: ") + bad);
+    }
+    std::string deep(1000, '[');
+    bool threw = false;
+    try {
+        js::parse(deep);
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    check(threw, "excessive nesting is rejected, not a stack overflow");
+}
+
+// ---------------------------------------------------------------------------------------------
+void test_template(const Tokenizer& tok, const fs::path& cases_path) {
+    std::printf("[template] %s\n", cases_path.string().c_str());
+    const js::Value cases = js::parse(read_file(cases_path));
+    check(cases.is_arr() && cases.arr.size() >= 10, "golden case file loaded");
+    const int32_t im_end = tok.token_id("<|im_end|>");
+    const std::vector<int32_t> nl = tok.encode("\n", false);
+    for (const js::Value& c : cases.arr) {
+        const std::string name = c.str_or("name", "?");
+        Effort effort = Effort::High;
+        check(parse_effort(c.str_or("effort", ""), effort), name + ": effort");
+        const js::Value* tools = c.get_nn("tools");
+        RenderedPrompt p;
+        try {
+            p = render_chat(tok, *c.get("messages"), tools, effort, c.bool_or("preserve_thinking", true));
+        } catch (const std::exception& e) {
+            check(false, name + ": render threw: " + e.what());
+            continue;
+        }
+        const std::string want = c.str_or("expected", "");
+        const bool same = p.flat == want;
+        check(same, name + ": text equals the Jinja2 rendering of the GGUF template");
+        if (!same) show_diff(p.flat, want);
+        // token form: data without control-token text tokenizes exactly like the flat string with parse_special
+        if (!c.bool_or("data_has_specials", false)) {
+            check(p.tokens == tok.encode(p.flat, true), name + ": tokens == encode(text, parse_special)");
+        } else {
+            check(p.tokens != tok.encode(p.flat, true), name + ": control-token text inside message data stays plain text");
+            check(tok.decode(std::span<const int32_t>(p.tokens), true) == p.flat, name + ": tokens decode back to the text");
+        }
+        check(p.thinking == (effort != Effort::Off), name + ": generation starts inside <think> unless effort is off");
+        // every message ends with <|im_end|> "\n" at its recorded boundary; boundaries ascend
+        bool bounds = p.system_end > 0 && !p.msg_ends.empty() && nl.size() == 1;
+        int32_t prev = 0;
+        for (const int32_t e : p.msg_ends) {
+            bounds = bounds && e > prev && e <= static_cast<int32_t>(p.tokens.size()) && e >= 2 && p.tokens[static_cast<size_t>(e) - 2] == im_end &&
+                     p.tokens[static_cast<size_t>(e) - 1] == nl[0];
+            prev = e;
+        }
+        check(bounds, name + ": message boundaries");
+        // prefix property: the conversation minus its last message renders to a token prefix
+        const js::Value& msgs = *c.get("messages");
+        if (msgs.arr.size() >= 2 && msgs.arr.back().str_or("role", "") == "user" && c.bool_or("preserve_thinking", true)) {
+            js::Value shorter = js::Value::array();
+            shorter.arr.assign(msgs.arr.begin(), msgs.arr.end() - 1);
+            const RenderedPrompt q = render_chat(tok, shorter, tools, effort, true);
+            const size_t body = static_cast<size_t>(q.msg_ends.back());
+            check(body <= p.tokens.size() && std::equal(q.tokens.begin(), q.tokens.begin() + static_cast<std::ptrdiff_t>(body), p.tokens.begin()),
+                  name + ": a shorter conversation is a token prefix of its continuation");
+            check(q.system_end == p.system_end, name + ": the system block does not depend on later messages");
+        }
+    }
+
+    // request errors are BadRequest, not crashes
+    const auto rejects = [&](const char* messages_json, const char* what) {
+        bool bad = false;
+        try {
+            render_chat(tok, js::parse(messages_json), nullptr, Effort::High);
+        } catch (const BadRequest&) {
+            bad = true;
+        } catch (const std::exception&) {
+        }
+        check(bad, std::string("rejected with BadRequest: ") + what);
+    };
+    rejects("[]", "empty messages");
+    rejects("{}", "messages is not an array");
+    rejects("[{\"content\": \"x\"}]", "message without role");
+    rejects("[{\"role\": \"wizard\", \"content\": \"x\"}]", "unknown role");
+    rejects("[{\"role\": \"user\", \"content\": [{\"type\": \"image_url\", \"image_url\": {\"url\": \"x\"}}]}]", "image content");
+    rejects("[{\"role\": \"assistant\", \"tool_calls\": [{\"function\": {\"name\": \"f\", \"arguments\": \"{oops\"}}]}]", "tool arguments that are not JSON");
+
+    Effort e = Effort::High;
+    check(parse_effort("none", e) && e == Effort::Off && parse_effort("medium", e) && e == Effort::High && parse_effort("max", e) &&
+              e == Effort::XHigh && parse_effort("low", e) && e == Effort::Low && !parse_effort("turbo", e),
+          "effort synonyms");
+}
+
+// ---------------------------------------------------------------------------------------------
+struct Parsed {
+    std::string reasoning, content;
+    std::vector<ToolCall> calls;
+    bool utf8_ok = true;
+};
+
+bool valid_utf8(const std::string& s) {
+    for (size_t i = 0; i < s.size();) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        const size_t n = c < 0x80 ? 1 : c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 0;
+        if (n == 0 || i + n > s.size()) return false;
+        for (size_t k = 1; k < n; ++k)
+            if ((static_cast<unsigned char>(s[i + k]) & 0xC0) != 0x80) return false;
+        i += n;
+    }
+    return true;
+}
+
+Parsed run_parser(const Tokenizer& tok, const std::string& generated, bool thinking, const js::Value* tools) {
+    OutputParser parser(tok, thinking, tools);
+    Parsed out;
+    const auto take = [&](Delta& d) {
+        out.utf8_ok = out.utf8_ok && valid_utf8(d.reasoning) && valid_utf8(d.content);
+        out.reasoning += d.reasoning;
+        out.content += d.content;
+        for (ToolCall& c : d.tool_calls) out.calls.push_back(std::move(c));
+    };
+    for (const int32_t t : tok.encode(generated, true)) {
+        Delta d;
+        parser.feed(t, d);
+        take(d);
+    }
+    Delta d;
+    parser.finish(d);
+    take(d);
+    return out;
+}
+
+void test_parser(const Tokenizer& tok) {
+    std::printf("[parser]\n");
+    const js::Value tools = js::parse(R"([{"type": "function", "function": {"name": "read", "parameters": {"type": "object", "properties": {
+        "filePath": {"type": "string"}, "limit": {"type": "number"}, "flags": {"type": "array"}, "note": {"type": ["string", "null"]}}}}}])");
+    {
+        const Parsed p = run_parser(tok, "\nLet me think.\nTwo lines.\n</think>\n\nHello, world!\n", true, nullptr);
+        check(p.reasoning == "Let me think.\nTwo lines." && p.content == "Hello, world!" && p.calls.empty(), "reasoning / answer split, both trimmed");
+    }
+    {
+        const Parsed p = run_parser(tok, "Just an answer.", false, nullptr);
+        check(p.reasoning.empty() && p.content == "Just an answer.", "effort off: everything is answer text");
+    }
+    {
+        const std::string text = "三进制权重 🚀 流过 DDR4，Zürich naïve — ok";
+        const Parsed p = run_parser(tok, text + "</think>" + text, true, nullptr);
+        check(p.utf8_ok && p.reasoning == text && p.content == text, "multi-byte characters never split across deltas");
+    }
+    {
+        const Parsed p = run_parser(tok,
+                                    "Need the file.</think>Reading it.\n\n<tool_call>\n<function=read>\n<parameter=filePath>\nC:\\src\\main.cpp\n</parameter>\n"
+                                    "<parameter=limit>\n20\n</parameter>\n<parameter=flags>\n[\"a\", 2]\n</parameter>\n<parameter=note>\n123\n</parameter>\n"
+                                    "</function>\n</tool_call>",
+                                    true, &tools);
+        check(p.reasoning == "Need the file." && p.content == "Reading it." && p.calls.size() == 1, "tool call after text");
+        if (p.calls.size() == 1) {
+            check(p.calls[0].name == "read" && p.calls[0].id.rfind("call_", 0) == 0, "tool call name and id");
+            check(p.calls[0].arguments == R"({"filePath":"C:\\src\\main.cpp","limit":20,"flags":["a",2],"note":"123"})",
+                  "arguments typed by the tool schema: " + p.calls[0].arguments);
+        }
+    }
+    {
+        const Parsed p = run_parser(tok,
+                                    "<tool_call>\n<function=read>\n<parameter=filePath>\na.txt\n</parameter>\n</function>\n</tool_call>\n"
+                                    "<tool_call>\n<function=write>\n<parameter=content>\nline 1\n</parameter> is not the end\nline 3\n\n</parameter>\n"
+                                    "<parameter=count>\n7\n</parameter>\n</function>\n</tool_call>",
+                                    false, &tools);
+        check(p.content.empty() && p.calls.size() == 2, "two calls, the whitespace between them is not answer text");
+        if (p.calls.size() == 2) {
+            check(p.calls[0].id != p.calls[1].id, "distinct call ids");
+            check(p.calls[1].arguments == R"({"content":"line 1\n</parameter> is not the end\nline 3\n","count":7})",
+                  "multi-line value containing a closing tag; unknown tool: JSON-looking values are parsed: " + p.calls[1].arguments);
+        }
+    }
+    {
+        const Parsed p = run_parser(tok, "thinking<tool_call>\n{\"name\": \"read\", \"arguments\": {\"filePath\": \"x\"}}\n</tool_call>", true, &tools);
+        check(p.reasoning == "thinking" && p.calls.size() == 1 && p.calls[0].arguments == R"({"filePath":"x"})",
+              "a call straight out of the reasoning block, JSON form");
+    }
+    {
+        const Parsed p = run_parser(tok, "<tool_call>\n<function=read>\n<parameter=filePath>\nunfinished", false, &tools);
+        check(p.calls.size() == 1 && p.calls[0].arguments == R"({"filePath":"unfinished"})", "a call cut off by the token limit is still delivered");
+    }
+    // a rendered assistant turn parses back to what was rendered
+    {
+        const js::Value msgs = js::parse(R"([{"role": "user", "content": "go"}, {"role": "assistant", "content": "On it.", "reasoning_content": "plan",
+            "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read", "arguments": "{\"filePath\": \"a b.txt\", \"limit\": 5}"}}]}])");
+        const RenderedPrompt p = render_chat(tok, msgs, &tools, Effort::High);
+        const std::string open = "<|im_start|>assistant\n<think>";
+        const size_t b = p.flat.find(open, p.flat.find("<|im_start|>user"));
+        const size_t e = p.flat.find("<|im_end|>", b);
+        const Parsed back = run_parser(tok, p.flat.substr(b + open.size(), e - b - open.size()), true, &tools);
+        check(back.reasoning == "plan" && back.content == "On it." && back.calls.size() == 1 && back.calls[0].name == "read" &&
+                  back.calls[0].arguments == R"({"filePath":"a b.txt","limit":5})",
+              "render -> parse round trip of an assistant turn");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+void test_cache(const fs::path& tmp) {
+    std::printf("[cache] %s\n", tmp.string().c_str());
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    const uint64_t hash = 0x5EEDF00Dull;
+    StateCache st(256);
+    const auto fill = [&](int32_t n, int32_t salt) {
+        std::vector<int32_t> toks(static_cast<size_t>(n));
+        for (int32_t i = 0; i < n; ++i) toks[static_cast<size_t>(i)] = 1000 + (i * 7 + salt) % 5000;
+        st.clear();
+        std::memcpy(st.tokens(), toks.data(), toks.size() * sizeof(int32_t));
+        st.gdn_state(3)[17] = static_cast<float>(salt) + 0.25f;
+        st.set_n_past(n);
+        return toks;
+    };
+    const std::vector<float> logits(static_cast<size_t>(cfg::N_VOCAB), 0.5f);
+
+    uint64_t one = 0;
+    {
+        PrefixCache probe(tmp, uint64_t{1} << 40, hash);
+        const std::vector<int32_t> a = fill(64, 1);
+        probe.save(st, a, logits, PrefixCache::Kind::System);
+        one = probe.stats().bytes;
+        check(one > (uint64_t{32} << 20) && probe.stats().entries == 1, "a snapshot holds the recurrent state (tens of MiB)");
+    }
+    fs::remove_all(tmp, ec);
+
+    // budget: two and a half snapshots
+    const uint64_t budget = one * 5 / 2;
+    std::vector<int32_t> a, b, c, d;
+    {
+        PrefixCache cache(tmp, budget, hash);
+        a = fill(64, 1);
+        cache.save(st, a, logits, PrefixCache::Kind::System);
+        const uint64_t digest_a = st.digest();
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        b = fill(96, 2);
+        cache.save(st, b, logits, PrefixCache::Kind::System);
+        check(cache.stats().entries == 2 && cache.stats().evictions == 0, "two snapshots fit the budget");
+
+        // prompt = a + tail: a is the longest matching prefix, b does not match
+        std::vector<int32_t> prompt = a;
+        prompt.insert(prompt.end(), {7, 8, 9});
+        const PrefixCache::Entry* hit = cache.best_match(prompt, static_cast<int32_t>(prompt.size()));
+        check(hit && hit->tokens == a, "best_match finds the stored prefix");
+        check(cache.best_match(prompt, 63) == nullptr, "best_match honours the length limit");
+        check(cache.contains(a) && !cache.contains(prompt), "contains is exact");
+
+        st.clear();
+        std::vector<float> lg;
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        cache.load(*hit, st, &lg);  // refreshes a: b is now the least recently used
+        check(st.n_past() == 64 && st.digest() == digest_a && lg.size() == logits.size() && lg[5] == 0.5f, "load restores the state bit for bit, with its logits row");
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        c = fill(80, 3);
+        cache.save(st, c, logits, PrefixCache::Kind::System);
+        check(cache.stats().entries == 2 && cache.stats().evictions == 1 && cache.stats().bytes <= budget, "over budget: one snapshot is evicted");
+        check(cache.contains(a) && !cache.contains(b) && cache.contains(c), "the least recently used snapshot went, the refreshed one stayed");
+    }
+    {
+        PrefixCache cache(tmp, budget, hash);  // a restart rebuilds the index from the token files
+        check(cache.stats().entries == 2 && cache.contains(a) && cache.contains(c), "index rebuilt from disk after a restart");
+        PrefixCache other(tmp, budget, hash + 1);
+        check(other.stats().entries == 0, "another model's snapshots are ignored");
+
+        // a conversation snapshot replaces the earlier point of the same conversation
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        d = fill(40, 4);
+        cache.save(st, d, logits, PrefixCache::Kind::Conversation);
+        std::vector<int32_t> d2 = fill(72, 4);
+        check(std::equal(d.begin(), d.end(), d2.begin()), "test setup: d is a prefix of d2");
+        cache.save(st, d2, logits, PrefixCache::Kind::Conversation);
+        check(!cache.contains(d) && cache.contains(d2), "a longer conversation snapshot supersedes the shorter one");
+        check(cache.stats().bytes <= budget, "still within the budget");
+
+        size_t files = 0;
+        for (const auto& de : fs::directory_iterator(tmp)) files += de.is_regular_file();
+        check(files == cache.stats().entries * 2, "no stray files: one .tfss + one .tok per snapshot");
+    }
+    {
+        PrefixCache off(tmp / "never-created", 0, hash);
+        check(!off.enabled() && !fs::exists(tmp / "never-created"), "a zero budget disables the cache");
+    }
+    fs::remove_all(tmp, ec);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    std::string model = TRITFABRIC_MODEL_GGUF, cases = TRITFABRIC_CHAT_CASES, tmp = TRITFABRIC_TEST_TMP, only;
+    for (int i = 1; i + 1 < argc; i += 2) {
+        const std::string a = argv[i];
+        if (a == "--model") model = argv[i + 1];
+        else if (a == "--cases") cases = argv[i + 1];
+        else if (a == "--tmp") tmp = argv[i + 1];
+        else if (a == "--only") only = argv[i + 1];
+        else {
+            std::fprintf(stderr, "usage: test_server_chat [--model <gguf>] [--cases <json>] [--tmp <dir>] [--only json|template|parser|cache]\n");
+            return 2;
+        }
+    }
+    try {
+        if (only.empty() || only == "json") test_json();
+        if (only.empty() || only == "template" || only == "parser") {
+            const GgufFile gguf(model);
+            const Tokenizer tok(gguf);
+            if (only.empty() || only == "template") test_template(tok, cases);
+            if (only.empty() || only == "parser") test_parser(tok);
+        }
+        if (only.empty() || only == "cache") test_cache(tmp);
+    } catch (const std::exception& e) {
+        std::printf("EXCEPTION: %s\n", e.what());
+        return 1;
+    }
+    std::printf("%s: %d checks, %d failed\n", g_fail ? "FAILED" : "PASSED", g_checks, g_fail);
+    return g_fail ? 1 : 0;
+}

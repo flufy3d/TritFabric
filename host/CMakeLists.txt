@@ -324,6 +324,43 @@ foreach(_t tritfabric bench_decode_profile)
     target_compile_definitions(${_t} PRIVATE "TRITFABRIC_ORACLE_ROOT=\"${TRITFABRIC_ORACLE_ROOT}\"")
 endforeach()
 
+# OpenAI-compatible HTTP server (tritfabric_server.exe): Winsock HTTP/1.1 + SSE, the Qwen4 chat template in C++
+# (reasoning efforts, XML tool calls), sampling + lossless n-gram speculation, and the three-layer prefix reuse
+# (live state, RAM recurrent checkpoints, size-bounded disk snapshot cache). Started by scripts/start_server.ps1.
+add_library(tritfabric_server_lib STATIC
+    src/server/chat_template.cpp
+    src/server/prefix_cache.cpp
+    src/server/http.cpp
+)
+target_link_libraries(tritfabric_server_lib PUBLIC tritfabric_core)
+if (WIN32)
+    target_link_libraries(tritfabric_server_lib PUBLIC ws2_32)
+endif()
+add_executable(tritfabric_server
+    src/server/server_main.cpp
+)
+target_link_libraries(tritfabric_server PRIVATE tritfabric_server_lib tritfabric_fpga1768)
+if (WIN32)
+    target_link_libraries(tritfabric_server PRIVATE psapi)
+endif()
+target_compile_definitions(tritfabric_server PRIVATE
+    "TRITFABRIC_MODEL_GGUF=\"${TRITFABRIC_MODEL_GGUF}\""
+    "TRITFABRIC_ORACLE_ROOT=\"${TRITFABRIC_ORACLE_ROOT}\""
+)
+# JSON, chat template vs Jinja2 goldens of the GGUF's template, output parser, disk prefix cache (LRU budget);
+# maps the GGUF for its tokenizer only (no weights are read, no engine is built)
+add_executable(test_server_chat
+    tests/test_server_chat.cpp
+)
+target_link_libraries(test_server_chat PRIVATE tritfabric_server_lib)
+target_compile_definitions(test_server_chat PRIVATE
+    "TRITFABRIC_MODEL_GGUF=\"${TRITFABRIC_MODEL_GGUF}\""
+    "TRITFABRIC_CHAT_CASES=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/data/chat_template_cases.json\""
+    "TRITFABRIC_TEST_TMP=\"${CMAKE_BINARY_DIR}/test-server-chat\""
+)
+add_test(NAME server_chat COMMAND test_server_chat)
+set_tests_properties(server_chat PROPERTIES TIMEOUT 600)
+
 add_executable(fpga_gate_g4_verify
     tools/fpga_gate_g4_verify.cpp
 )
@@ -390,7 +427,7 @@ if (TRITFABRIC_PGO_USE AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
     set(_tf_pgo_untrained
         test_toolchain_smoke test_gguf_and_pool test_layer_oracle test_qsa_kernels test_ptq1_xbyak
         test_trunk_xbyak bench_qsa_kernels test_snapshot_and_spec fpga_pack_weights fpga_export_golden
-        test_fpga_packer fpga_gate_g4_verify test_fpga1768_backend)
+        test_fpga_packer fpga_gate_g4_verify test_fpga1768_backend tritfabric_server test_server_chat)
     if (TRITFABRIC_BUILD_ORACLE_TOOLS)
         list(APPEND _tf_pgo_untrained oracle_dumper)
     endif()
@@ -399,7 +436,8 @@ if (TRITFABRIC_PGO_USE AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
     endforeach()
     # The FPGA libraries (WP-2.1 packers, WP-3.1a transport / ring / backend / Gate G4) never run in
     # the PGO training workload, so their files have no profile records at all.
-    foreach(_t tritfabric_fpga tritfabric_fpga1768)
+    # ... and neither do the server sources
+    foreach(_t tritfabric_fpga tritfabric_fpga1768 tritfabric_server_lib tritfabric_server test_server_chat)
         target_compile_options(${_t} PRIVATE -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date)
     endforeach()
 endif()
