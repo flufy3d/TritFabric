@@ -99,7 +99,7 @@ void PrefixCache::scan() {
             continue;
         }
         if (h.model_hash != model_hash_) continue;  // another model's entry: not ours to use or delete
-        e.kind = h.kind == 1 ? Kind::Conversation : Kind::System;
+        e.kind = h.kind == 1 ? Kind::Conversation : h.kind == 2 ? Kind::Branch : Kind::System;
         e.bytes = size_of(snap) + size_of(p);
         e.last_used = ticks_of(p);
         entries_.push_back(std::move(e));
@@ -119,6 +119,17 @@ bool PrefixCache::contains(std::span<const int32_t> tokens) const {
     for (const Entry& e : entries_)
         if (e.tokens.size() == tokens.size() && is_prefix(e.tokens, tokens)) return true;
     return false;
+}
+
+int32_t PrefixCache::branch_point(std::span<const int32_t> prompt) const {
+    size_t best = 0;
+    for (const Entry& e : entries_) {
+        const size_t m = std::min(e.tokens.size(), prompt.size());
+        size_t c = 0;
+        while (c < m && e.tokens[c] == prompt[c]) ++c;
+        if (c < m) best = std::max(best, c);  // c == m: one of the two is a prefix of the other, they do not part
+    }
+    return static_cast<int32_t>(best);
 }
 
 void PrefixCache::refresh(const std::string& id) {

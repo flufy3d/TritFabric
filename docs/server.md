@@ -152,17 +152,25 @@ computes the part of its prompt that no cache covers. Three layers, checked on e
 | Layer | What it holds | Hit when | Cost of a hit |
 |---|---|---|---|
 | **live** | the state of the last request, generated tokens included | the new prompt extends it (the client sends the previous turn back unchanged, reasoning included) | nothing |
-| **RAM checkpoint** | the 63 MiB recurrent state at the end of each of the last 3 prompts (`--ram-checkpoints`) | the new prompt shares that prompt but not what was generated after it (reasoning not sent back, answer regenerated or edited) | ~10 ms |
+| **RAM checkpoint** | the 63 MiB recurrent state at the end of each of the last 3 prompts (`--ram-checkpoints`), and at a branch point (below) | the new prompt shares that prompt but not what was generated after it (reasoning not sent back, answer regenerated or edited), or shares the opening up to the branch point | ~10 ms |
 | **disk snapshot** | full state files in `runs\server-cache` (survive restarts) | the new prompt starts with a stored prefix that is at least 256 tokens longer than what RAM offers | ~0.1 s per 10k tokens from the OS file cache |
 
-Disk snapshots are written at three points:
+Disk snapshots are written at four points:
 
 - **system prefix**: the end of the leading system block (reasoning effort + tool definitions + system prompt), the
   first time a setup is seen. A new session with the same client, project and effort starts from it;
 - **prompt**: right after a prefill that had to compute at least 4,096 new tokens (`--cache-save-new`);
 - **conversation**: when a different prompt arrives (another session, or a client's side request) or the server
   stops, the conversation the engine is leaving is parked at its last prompt. A newer parked point of the same
-  conversation replaces the older one.
+  conversation replaces the older one;
+- **branch point**: a prompt that shares a long opening with a cached prompt and then parts from it — the same
+  client in another working directory or on another day (the system prompts differ in their last ~130 of ~9,800
+  tokens), the same document with another question. The recurrent state exists only while the prefill passes a
+  position, so the prompt that parts still computes its prefix, and the server pauses that prefill inside the shared
+  opening (at the last multiple of 256 tokens, so that prompts parting within a few tokens of each other share one
+  point) to write a snapshot. The next prompt with that opening starts there and computes at most 255 tokens plus
+  its own tail. A branch point is written only when it is at least `--cache-min-tokens` ahead of what the request
+  restored.
 
 Prefixes shorter than 1,024 tokens (`--cache-min-tokens`) are never written: recomputing them is cheaper than a file.
 
@@ -171,9 +179,10 @@ Prefixes shorter than 1,024 tokens (`--cache-min-tokens`) are never written: rec
 **least recently used snapshots are deleted first** (a hit refreshes a snapshot; the one just written is kept).
 Deleting `runs\server-cache` at any time is safe.
 
-What does *not* hit the cache: a prompt that differs early (another effort, a changed tool list or system prompt — some
-clients put the date or a file tree there), and history that the client rewrites (pruned or summarized tool results):
-the prompt is then recomputed from the last point that still matches.
+What does *not* hit the cache: a prompt that differs early (another effort, a changed tool list), and the first
+prompt that parts from a cached one (a system prompt with a new date or working directory at its end, history the
+client rewrote, a second question about a document): it is recomputed from the last saved point that still matches.
+A state can be resumed only exactly at a saved point, never between two.
 
 ## opencode
 
@@ -215,7 +224,10 @@ Tested with opencode 2.3.2. Add the provider to `~/.config/opencode/opencode.jso
   what lets the next request continue the live state instead of rewinding to a checkpoint.
 - Keep `limit.context` equal to the server's `-Ctx`; opencode compacts the conversation before it overflows.
 - opencode's system prompt and tool definitions are about 10k tokens. The first request of a setup computes them
-  (~1.8 min at 95 tok/s on the FPGA box), every later session restores them from the disk cache in ~0.1 s.
+  (~1.8 min at 95 tok/s on the FPGA box), every later session restores them from the disk cache in ~0.1 s. The
+  working directory and the date sit at the end of that prompt: the second project (or day) computes it once more
+  and leaves a branch point, from the third on a new project starts from that point and computes a few hundred
+  tokens.
 - On the first message of a session opencode also asks the same model for a title (a second, small request). The
   server queues it, parks the main conversation on disk if it has to switch, and restores it afterwards. To keep it
   off the local model, point the title agent at another one: `"agents": { "title": { "model": "<provider>/<model>" } }`.

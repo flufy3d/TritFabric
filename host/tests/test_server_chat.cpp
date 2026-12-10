@@ -4,7 +4,7 @@
 //     (tests/data/chat_template_cases.json, tools/gen_chat_template_cases.py), its token form and the
 //     prefix property the server's prefix cache relies on;
 //   * the generated-output parser (reasoning / answer / tool calls, UTF-8 boundaries);
-//   * the disk prefix cache: round trip, index rebuild, least-recently-used eviction under a byte budget;
+//   * the disk prefix cache: round trip, index rebuild, least-recently-used eviction under a byte budget, branch points;
 //   * the sampler: defaults per reasoning effort, greedy / temperature / top-k / top-p.
 //
 //   test_server_chat [--model <gguf>] [--cases <json>] [--tmp <dir>] [--only json|template|parser|cache|sampler]
@@ -424,6 +424,53 @@ void test_cache(const fs::path& tmp) {
     {
         PrefixCache off(tmp / "never-created", 0, hash);
         check(!off.enabled() && !fs::exists(tmp / "never-created"), "a zero budget disables the cache");
+    }
+    fs::remove_all(tmp, ec);
+
+    // Branch points: two prompts that share a long opening and then part (system prompts that differ only at the end,
+    // one document with two questions). The server saves a snapshot inside the shared opening while the second
+    // prompt's prefill passes it; a third prompt with that opening starts there.
+    {
+        const auto put = [&](const std::vector<int32_t>& toks) {
+            st.clear();
+            std::memcpy(st.tokens(), toks.data(), toks.size() * sizeof(int32_t));
+            st.set_n_past(static_cast<int32_t>(toks.size()));
+        };
+        const auto with_tail = [](std::vector<int32_t> head, size_t keep, int32_t tail_first, size_t tail_len) {
+            head.resize(keep);
+            for (size_t i = 0; i < tail_len; ++i) head.push_back(tail_first + static_cast<int32_t>(i));
+            return head;
+        };
+        PrefixCache cache(tmp, uint64_t{1} << 40, hash);
+        const std::vector<int32_t> first = fill(96, 7);  // tokens 1000 .. 5999
+        cache.save(st, first, logits, PrefixCache::Kind::System);
+        const std::vector<int32_t> second = with_tail(first, 70, 7000, 30);
+        check(cache.branch_point(second) == 70, "branch_point: the length of the opening shared with an entry the prompt parts from");
+        check(cache.branch_point(with_tail(first, 96, 7000, 10)) == 0, "branch_point: an entry that is a prefix of the prompt is not a branch");
+        check(cache.branch_point(std::span<const int32_t>(first.data(), 50)) == 0, "branch_point: neither is an entry that continues the whole prompt");
+        check(cache.branch_point(with_tail(first, 0, 7000, 40)) == 0, "branch_point: nothing shared");
+
+        const std::vector<int32_t> point(second.begin(), second.begin() + 64);  // the grid point inside the shared opening
+        put(point);
+        cache.save(st, point, logits, PrefixCache::Kind::Branch);
+        const std::vector<int32_t> third = with_tail(first, 66, 8000, 30);
+        const PrefixCache::Entry* hit = cache.best_match(third, static_cast<int32_t>(third.size()));
+        check(hit && hit->kind == PrefixCache::Kind::Branch && hit->tokens == point, "a third prompt with the same opening starts from the branch point");
+        check(cache.branch_point(third) == 66, "branch_point looks at every entry (the longest shared opening wins)");
+
+        // conversations that run through the branch point supersede each other, never the point
+        const std::vector<int32_t> conv1 = with_tail(point, 64, 9000, 20), conv2 = with_tail(conv1, 84, 9500, 20);
+        put(conv1);
+        cache.save(st, conv1, logits, PrefixCache::Kind::Conversation);
+        put(conv2);
+        cache.save(st, conv2, logits, PrefixCache::Kind::Conversation);
+        check(cache.contains(point) && !cache.contains(conv1) && cache.contains(conv2), "a conversation snapshot never replaces a branch point");
+    }
+    {
+        PrefixCache cache(tmp, uint64_t{1} << 40, hash);
+        size_t branches = 0;
+        for (const PrefixCache::Entry& e : cache.entries()) branches += e.kind == PrefixCache::Kind::Branch && e.tokens.size() == 64;
+        check(cache.stats().entries == 3 && branches == 1, "the branch point keeps its kind across a restart");
     }
     fs::remove_all(tmp, ec);
 }

@@ -22,8 +22,11 @@
 //                     shares the prompt but not the generated turn (reasoning dropped by the client, a
 //                     regenerated or edited answer) rewinds to it;
 //   3. disk snapshots PrefixCache (prefix_cache.hpp): the end of the system block (effort + tools + system
-//                     prompt) of every setup seen, and the conversation the engine leaves when another one
-//                     arrives. Bounded by --cache-max-gb, least recently used entries are deleted first.
+//                     prompt) of every setup seen, the conversation the engine leaves when another one
+//                     arrives, and a branch point where a prompt parts from a cached one after a long shared
+//                     opening (it can only be written while the prefill passes it: the recurrent state exists
+//                     at no other time). Bounded by --cache-max-gb, least recently used entries are deleted
+//                     first.
 //
 // Decoding samples from the model's own distribution (temperature / top-k / top-p, defaults per reasoning effort in
 // sampling.hpp; temperature 0 = greedy) and keeps the WP-1.5 n-gram speculation: K drafts are
@@ -82,6 +85,10 @@ constexpr const char* kDefaultModel = "models/qwen4-ternary/AitherZeal-35B-v2-PT
 constexpr size_t NV = static_cast<size_t>(cfg::N_VOCAB);
 // a disk snapshot is restored only when it saves at least this many tokens over what RAM offers
 constexpr int32_t kDiskMargin = 256;
+// A branch-point snapshot is written at the last multiple of this many tokens inside the shared opening, not at
+// the exact token where two prompts part: prompts that part within a few tokens of each other (a working
+// directory, a date) then share one point, at the price of recomputing less than this many tokens after it.
+constexpr int32_t kBranchGrid = 256;
 
 struct Options {
     std::string model = kDefaultModel;
@@ -162,7 +169,8 @@ void usage() {
                  "                      a token generated earlier in the response loses P once and F per occurrence from its logit\n"
                  "  --cache-max-gb:     disk budget of the prefix snapshot cache; least recently used entries are deleted\n"
                  "                      first (0 = no disk cache)\n"
-                 "  --cache-min-tokens: shortest prefix that is worth a disk snapshot\n"
+                 "  --cache-min-tokens: shortest prefix that is worth a disk snapshot; also how far ahead of the restored prefix the\n"
+                 "                      point where a prompt parts from a cached one must be to get a snapshot of its own\n"
                  "  --cache-save-new:   a prompt that needed at least N newly computed tokens is saved right after its prefill\n"
                  "  --ram-checkpoints:  recurrent-state checkpoints kept in RAM (63 MiB each; 0 = none)\n"
                  "  --no-prefault:      do not read the hot weights (trunk, lm_head, routed experts: ~10.4 GiB) into memory at startup\n"
@@ -733,12 +741,34 @@ void Session::prepare(const std::vector<int32_t>& prompt, int32_t system_end, co
     if (pos < P) {
         const bool pf_map = fsess_ && fsess_->want_prefill(P - pos);
         eng_->pool().set_active(o_.threads_prefill);
+        // Points inside the prompt where the prefill pauses to write a snapshot (a state can only be saved while
+        // the engine is at it): the end of a system block not seen before, and the branch point, the place where
+        // this prompt parts from a cached one. The prompt that parts pays for its prefill; the next one that
+        // shares the opening starts from the branch point. Worth a file only when it is at least
+        // --cache-min-tokens ahead of what this request restored.
+        struct Stop {
+            int32_t at = 0;
+            PrefixCache::Kind kind = PrefixCache::Kind::System;
+            const char* what = "";
+        };
+        std::array<Stop, 2> stops{};
+        size_t n_stops = 0;
+        if (cache_->enabled()) {
+            const auto cached = [&](int32_t at) { return cache_->contains(std::span<const int32_t>(prompt.data(), static_cast<size_t>(at))); };
+            const int32_t branch = cache_->branch_point(prompt) / kBranchGrid * kBranchGrid;
+            if (branch >= pos + o_.cache_min_tokens && branch < P && branch != system_end && !cached(branch))
+                stops[n_stops++] = Stop{branch, PrefixCache::Kind::Branch, "branch-point"};
+            if (system_end > pos && system_end < P && system_end >= o_.cache_min_tokens && !cached(system_end))
+                stops[n_stops++] = Stop{system_end, PrefixCache::Kind::System, "system-prefix"};
+            if (n_stops == 2 && stops[1].at < stops[0].at) std::swap(stops[0], stops[1]);
+        }
         try {
             if (pf_map) fsess_->enter(fpga::FpgaSession::Phase::Prefill, *eng_);
-            if (cache_->enabled() && system_end > pos && system_end < P && system_end >= o_.cache_min_tokens &&
-                !cache_->contains(std::span<const int32_t>(prompt.data(), static_cast<size_t>(system_end)))) {
-                prefill(prompt, system_end, alive, progress, pos);
-                rep.saved += save_disk(PrefixCache::Kind::System, "system-prefix");
+            for (size_t i = 0; i < n_stops; ++i) {
+                prefill(prompt, stops[i].at, alive, progress, pos);
+                rep.saved += save_disk(stops[i].kind, stops[i].what);
+                // a branch point also stays in RAM: the next question about the same document rewinds to it
+                if (stops[i].kind == PrefixCache::Kind::Branch) checkpoint_here();
                 if (alive && !alive()) throw Cancelled{};
             }
             prefill(prompt, P, alive, progress, pos);

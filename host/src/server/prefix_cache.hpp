@@ -10,7 +10,10 @@
 //
 // Kinds: System = the end of a prompt's leading system block (reasoning effort + tool list + system prompt),
 // shared by every conversation of one client setup; Conversation = a conversation's latest prompt, written
-// when the engine has to leave it. A newer Conversation entry replaces the ones it extends.
+// when the engine has to leave it. A newer Conversation entry replaces the ones it extends. Branch = a point
+// inside a prompt, just before the place where it parted from a cached prompt (two setups whose system
+// prompts differ only at the end, the same document with another question): the next prompt that shares
+// that opening starts from it. Like System it is shared, so nothing replaces it.
 #pragma once
 
 #include <cstdint>
@@ -25,7 +28,7 @@ namespace tritfabric::srv {
 
 class PrefixCache {
 public:
-    enum class Kind : uint32_t { System = 0, Conversation = 1 };
+    enum class Kind : uint32_t { System = 0, Conversation = 1, Branch = 2 };
     struct Entry {
         std::string id;
         Kind kind = Kind::System;
@@ -48,6 +51,9 @@ public:
     // entries, and a save also evicts and appends. Look the entry up again after either.
     const Entry* best_match(std::span<const int32_t> prompt, int32_t max_tokens) const;
     bool contains(std::span<const int32_t> tokens) const;
+    // Length of the longest prefix prompt shares with an entry it then parts from, 0 when there is none. Entries
+    // that are a prefix of the prompt (best_match's candidates) or that continue the whole prompt do not count.
+    int32_t branch_point(std::span<const int32_t> prompt) const;
     // Marks an entry as just used, so that the next save() does not evict it.
     void refresh(const std::string& id);
     // Writes the state (which must be at tokens.size()) as an entry, then enforces the budget.
