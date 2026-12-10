@@ -276,10 +276,11 @@ restored afterwards: read the Hardware Lab's
 [build-and-program notes](https://github.com/flufy3d/MS-FPGA1768-Hardware-Lab/blob/main/docs/toolchain/build-and-program.md)
 first. After the write the FPGA runs the loader, not the shell: power-cycle the machine, or load `tf_shell.sof` over
 JTAG once more and warm-reboot. On the reference card the flash was written on 2026-12-10 (loader 8 min 10 s, erase +
-program 8 min 13 s, CRC verification passed; `tf_shell.jic` is 134,217,969 bytes, SHA-256 `A2C61B4F...9BCDDB`); the
-same flow booted the Hardware Lab's DDR4 shell from flash on that card, and the first power-up from the `tf_shell`
-image had not been made when this was written. If a card does not come up from flash, JTAG still works: load the
-`.sof` as before.
+program 8 min 13 s, CRC verification passed; `tf_shell.jic` is 134,217,969 bytes, SHA-256 `A2C61B4F...9BCDDB`). After
+a full power-off the card came up from flash by itself: Windows enumerated `1172:E003` at Gen3 x8 during boot with no
+JTAG operation, `start_server.ps1` picked the FPGA backend, Gate G4 passed (78 / 78 golden vectors exact, DDR4 read
+36.47 GB/s, both channels calibrated) and 40 seeded answers matched the run made before the write text for text. If a
+card does not come up from flash, JTAG still works: load the `.sof` as before.
 
 **The model called a tool with a missing argument / repeated itself.**
 That is the model, not the transport: `--dump-dir <dir>` writes every request and the raw generated text, and the
