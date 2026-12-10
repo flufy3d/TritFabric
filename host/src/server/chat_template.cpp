@@ -365,6 +365,23 @@ bool param_is_string(const js::Value* tools, std::string_view fn_name, std::stri
     return false;
 }
 
+// Parameter names of a tool in its JSON Schema, in schema order (empty when the tool or its schema is unknown).
+std::vector<std::string> tool_param_names(const js::Value* tools, std::string_view fn_name) {
+    std::vector<std::string> names;
+    if (!tools || !tools->is_arr()) return names;
+    for (const js::Value& tool : tools->arr) {
+        const js::Value* fn = tool.get("function");
+        const js::Value& f = fn && fn->is_obj() ? *fn : tool;
+        if (f.str_or("name", "") != fn_name) continue;
+        const js::Value* params = f.get("parameters");
+        const js::Value* props = params ? params->get("properties") : nullptr;
+        if (props && props->is_obj())
+            for (const auto& kv : props->obj) names.push_back(kv.first);
+        break;
+    }
+    return names;
+}
+
 bool looks_like_json(std::string_view v) {
     if (v.empty()) return false;
     const char c = v.front();
@@ -400,22 +417,68 @@ bool parse_tool_call(std::string_view body, const js::Value* tools, ToolCall& ou
     if (end == std::string_view::npos || end < name_e) end = body.size();
 
     js::Value args = js::Value::object();
+    // An opener is "<parameter=KEY>" or, to recover from a slip the model makes in long calls, a bare "<KEY>" naming a
+    // parameter of this tool's schema that has no value yet: "<parameter=path>\nindex.html\n</parameter>\n<content>\n...".
+    // Without the recovery the whole file lands in "path", "content" is missing, and an agent retries the same call.
+    const std::vector<std::string> names = tool_param_names(tools, out.name);
+    struct Opener {
+        size_t at = std::string_view::npos;
+        size_t val_b = 0;
+        std::string key;
+        bool bare = false;
+    };
+    const auto bare_key_at = [&](size_t r) -> const std::string* {
+        if (r >= end || body[r] != '<') return nullptr;
+        for (const std::string& n : names) {
+            if (r + n.size() + 2 <= end && body.compare(r + 1, n.size(), n) == 0 && body[r + 1 + n.size()] == '>' && !args.get(n)) return &n;
+        }
+        return nullptr;
+    };
+    const auto next_opener = [&](size_t from) {
+        Opener o;
+        const size_t p = body.find("<parameter=", from);
+        if (p != std::string_view::npos && p < end) {
+            const size_t key_e = body.find('>', p + 11);
+            if (key_e != std::string_view::npos && key_e < end) {
+                o.at = p;
+                o.key = std::string(trim(body.substr(p + 11, key_e - p - 11)));
+                o.val_b = key_e + 1;
+            }
+        }
+        // a bare opener counts only where a parameter may start: right after the function tag or a closing tag
+        size_t r = from;
+        while (r < end && is_ws(body[r])) ++r;
+        if (r < o.at) {
+            if (const std::string* n = bare_key_at(r)) {
+                o.at = r;
+                o.key = *n;
+                o.val_b = r + n->size() + 2;
+                o.bare = true;
+            }
+        }
+        return o;
+    };
     size_t pos = name_e + 1;
     for (;;) {
-        const size_t p = body.find("<parameter=", pos);
-        if (p == std::string_view::npos || p >= end) break;
-        const size_t key_b = p + 11;
-        const size_t key_e = body.find('>', key_b);
-        if (key_e == std::string_view::npos || key_e >= end) break;
-        const std::string key(trim(body.substr(key_b, key_e - key_b)));
-        const size_t val_b = key_e + 1;
-        // the closing tag is the first </parameter> followed by another parameter, </function> or the end
+        const Opener op = next_opener(pos);
+        if (op.at == std::string_view::npos) break;
+        const std::string& key = op.key;
+        const size_t val_b = op.val_b;
+        // The closing tag is the first </parameter> (or </KEY> after a bare opener) followed by another parameter,
+        // </function> or the end.
         size_t close = std::string_view::npos;
-        for (size_t q = body.find("</parameter>", val_b); q != std::string_view::npos && q < end; q = body.find("</parameter>", q + 1)) {
-            size_t r = q + 12;
+        size_t close_len = 12;
+        const std::string bare_close = "</" + key + ">";
+        for (size_t q = val_b; q < end; ++q) {
+            size_t len = 0;
+            if (body.compare(q, 12, "</parameter>") == 0) len = 12;
+            else if (op.bare && body.compare(q, bare_close.size(), bare_close) == 0) len = bare_close.size();
+            else continue;
+            size_t r = q + len;
             while (r < end && is_ws(body[r])) ++r;
-            if (r >= end || body.compare(r, 11, "<parameter=") == 0) {
+            if (r >= end || body.compare(r, 11, "<parameter=") == 0 || bare_key_at(r)) {
                 close = q;
+                close_len = len;
                 break;
             }
         }
@@ -440,7 +503,7 @@ bool parse_tool_call(std::string_view body, const js::Value* tools, ToolCall& ou
         }
         if (!done) v = js::Value::string(std::string(val));
         if (!key.empty()) args.set(key, std::move(v));
-        pos = close == std::string_view::npos ? end : close + 12;
+        pos = close == std::string_view::npos ? end : close + close_len;
     }
     out.arguments = js::dumps(args);
     out.id = new_call_id();

@@ -262,6 +262,27 @@ void test_parser(const Tokenizer& tok) {
               "a call straight out of the reasoning block, JSON form");
     }
     {
+        // recovery: a bare "<KEY>" for a schema parameter that has no value yet opens that parameter
+        const js::Value wtools = js::parse(R"([{"type": "function", "function": {"name": "write", "parameters": {"type": "object", "properties": {
+            "path": {"type": "string"}, "content": {"type": "string"}}}}}])");
+        const Parsed p = run_parser(tok,
+                                    "<tool_call>\n<function=write>\n<parameter=path>\nindex.html\n</parameter>\n<content>\n<html>\n<path>x</path>\n</html>\n"
+                                    "</parameter>\n</function>\n</tool_call>",
+                                    false, &wtools);
+        check(p.calls.size() == 1 && p.calls[0].arguments == R"({"path":"index.html","content":"<html>\n<path>x</path>\n</html>"})",
+              "bare <content> opener after </parameter> is recovered: " + (p.calls.empty() ? std::string("no call") : p.calls[0].arguments));
+        const Parsed q = run_parser(tok, "<tool_call>\n<function=write>\n<path>\na.txt\n</path>\n<content>\nhi\n</content>\n</function>\n</tool_call>", false,
+                                    &wtools);
+        check(q.calls.size() == 1 && q.calls[0].arguments == R"({"path":"a.txt","content":"hi"})",
+              "bare openers with matching bare closing tags: " + (q.calls.empty() ? std::string("no call") : q.calls[0].arguments));
+        const Parsed r = run_parser(tok,
+                                    "<tool_call>\n<function=write>\n<parameter=path>\nb.txt\n</parameter>\n<parameter=content>\n</parameter>\n<path>\n"
+                                    "</parameter>\n</function>\n</tool_call>",
+                                    false, &wtools);
+        check(r.calls.size() == 1 && r.calls[0].arguments == R"({"path":"b.txt","content":"</parameter>\n<path>"})",
+              "a bare tag for a parameter that already has a value is plain text: " + (r.calls.empty() ? std::string("no call") : r.calls[0].arguments));
+    }
+    {
         const Parsed p = run_parser(tok, "<tool_call>\n<function=read>\n<parameter=filePath>\nunfinished", false, &tools);
         check(p.calls.size() == 1 && p.calls[0].arguments == R"({"filePath":"unfinished"})", "a call cut off by the token limit is still delivered");
     }
