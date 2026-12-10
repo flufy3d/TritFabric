@@ -8,7 +8,8 @@
 # E:\Projects\SRU\board\shell\sru_shell.qsf, itself copied from MS-FPGA1768-Hardware-Lab
 # projects/05_ddr4/ddr4.qsf (pinout verified on this card 2026-11-19 / 2026-11-27). Do not edit it.
 #
-# Volatile JTAG load only; do not write the configuration flash.
+# Loaded over JTAG (volatile), or converted to a .jic and written to the configuration flash by the operator
+# (README, "After a reboot the server starts host-only"). build.ps1 does neither.
 # -------------------------------------------------------------------------- #
 
 set_global_assignment -name FAMILY "Arria 10"

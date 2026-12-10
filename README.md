@@ -190,6 +190,8 @@ pwsh -File fpga\shell\gen_qsys.ps1; pwsh -File fpga\shell\build.ps1   # Quartus 
 # program it over JTAG (volatile; operator step, ~8.5 min, lost on power cycle) with the Hardware Lab:
 #   E:\Projects\MS-FPGA1768-Hardware-Lab\scripts\program.ps1 -Sof <repo>\fpga\shell\output_files\tf_shell.sof
 #   then let the host re-enumerate PCI 1172:E003 (Lab docs: PCIe hot update); TritFabric scripts never program or flash
+# or write it to the board's configuration flash once, so that the card boots it at power-up: see
+#   "After a reboot the server starts host-only" in the FAQ
 
 # 3. pre-packed DDR4 images of the rebalanced decode map (once per model / split)
 host\build\release\fpga_pack_weights.exe --out-dir runs\fpga-images-rebal --bf16-raw --hc-down-fpga-frac 0.28 `
@@ -256,9 +258,28 @@ reasoning effort, because the effort is written at the very start of the prompt.
 the cap the least recently used snapshots are deleted. Deleting the directory is always safe.
 
 **After a reboot the server starts host-only.**
-The bitstream is loaded over JTAG and is volatile: after a power cycle the board no longer enumerates as PCI
-`1172:E003`. Program `tf_shell.sof` again with the Hardware Lab scripts (step 2 of
-[Build, program, reproduce](#build-program-reproduce)) and `-Restart` the server.
+A bitstream loaded over JTAG is volatile: after a power cycle the card boots whatever its configuration flash holds.
+If that is not `tf_shell`, either program `tf_shell.sof` again with the Hardware Lab scripts (step 2 of
+[Build, program, reproduce](#build-program-reproduce)), warm-reboot and `-Restart` the server, or write the bitstream
+to the flash once, so that the card boots it by itself:
+
+```powershell
+# Quartus Prime Pro shell (Hardware Lab: . .\scripts\env.ps1). Stop the server first.
+quartus_cpf -c -d EPCQL1024 -s 10AXF40AA -m ASx4 fpga\shell\output_files\tf_shell.sof tf_shell.jic
+quartus_pgm -m jtag -o "p;<Hardware Lab>\firmware\prebuilt\Catapult_v3_sfl.sof"   # serial flash loader (volatile)
+quartus_pgm -m jtag -o "p;tf_shell.jic"                                           # erase + program the flash
+quartus_pgm -m jtag -o "v;tf_shell.jic"                                           # CRC verification
+```
+
+**This replaces what the flash holds.** On a card that still has its factory Microsoft image, that image cannot be
+restored afterwards: read the Hardware Lab's
+[build-and-program notes](https://github.com/flufy3d/MS-FPGA1768-Hardware-Lab/blob/main/docs/toolchain/build-and-program.md)
+first. After the write the FPGA runs the loader, not the shell: power-cycle the machine, or load `tf_shell.sof` over
+JTAG once more and warm-reboot. On the reference card the flash was written on 2026-12-10 (loader 8 min 10 s, erase +
+program 8 min 13 s, CRC verification passed; `tf_shell.jic` is 134,217,969 bytes, SHA-256 `A2C61B4F...9BCDDB`); the
+same flow booted the Hardware Lab's DDR4 shell from flash on that card, and the first power-up from the `tf_shell`
+image had not been made when this was written. If a card does not come up from flash, JTAG still works: load the
+`.sof` as before.
 
 **The model called a tool with a missing argument / repeated itself.**
 That is the model, not the transport: `--dump-dir <dir>` writes every request and the raw generated text, and the
