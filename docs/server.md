@@ -111,6 +111,25 @@ model, and sampling it at temperature 1 costs accuracy, so the server does not t
 `--temp`, `--top-p` and `--top-k` (`-ExtraArgs '--temp 0.3'`) replace the default of every effort; a request's own
 fields win over both.
 
+Measured through the HTTP API on the FPGA box (2026-12-10). Each run is 40 auto-graded tasks (24 variable-tracking
+arithmetic chains, 16 Python output predictions) with one fixed seed; a row with 80 is two seeds:
+
+| Effort | Sampling | Correct |
+|---|---|---:|
+| `low` | greedy | 30 / 40 |
+| `low` | temperature 0.3, top-p 0.95 | 28 / 40 |
+| `low` | temperature 0.6, top-p 0.95 (**default**) | 54 / 80 |
+| `low` | temperature 1.0, top-p 0.95 (GGUF) | 24 / 40 |
+| `off` | greedy | 27 / 40 |
+| `off` | temperature 0.7, top-p 0.8 (**default**) | 53 / 80 |
+| `off` | temperature 0.7, top-p 0.8, `presence_penalty` 1.5 | 56 / 80 |
+| `off` | temperature 1.0, top-p 0.95 (GGUF) | 45 / 80 |
+
+Paired by task with the same seed, temperature 1.0 loses 6 tasks against greedy and gains none at `low`, and loses 10
+against 0.7 / 0.8 and gains 2 at `off`; 0.3 and 0.6 are level (2 each way). The arithmetic chains are solved at every
+setting with thinking; the losses are in the program-tracing tasks. The runs are small: they show the direction, not
+the size. A request without sampling fields reproduces the explicit 0.7 / 0.8 / 20 run text for text (40 / 40).
+
 **Penalties.** `presence_penalty` and `frequency_penalty` follow the OpenAI definition over the tokens generated so
 far in the response (reasoning included, the prompt not): a token that was already generated loses
 `presence_penalty` from its logit once and `frequency_penalty` per occurrence, before top-k / temperature / top-p.
@@ -119,6 +138,11 @@ cannot keep a response from closing its reasoning, making a second tool call or 
 `--presence-penalty` / `--frequency-penalty` set the default of requests that do not send their own. The n-gram
 speculation stays lossless with penalties: each draft row is sampled with the counts of the tokens before it.
 `repetition_penalty` (the multiplicative variant) is not implemented.
+
+The base model card recommends `presence_penalty` 1.5 without thinking, against endless repetition. In the table
+above it does no harm (56 / 80 against 53 / 80; the one run that repeated itself up to the token limit ends normally
+with it). It stays off by default because its effect on long code output has not been measured; turn it on with
+`-ExtraArgs '--presence-penalty 1.5'` or per request.
 
 ## Prefix cache: what is not recomputed
 
