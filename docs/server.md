@@ -8,6 +8,7 @@ C++).
 - [Start, stop, status](#start-stop-status)
 - [API](#api)
 - [Reasoning effort](#reasoning-effort)
+- [Sampling](#sampling)
 - [Prefix cache](#prefix-cache-what-is-not-recomputed)
 - [opencode](#opencode)
 - [Performance and tuning](#performance-and-tuning)
@@ -59,7 +60,7 @@ Request fields of `/v1/chat/completions`:
 | Field | Behaviour |
 |---|---|
 | `max_completion_tokens` / `max_tokens` | Cap on generated tokens (reasoning included); default: whatever fits the context. |
-| `temperature`, `top_p`, `top_k`, `seed` | Sampling. Defaults come from the GGUF (`general.sampling.*`: 1.0 / 0.95 / 20). `temperature: 0` is greedy. |
+| `temperature`, `top_p`, `top_k`, `seed` | Sampling. Defaults depend on the reasoning effort: 0.6 / 0.95 / 20 with thinking, 0.7 / 0.8 / 20 at `off` (see [Sampling](#sampling)). `temperature: 0` is greedy. |
 | `reasoning_effort`, `enable_thinking`, `chat_template_kwargs`, `reasoning.effort`, `thinking.type` | See [Reasoning effort](#reasoning-effort). |
 | `tools`, `tool_choice` | `tool_choice: "none"` hides the tools; other values behave like `"auto"`. |
 | `stop` | String or array of strings; applies to the answer text. |
@@ -93,6 +94,21 @@ Accepted synonyms: `none`, `minimal`, `disabled` = `off`; `medium` = `high`; `ma
 
 The effort is part of the first tokens of the prompt, so **changing it changes the whole prefix**: the first request
 at a new effort recomputes the system prompt (once; after that each effort has its own cached prefix, see below).
+
+## Sampling
+
+A request that does not set `temperature` / `top_p` / `top_k` gets the server's default for its reasoning effort:
+
+| Effort | temperature | top-p | top-k |
+|---|---:|---:|---:|
+| `low`, `high`, `xhigh` | 0.6 | 0.95 (GGUF) | 20 (GGUF) |
+| `off` | 0.7 | 0.8 | 20 (GGUF) |
+
+The GGUF's own `general.sampling.*` values (1.0 / 0.95 / 20) are the BF16 base model's thinking-mode recommendation;
+0.7 / 0.8 is the base model card's non-thinking recommendation. The served model is a 1.75 bpw student of the base
+model, and sampling it at temperature 1 costs accuracy, so the server does not take the temperature from the GGUF.
+`--temp`, `--top-p` and `--top-k` (`-ExtraArgs '--temp 0.3'`) replace the default of every effort; a request's own
+fields win over both.
 
 ## Prefix cache: what is not recomputed
 

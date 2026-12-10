@@ -4,9 +4,11 @@
 //     (tests/data/chat_template_cases.json, tools/gen_chat_template_cases.py), its token form and the
 //     prefix property the server's prefix cache relies on;
 //   * the generated-output parser (reasoning / answer / tool calls, UTF-8 boundaries);
-//   * the disk prefix cache: round trip, index rebuild, least-recently-used eviction under a byte budget.
+//   * the disk prefix cache: round trip, index rebuild, least-recently-used eviction under a byte budget;
+//   * the sampler: defaults per reasoning effort, greedy / temperature / top-k / top-p.
 //
-//   test_server_chat [--model <gguf>] [--cases <json>] [--tmp <dir>] [--only json|template|parser|cache]
+//   test_server_chat [--model <gguf>] [--cases <json>] [--tmp <dir>] [--only json|template|parser|cache|sampler]
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -19,6 +21,7 @@
 #include "../src/server/chat_template.hpp"
 #include "../src/server/json.hpp"
 #include "../src/server/prefix_cache.hpp"
+#include "../src/server/sampling.hpp"
 #include "tritfabric/gguf_loader.hpp"
 #include "tritfabric/state_cache.hpp"
 #include "tritfabric/tokenizer.hpp"
@@ -425,6 +428,67 @@ void test_cache(const fs::path& tmp) {
     fs::remove_all(tmp, ec);
 }
 
+// ---------------------------------------------------------------------------------------------
+void test_sampler() {
+    std::printf("[sampler]\n");
+    const SamplerParams gguf;  // 1.0 / 0.95 / 20: the GGUF's general.sampling.* values
+    {
+        const SamplingDefaults d = make_sampling_defaults(gguf, -1, -1, -1);
+        check(d.of(Effort::Low).temp == kThinkingTemp && d.of(Effort::High).temp == kThinkingTemp && d.of(Effort::XHigh).temp == kThinkingTemp &&
+                  d.thinking.top_p == 0.95 && d.thinking.top_k == 20,
+              "thinking efforts: the lowered temperature with the GGUF's top-p / top-k");
+        check(d.of(Effort::Off).temp == kOffTemp && d.off.top_p == kOffTopP && d.off.top_k == 20, "effort off: the non-thinking temperature / top-p");
+        check(kThinkingTemp < gguf.temp && kOffTemp < gguf.temp, "neither default samples at the base model's temperature 1");
+        const SamplingDefaults o = make_sampling_defaults(gguf, 0.0, 0.5, 5);
+        check(o.thinking.temp == 0.0 && o.off.temp == 0.0 && o.thinking.top_p == 0.5 && o.off.top_p == 0.5 && o.thinking.top_k == 5 && o.off.top_k == 5,
+              "operator values replace the default of every effort");
+        const SamplingDefaults t = make_sampling_defaults(gguf, 0.3, -1, -1);
+        check(t.thinking.temp == 0.3 && t.off.temp == 0.3 && t.thinking.top_p == 0.95 && t.off.top_p == kOffTopP, "an operator temperature leaves the other defaults");
+    }
+
+    // two tokens hold the mass: p(42) = 0.9, p(7) = 0.1
+    std::vector<float> lg(1000, -40.0f);
+    lg[42] = std::log(0.9f);
+    lg[7] = std::log(0.1f);
+    const auto share_of_7 = [&](const SamplerParams& p, uint64_t seed, int n) {
+        Sampler s(p, seed);
+        int hits = 0;
+        for (int i = 0; i < n; ++i) {
+            const int32_t t = s.pick(lg);
+            if (t != 42 && t != 7) return -1.0;
+            hits += t == 7;
+        }
+        return static_cast<double>(hits) / n;
+    };
+    SamplerParams p;
+    p.top_p = 1.0;
+    p.temp = 0.0;
+    check(share_of_7(p, 1, 200) == 0.0 && Sampler(p, 1).pick(lg) == spec::argmax(lg), "temperature 0 is the argmax");
+    p.temp = 1.0;
+    const double f1 = share_of_7(p, 1, 20000);
+    check(f1 > 0.09 && f1 < 0.11, "temperature 1 samples the model's distribution (10 % -> " + std::to_string(f1) + ")");
+    p.temp = 0.5;  // 0.1^2 / (0.9^2 + 0.1^2) = 1.22 %
+    const double f05 = share_of_7(p, 1, 20000);
+    check(f05 > 0.008 && f05 < 0.017, "temperature 0.5 sharpens it (1.22 % -> " + std::to_string(f05) + ")");
+    p.temp = 1.0;
+    p.top_p = 0.8;
+    check(share_of_7(p, 1, 2000) == 0.0, "top-p keeps the smallest head that reaches the mass");
+    p.top_p = 1.0;
+    p.top_k = 1;
+    check(share_of_7(p, 1, 2000) == 0.0, "top-k 1 keeps the best token only");
+    p.top_k = 20;
+    {
+        Sampler a(p, 7), b(p, 7), c(p, 8);
+        bool same = true, differs = false;
+        for (int i = 0; i < 400; ++i) {
+            const int32_t ta = a.pick(lg);
+            same &= ta == b.pick(lg);
+            differs |= ta != c.pick(lg);
+        }
+        check(same && differs, "a seed fixes the token sequence, another seed gives another one");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -436,7 +500,7 @@ int main(int argc, char** argv) {
         else if (a == "--tmp") tmp = argv[i + 1];
         else if (a == "--only") only = argv[i + 1];
         else {
-            std::fprintf(stderr, "usage: test_server_chat [--model <gguf>] [--cases <json>] [--tmp <dir>] [--only json|template|parser|cache]\n");
+            std::fprintf(stderr, "usage: test_server_chat [--model <gguf>] [--cases <json>] [--tmp <dir>] [--only json|template|parser|cache|sampler]\n");
             return 2;
         }
     }
@@ -449,6 +513,7 @@ int main(int argc, char** argv) {
             if (only.empty() || only == "parser") test_parser(tok);
         }
         if (only.empty() || only == "cache") test_cache(tmp);
+        if (only.empty() || only == "sampler") test_sampler();
     } catch (const std::exception& e) {
         std::printf("EXCEPTION: %s\n", e.what());
         return 1;

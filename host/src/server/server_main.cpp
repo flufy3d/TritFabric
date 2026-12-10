@@ -25,8 +25,8 @@
 //                     prompt) of every setup seen, and the conversation the engine leaves when another one
 //                     arrives. Bounded by --cache-max-gb, least recently used entries are deleted first.
 //
-// Decoding samples from the model's own distribution (temperature / top-k / top-p, defaults from the GGUF's
-// general.sampling.* keys; temperature 0 = greedy) and keeps the WP-1.5 n-gram speculation: K drafts are
+// Decoding samples from the model's own distribution (temperature / top-k / top-p, defaults per reasoning effort in
+// sampling.hpp; temperature 0 = greedy) and keeps the WP-1.5 n-gram speculation: K drafts are
 // verified in one B = K + 1 batch with B = 1 numerics per row, a draft is kept when the token chosen from
 // its row equals it, so the output distribution is exactly that of token-by-token decoding.
 #include <windows.h>
@@ -58,6 +58,7 @@
 #include "http.hpp"
 #include "json.hpp"
 #include "prefix_cache.hpp"
+#include "sampling.hpp"
 #include "tritfabric/engine.hpp"
 #include "tritfabric/fpga_session.hpp"
 #include "tritfabric/profiler.hpp"
@@ -94,7 +95,7 @@ struct Options {
     int chunk = 512;
     int spec_k = 3;
     Effort effort = Effort::High;
-    double temp = -1, top_p = -1;  // < 0: the GGUF's general.sampling.* value
+    double temp = -1, top_p = -1;  // < 0: the default of the request's effort (sampling.hpp)
     int top_k = -1;
     std::string cache_dir = "runs/server-cache";
     double cache_gb = 8.0;
@@ -152,7 +153,10 @@ void usage() {
                  "  --n-ctx:            context window in tokens (multiple of 4; 65536 keeps 0.77 GiB of Q8 KV, 131072 1.54 GiB)\n"
                  "  --spec-ngram K:     lossless n-gram speculation with up to K drafts per step (0 = off)\n"
                  "  --reasoning-effort: effort of requests that do not ask for one (default high)\n"
-                 "  --temp/--top-p/--top-k: sampling defaults (default: the GGUF's general.sampling.* values; --temp 0 = greedy)\n"
+                 "  --temp/--top-p/--top-k: sampling of requests that do not set their own, for every reasoning effort (--temp 0 =\n"
+                 "                      greedy). Default: thinking efforts temp 0.6 with the GGUF's top-p / top-k (0.95 / 20), effort\n"
+                 "                      off temp 0.7 top-p 0.8. The GGUF's own temp 1.0 is the BF16 base model's value and costs this\n"
+                 "                      ternary model accuracy (docs/server.md)\n"
                  "  --cache-max-gb:     disk budget of the prefix snapshot cache; least recently used entries are deleted\n"
                  "                      first (0 = no disk cache)\n"
                  "  --cache-min-tokens: shortest prefix that is worth a disk snapshot\n"
@@ -248,77 +252,6 @@ bool parse_args(int argc, char** argv, Options& o) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Sampling
-// ---------------------------------------------------------------------------------------------
-
-struct SamplerParams {
-    double temp = 1.0;
-    double top_p = 0.95;
-    int top_k = 20;
-};
-
-class Sampler {
-public:
-    Sampler(const SamplerParams& p, uint64_t seed) : p_(p), rng_(seed) {}
-    int32_t pick(std::span<const float> logits) {
-        if (p_.temp <= 0.0) return spec::argmax(logits);
-        // the k largest logits (a full-vocabulary request is capped: the tail beyond 4096 tokens has no mass)
-        const size_t k = static_cast<size_t>(std::clamp(p_.top_k <= 0 ? 4096 : p_.top_k, 1, 4096));
-        cand_.clear();
-        float floor_v = -INFINITY;
-        const auto cmp = [](const Cand& a, const Cand& b) { return a.logit > b.logit || (a.logit == b.logit && a.id < b.id); };
-        for (size_t i = 0; i < logits.size(); ++i) {
-            const float v = logits[i];
-            if (cand_.size() == k && !(v > floor_v)) continue;
-            cand_.push_back(Cand{v, static_cast<int32_t>(i)});
-            std::push_heap(cand_.begin(), cand_.end(), cmp);  // min-heap on the logit: the weakest candidate on top
-            if (cand_.size() > k) {
-                std::pop_heap(cand_.begin(), cand_.end(), cmp);
-                cand_.pop_back();
-            }
-            if (cand_.size() == k) floor_v = cand_.front().logit;
-        }
-        std::sort(cand_.begin(), cand_.end(), cmp);
-        prob_.resize(cand_.size());
-        const double top = static_cast<double>(cand_.front().logit);
-        double sum = 0;
-        for (size_t i = 0; i < cand_.size(); ++i) {
-            prob_[i] = std::exp((static_cast<double>(cand_[i].logit) - top) / p_.temp);
-            sum += prob_[i];
-        }
-        size_t n = cand_.size();
-        if (p_.top_p > 0.0 && p_.top_p < 1.0) {  // smallest head whose mass reaches top_p
-            double cum = 0;
-            for (size_t i = 0; i < cand_.size(); ++i) {
-                cum += prob_[i];
-                if (cum >= p_.top_p * sum) {
-                    n = i + 1;
-                    break;
-                }
-            }
-            sum = 0;
-            for (size_t i = 0; i < n; ++i) sum += prob_[i];
-        }
-        double r = std::uniform_real_distribution<double>(0.0, sum)(rng_);
-        for (size_t i = 0; i < n; ++i) {
-            r -= prob_[i];
-            if (r < 0) return cand_[i].id;
-        }
-        return cand_[n - 1].id;
-    }
-
-private:
-    struct Cand {
-        float logit;
-        int32_t id;
-    };
-    SamplerParams p_;
-    std::mt19937_64 rng_;
-    std::vector<Cand> cand_;
-    std::vector<double> prob_;
-};
-
-// ---------------------------------------------------------------------------------------------
 // Stop strings: releases answer text only once it can no longer be the start of a stop string
 // ---------------------------------------------------------------------------------------------
 
@@ -389,7 +322,7 @@ public:
 
     const Tokenizer& tok() const { return *tok_; }
     const Options& opt() const { return o_; }
-    SamplerParams default_sampling() const { return sampling_; }
+    const SamplerParams& default_sampling(Effort e) const { return sampling_.of(e); }
     std::timed_mutex& mutex() { return mu_; }
     bool fpga() const { return fsess_ != nullptr; }
     std::string describe() const;
@@ -434,7 +367,7 @@ private:
     std::vector<Checkpoint> ckpts_;  // ascending positions, all prefixes of the live sequence
     std::vector<float> logits_;      // logits row of position logits_pos_ - 1
     int32_t logits_pos_ = -1;        // n_past the row belongs to (-1 = none)
-    SamplerParams sampling_;
+    SamplingDefaults sampling_;
     std::string model_path_;
     std::timed_mutex mu_;
     std::thread warm_thr_;
@@ -450,9 +383,11 @@ Session::Session(const Options& o) : o_(o) {
     tok_ = std::make_unique<Tokenizer>(*model_->gguf);
     const double load_ms = now_ms() - t0;
 
-    sampling_.temp = o.temp >= 0 ? o.temp : static_cast<double>(model_->gguf->get_f32("general.sampling.temp").value_or(1.0f));
-    sampling_.top_p = o.top_p >= 0 ? o.top_p : static_cast<double>(model_->gguf->get_f32("general.sampling.top_p").value_or(0.95f));
-    sampling_.top_k = o.top_k >= 0 ? o.top_k : model_->gguf->get_i32("general.sampling.top_k").value_or(20);
+    SamplerParams gguf_sampling;
+    gguf_sampling.temp = static_cast<double>(model_->gguf->get_f32("general.sampling.temp").value_or(1.0f));
+    gguf_sampling.top_p = static_cast<double>(model_->gguf->get_f32("general.sampling.top_p").value_or(0.95f));
+    gguf_sampling.top_k = model_->gguf->get_i32("general.sampling.top_k").value_or(20);
+    sampling_ = make_sampling_defaults(gguf_sampling, o.temp, o.top_p, o.top_k);
 
     if (o.fpga.active()) {
         const double tf = now_ms();
@@ -598,10 +533,13 @@ void Session::start_warmup() {
 }
 
 std::string Session::describe() const {
-    char buf[320];
-    std::snprintf(buf, sizeof(buf), "%s, n_ctx %d, threads %d decode / %d prefill, %s priority, spec K=%d, sampling temp %.2f top-p %.2f top-k %d, effort %s",
-                  fsess_ ? "Host + FPGA 1768" : "host-only", o_.n_ctx, o_.threads, o_.threads_prefill, o_.high_priority ? "high" : "normal", o_.spec_k, sampling_.temp, sampling_.top_p,
-                  sampling_.top_k, effort_name(o_.effort));
+    char buf[400];
+    std::snprintf(buf, sizeof(buf),
+                  "%s, n_ctx %d, threads %d decode / %d prefill, %s priority, spec K=%d, sampling temp %.2f top-p %.2f top-k %d (effort off: temp %.2f "
+                  "top-p %.2f top-k %d), effort %s",
+                  fsess_ ? "Host + FPGA 1768" : "host-only", o_.n_ctx, o_.threads, o_.threads_prefill, o_.high_priority ? "high" : "normal", o_.spec_k,
+                  sampling_.thinking.temp, sampling_.thinking.top_p, sampling_.thinking.top_k, sampling_.off.temp, sampling_.off.top_p, sampling_.off.top_k,
+                  effort_name(o_.effort));
     return buf;
 }
 
@@ -1092,7 +1030,7 @@ void Api::chat(const HttpRequest& req, HttpResponse& res) {
     RenderedPrompt prompt;
     const js::Value* tools = nullptr;
     Effort effort = s_.opt().effort;
-    SamplerParams sp = s_.default_sampling();
+    SamplerParams sp;
     std::string model_name = s_.opt().alias;
     bool stream = false, include_usage = false;
     int max_tokens = 0;
@@ -1135,6 +1073,7 @@ void Api::chat(const HttpRequest& req, HttpResponse& res) {
         stream = body.bool_or("stream", false);
         if (const js::Value* so = body.get("stream_options")) include_usage = so->bool_or("include_usage", false);
         max_tokens = static_cast<int>(std::clamp(body.num_or("max_completion_tokens", body.num_or("max_tokens", 0)), 0.0, 1e9));
+        sp = s_.default_sampling(effort);  // the effort is final here, and the defaults depend on it
         sp.temp = std::clamp(body.num_or("temperature", sp.temp), 0.0, 5.0);
         sp.top_p = std::clamp(body.num_or("top_p", sp.top_p), 0.0, 1.0);
         sp.top_k = static_cast<int>(std::clamp(body.num_or("top_k", sp.top_k), 0.0, 1e6));
