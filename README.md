@@ -1,5 +1,34 @@
 # TritFabric
 
+### A 35B LLM. No GPU. 20+ tok/s on a $50 FPGA and a 2014 PC.
+
+![TritFabric: 35B LLM at 20+ tok/s, no GPU, $50 FPGA, ~25 W, 2014 PC](docs/media/trailer-thumbnail.png)
+
+| Speed (64K context) | Context | Accelerator price | Accelerator power | GPU |
+|:---:|:---:|:---:|:---:|:---:|
+| **20.87 tok/s** (30.35 with lossless speculation) | **128K** (full Q8 KV) | **$50**¹ | **~25 W**² | **none** |
+
+**Accelerator price and power vs. the GPUs people buy for local AI**¹ ²
+
+| Accelerator | Price (USD) | Power |
+|---|---:|---:|
+| **Microsoft FPGA 1768 (TritFabric)** | **$50** | **~25 W (est.)** |
+| Tesla P40 24 GB | $285 | 250 W |
+| RTX 2080 Ti 22 GB (modded) | $500 | 250 W |
+| Instinct MI50 32 GB | $550 | 300 W |
+| RTX 3090 24 GB | $1,600 | 350 W |
+| RTX 5090 32 GB | $1,999 (launch MSRP) | 575 W |
+| RTX 4090 24 GB | $3,250 | 450 W |
+
+<sub>¹ Accelerator card only: CPU, RAM, motherboard, PSU and cooling are excluded on every side. Used prices are
+approximate eBay sold medians, Dec 2026 (pcprice.watch, gpudojo.com, insiderllm.com, localaimaster.com,
+runaihome.com); the RTX 5090 is shown at its launch MSRP, since used listings ask far more. FPGA 1768: typical
+used-market price, Dec 2026. The GPUs are compared on price and power only; they were not benchmarked.
+² Accelerator board power only; the CPU is excluded on every side. GPUs: manufacturer-rated board power (TGP / TDP).
+FPGA 1768: ~25 W is an estimate (21–27 W; Quartus power analysis of this design: 27.2 W at an 85 °C junction), not a
+wall measurement; the card is a 75 W-class PCIe board. In TritFabric the CPU also does part of the inference work.
+The test PC also has a display GPU, which is not used for inference.</sub>
+
 **A specialized heterogeneous LLM inference engine (custom C++20/Clang/AVX2/Xbyak host + Arria 10 FPGA 1768) for
 ultra-long-context ternary MoE inference — without retraining or GPUs.**
 
@@ -224,7 +253,8 @@ The bitstream is loaded over JTAG and is volatile: after a power cycle the board
 **The model called a tool with a missing argument / repeated itself.**
 That is the model, not the transport: `--dump-dir <dir>` writes every request and the raw generated text, and the
 tool calls we checked were parsed exactly as generated. Agents normally recover on the next turn (the tool error goes
-back to the model). A lower reasoning effort makes slips more likely; `high` is the default for a reason.
+back to the model). One slip the model makes in long write / edit calls, opening the second parameter with a bare
+`<content>` instead of `<parameter=content>`, is recovered by the server's parser. A lower reasoning effort makes slips more likely; `high` is the default for a reason.
 
 **Can it run another model, or on Linux?**
 No. Engine, RTL and DDR4 map are specialized end to end for this one GGUF (ADR 0006), and the host side is Win32
