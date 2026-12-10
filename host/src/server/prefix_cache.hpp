@@ -44,13 +44,18 @@ public:
 
     bool enabled() const { return max_bytes_ > 0; }
     // Longest entry whose tokens are a prefix of prompt with at most max_tokens tokens, or nullptr.
+    // The pointer is into the index and is valid only until the next save() or failed load(): both erase
+    // entries, and a save also evicts and appends. Look the entry up again after either.
     const Entry* best_match(std::span<const int32_t> prompt, int32_t max_tokens) const;
     bool contains(std::span<const int32_t> tokens) const;
+    // Marks an entry as just used, so that the next save() does not evict it.
+    void refresh(const std::string& id);
     // Writes the state (which must be at tokens.size()) as an entry, then enforces the budget.
     // Returns the I/O stats; throws std::runtime_error when the snapshot cannot be written.
     SnapshotIoStats save(const StateCache& state, std::span<const int32_t> tokens, std::span<const float> logits, Kind kind);
-    // Restores an entry into state; *logits receives its logits row. On failure the entry is dropped and
-    // the exception rethrown (the state is then undefined: the caller resets it).
+    // Restores an entry into state; *logits receives its logits row. A snapshot that does not hold exactly
+    // the entry's tokens is a failure. On failure the entry is dropped and the exception rethrown (the
+    // state is then undefined: the caller resets it).
     SnapshotIoStats load(const Entry& e, StateCache& state, std::vector<float>* logits);
     Stats stats() const;
     const std::vector<Entry>& entries() const { return entries_; }

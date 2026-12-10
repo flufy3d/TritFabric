@@ -121,6 +121,11 @@ bool PrefixCache::contains(std::span<const int32_t> tokens) const {
     return false;
 }
 
+void PrefixCache::refresh(const std::string& id) {
+    for (Entry& e : entries_)
+        if (e.id == id) e.last_used = touch(tok_path(id));
+}
+
 void PrefixCache::remove_at(size_t i) {
     std::error_code ec;
     fs::remove(tfss_path(entries_[i].id), ec);
@@ -208,9 +213,13 @@ SnapshotIoStats PrefixCache::load(const Entry& e, StateCache& state, std::vector
     try {
         SnapshotMeta meta;
         const SnapshotIoStats st = state.load_snapshot(tfss_path(id), model_hash_, &meta);
+        // the file must hold this entry's prefix: a state restored from any other snapshot would be continued as if
+        // it were the caller's conversation
+        if (static_cast<size_t>(state.n_past()) != e.tokens.size() ||
+            std::memcmp(state.tokens(), e.tokens.data(), e.tokens.size() * sizeof(int32_t)) != 0)
+            throw std::runtime_error("prefix cache: snapshot " + id + " does not hold its entry's tokens");
         if (logits) *logits = std::move(meta.logits);
-        for (Entry& x : entries_)
-            if (x.id == id) x.last_used = touch(tok_path(id));
+        refresh(id);
         ++loads_;
         return st;
     } catch (...) {

@@ -378,6 +378,42 @@ void test_cache(const fs::path& tmp) {
         check(!cache.contains(d) && cache.contains(d2), "a longer conversation snapshot supersedes the shorter one");
         check(cache.stats().bytes <= budget, "still within the budget");
 
+        // A best_match() pointer dies with the next save, which erases, evicts and appends index entries: the server
+        // parks the conversation it leaves between choosing a snapshot and restoring it, and once restored whatever
+        // entry had moved into the chosen one's slot (another conversation's state). The entry is refreshed before
+        // the save and looked up again after it.
+        std::vector<int32_t> prompt = d2;
+        prompt.insert(prompt.end(), {7, 8, 9});
+        const int32_t P = static_cast<int32_t>(prompt.size());
+        const PrefixCache::Entry* hit = cache.best_match(prompt, P);
+        check(hit && hit->tokens == d2 && cache.stats().entries == 2, "test setup: d2 is the match, next to one older snapshot");
+        const std::string id = hit ? hit->id : std::string();
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        cache.refresh(id);
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        const std::vector<int32_t> other_conv = fill(48, 5);
+        cache.save(st, other_conv, logits, PrefixCache::Kind::Conversation);  // over budget: evicts the older snapshot
+        check(cache.stats().entries == 2 && cache.contains(d2) && cache.contains(other_conv), "a refreshed entry is not the next save's victim");
+        hit = cache.best_match(prompt, P);
+        check(hit && hit->id == id && hit->tokens == d2, "looked up again after the save, the match is the same snapshot");
+        st.clear();
+        std::vector<float> lg;
+        if (hit) cache.load(*hit, st, &lg);
+        check(st.n_past() == 72 && std::equal(d2.begin(), d2.end(), st.tokens()), "and it restores its own conversation");
+
+        // a snapshot file that does not hold its entry's tokens is refused and dropped, never restored
+        const std::string other_id = PrefixCache::id_of(other_conv);
+        fs::copy_file(tmp / (other_id + ".tfss"), tmp / (id + ".tfss"), fs::copy_options::overwrite_existing, ec);
+        check(!ec, "test setup: d2's snapshot file replaced by another conversation's");
+        bool refused = false;
+        hit = cache.best_match(prompt, P);
+        try {
+            if (hit) cache.load(*hit, st, &lg);
+        } catch (const std::exception&) {
+            refused = true;
+        }
+        check(refused && !cache.contains(d2) && cache.best_match(prompt, P) == nullptr, "load refuses a snapshot that holds other tokens and drops the entry");
+
         size_t files = 0;
         for (const auto& de : fs::directory_iterator(tmp)) files += de.is_regular_file();
         check(files == cache.stats().entries * 2, "no stray files: one .tfss + one .tok per snapshot");

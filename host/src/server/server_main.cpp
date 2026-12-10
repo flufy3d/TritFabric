@@ -700,31 +700,43 @@ void Session::prepare(const std::vector<int32_t>& prompt, int32_t system_end, co
     enum class Src { None, Live, Ram, Disk } src = Src::None;
     int32_t pos = 0;
     const Checkpoint* ck = nullptr;
-    if (n > 0 && lcp == n && (n < P || logits_pos_ == P)) {
-        src = Src::Live;
-        pos = n;
-    } else {
+    const auto pick_memory = [&] {
+        src = Src::None;
+        pos = 0;
+        ck = nullptr;
+        if (eng_->n_past() == n && n > 0 && lcp == n && (n < P || logits_pos_ == P)) {
+            src = Src::Live;
+            pos = n;
+            return;
+        }
         for (const Checkpoint& c : ckpts_)
             if (c.pos <= lcp && c.pos <= P && c.pos > pos) {
                 ck = &c;
                 pos = c.pos;
                 src = Src::Ram;
             }
-    }
-    const PrefixCache::Entry* de = cache_->enabled() ? cache_->best_match(prompt, P) : nullptr;
-    if (de && static_cast<int32_t>(de->tokens.size()) > pos + kDiskMargin) {
-        src = Src::Disk;
-        pos = static_cast<int32_t>(de->tokens.size());
-    }
+    };
+    // A disk snapshot is restored only when it is well ahead of what memory offers. The pointer is into the cache's
+    // index and dies with the next save (PrefixCache::best_match).
+    const auto pick_disk = [&]() -> const PrefixCache::Entry* {
+        const PrefixCache::Entry* e = cache_->enabled() ? cache_->best_match(prompt, P) : nullptr;
+        return e && static_cast<int32_t>(e->tokens.size()) > pos + kDiskMargin ? e : nullptr;
+    };
+    pick_memory();
+    const PrefixCache::Entry* de = pick_disk();
 
     // ---- leaving a conversation that is worth keeping: write it to disk first
-    if (src != Src::Live && !ckpts_.empty() && (src != Src::Ram || ck != &ckpts_.back())) {
-        const int32_t keep = ck ? ck->pos : -1;
+    if (!ckpts_.empty() && (de || (src != Src::Live && (src != Src::Ram || ck != &ckpts_.back())))) {
+        if (de) cache_->refresh(de->id);  // the save below must not evict the snapshot this request is about to restore
         park("another prompt arrived");
-        ck = nullptr;  // park() may have dropped checkpoints past the parked one (never the one chosen)
-        if (src == Src::Ram)
-            for (const Checkpoint& c : ckpts_)
-                if (c.pos == keep) ck = &c;
+        // park() rewound the engine to its last checkpoint and its save rewrote the cache index: choose again.
+        // (Keeping the first choice's entry pointer across the save restored another conversation's snapshot.)
+        pick_memory();
+        de = pick_disk();
+    }
+    if (de) {
+        src = Src::Disk;
+        pos = static_cast<int32_t>(de->tokens.size());
     }
 
     const double tr = now_ms();
@@ -739,6 +751,9 @@ void Session::prepare(const std::vector<int32_t>& prompt, int32_t system_end, co
             logits_pos_ = -1;
             try {
                 const SnapshotIoStats st = cache_->load(*de, eng_->state(), &logits_);
+                // never continue a state that is not this prompt's prefix
+                if (eng_->n_past() != pos || !std::equal(prompt.begin(), prompt.begin() + pos, eng_->state().tokens()))
+                    throw std::runtime_error("the snapshot does not hold this prompt's prefix");
                 if (logits_.size() == NV) logits_pos_ = eng_->n_past();
                 logf("cache: restored %d tokens from disk, %.0f MB in %.0f ms", eng_->n_past(), static_cast<double>(st.file_bytes) / 1e6, st.ms);
                 rep.source = "disk";
