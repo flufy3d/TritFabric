@@ -183,6 +183,10 @@ that is one word over and over ends after 65 tokens at `"loop_guard": 64`; 300 t
 default untouched, and an answer that does not circle is the same text with the guard on or off. Reasoning that goes
 round in different words each time is not exact repetition and is not caught.
 
+On the FPGA box, the two loops of the sampling runs replayed with their seeds and a 2,000-token limit end after 1,024
+and 1,063 tokens (the first: 41 s, against 77 s and 2,000 tokens with `"loop_guard": 0`), and the 40-task run with
+default sampling reproduces the previous build's answers text for text (40 / 40; the guard never acts).
+
 N is long on purpose: text that repeats for a good reason (a table of zeros, "print this line 100 times") has to fit
 under it, and a response cut by the guard is incomplete. A client that needs more than 1,024 tokens of exact
 repetition sends `"loop_guard": 0`. Not caught: a loop that changes a little every round (a counter in each line), and
@@ -300,6 +304,8 @@ services). These are single smoke measurements of the server path, not the 3-rep
 | Cold prefill, 10,468-token prompt (PLE rows already cached) | 12 prefill threads, high priority (default) | 94.7 tok/s (110.6 s) |
 | | 6 prefill threads, high priority | 37.9 tok/s (276.5 s) |
 | New opencode session, 9,940-token system prefix | restored from the disk cache | 87 ms (192 MB snapshot) |
+| opencode in a directory it has not run in (2026-12-10), 9,962-token prompt that parts from the cached ones near its end | computed from scratch; branch point written at 9,472 tokens (186 MB in 0.4 s) | 107.7 s (92.5 tok/s); `opencode run` 121 s wall |
+| opencode in the next new directory, 9,964-token prompt | branch point restored from disk in 71 ms, 492 tokens computed | 6.1 s; `opencode run` 17 s wall |
 | Snapshot write, 10k tokens | to the HDD cache directory | 193 MB in 0.4 – 0.5 s |
 | Startup, hot weights already in the OS file cache | 8.81 GiB read and pinned | 16.2 s |
 | opencode session at `off`: title, one `read` tool turn, answer | system prefix from the disk cache | 14.7 s wall |
