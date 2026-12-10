@@ -2,7 +2,9 @@
 
 ### A 35B LLM. No GPU. 20+ tok/s on a $50 FPGA and a 2014 PC.
 
-![TritFabric: 35B LLM at 20+ tok/s, no GPU, $50 FPGA, ~25 W, 2014 PC](docs/media/trailer-thumbnail.png)
+[![Watch the trailer: TritFabric, a 35B LLM at 20+ tok/s with no GPU, a $50 FPGA, ~25 W and a 2014 PC](docs/media/trailer-thumbnail.png)](https://youtu.be/EkcDacI6ET0)
+
+▶ **[Watch the 2-minute trailer on YouTube](https://youtu.be/EkcDacI6ET0)**
 
 | Speed (64K context) | Context | Accelerator price | Accelerator power | GPU |
 |:---:|:---:|:---:|:---:|:---:|
