@@ -487,6 +487,74 @@ void test_sampler() {
         }
         check(same && differs, "a seed fixes the token sequence, another seed gives another one");
     }
+
+    // penalties over the generated tokens: logits 5 -> 1.0, 9 -> 0.5, greedy
+    std::vector<float> two(1000, -40.0f);
+    two[5] = 1.0f;
+    two[9] = 0.5f;
+    SamplerParams g;
+    g.temp = 0.0;
+    {
+        Sampler s(g, 1);
+        s.accept(5);
+        s.accept(5);
+        check(s.pick(two) == 5, "without a penalty accept() changes nothing");
+    }
+    {
+        g.presence_penalty = 1.0;
+        Sampler s(g, 1);
+        check(s.pick(two) == 5, "presence penalty: nothing generated yet, nothing lowered");
+        s.accept(5);  // 5 -> 0.0
+        check(s.pick(two) == 9, "presence penalty lowers a generated token once");
+        s.accept(9);  // 9 -> -0.5
+        check(s.pick(two) == 5, "presence penalty applies to every generated token");
+        s.accept(5);  // still 0.0: presence does not count occurrences
+        check(s.pick(two) == 5, "presence penalty does not grow with the count");
+        g.presence_penalty = 0.0;
+    }
+    {
+        g.frequency_penalty = 0.3;
+        Sampler s(g, 1);
+        s.accept(5);  // 5 -> 0.7
+        check(s.pick(two) == 5, "frequency penalty: one occurrence, 0.3 off");
+        s.accept(5);  // 5 -> 0.4
+        check(s.pick(two) == 9, "frequency penalty grows with the count");
+        g.frequency_penalty = 0.0;
+    }
+    {
+        g.presence_penalty = 2.0;
+        std::vector<uint8_t> exempt(1000, 0);
+        exempt[5] = 1;
+        Sampler s(g, 1, &exempt);
+        s.accept(5);
+        check(s.pick(two) == 5, "an exempt token is never penalized");
+        g.presence_penalty = 0.0;
+    }
+    {
+        // sampling: p(42) = 0.9, p(7) = 0.1; a presence penalty of ln 9 on 42 makes them equal
+        SamplerParams q;
+        q.top_p = 1.0;
+        q.presence_penalty = std::log(9.0);
+        Sampler s(q, 3);
+        s.accept(42);
+        int hits = 0;
+        for (int i = 0; i < 20000; ++i) hits += s.pick(lg) == 7;
+        check(hits > 9600 && hits < 10400, "a penalty shifts the sampled distribution (50 % -> " + std::to_string(hits / 200.0) + " %)");
+    }
+}
+
+// The penalty exemption is "not a normal vocabulary token": the template's control and tag tokens must be in it.
+void test_penalty_exempt(const Tokenizer& tok) {
+    bool ok = true;
+    for (const char* name : {"<|im_end|>", "<|im_start|>", "<think>", "</think>", "<tool_call>", "</tool_call>"}) {
+        const int32_t id = tok.token_id(name);
+        if (id < 0 || tok.token_type(id) == 1) {
+            ok = false;
+            std::printf("  %s: id %d is a normal token\n", name, id);
+        }
+    }
+    const std::vector<int32_t> word = tok.encode("penalty", false);
+    check(ok && !word.empty() && tok.token_type(word[0]) == 1, "control and tag tokens are not normal vocabulary tokens, text tokens are");
 }
 
 }  // namespace
@@ -506,11 +574,12 @@ int main(int argc, char** argv) {
     }
     try {
         if (only.empty() || only == "json") test_json();
-        if (only.empty() || only == "template" || only == "parser") {
+        if (only.empty() || only == "template" || only == "parser" || only == "sampler") {
             const GgufFile gguf(model);
             const Tokenizer tok(gguf);
             if (only.empty() || only == "template") test_template(tok, cases);
             if (only.empty() || only == "parser") test_parser(tok);
+            if (only.empty() || only == "sampler") test_penalty_exempt(tok);
         }
         if (only.empty() || only == "cache") test_cache(tmp);
         if (only.empty() || only == "sampler") test_sampler();

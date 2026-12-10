@@ -8,7 +8,8 @@
 //   off:                                   kOffTemp / kOffTopP (the base model card's non-thinking values),
 //                                          top-k from the GGUF.
 // An operator value (--temp / --top-p / --top-k) replaces the default of every effort; a request's own
-// temperature / top_p / top_k win over both.
+// temperature / top_p / top_k win over both. presence_penalty / frequency_penalty are 0 unless the operator
+// (--presence-penalty / --frequency-penalty) or the request sets them.
 #pragma once
 
 #include <algorithm>
@@ -27,6 +28,12 @@ struct SamplerParams {
     double temp = 1.0;
     double top_p = 0.95;
     int top_k = 20;
+    // OpenAI penalties over the tokens generated so far in this response (reasoning included, the prompt not):
+    // a token's logit drops by presence_penalty once it has been generated, and by frequency_penalty for each
+    // time it has been. 0 = off.
+    double presence_penalty = 0.0;
+    double frequency_penalty = 0.0;
+    bool penalized() const { return presence_penalty != 0.0 || frequency_penalty != 0.0; }
 };
 
 inline constexpr double kThinkingTemp = 0.6;
@@ -53,10 +60,36 @@ inline SamplingDefaults make_sampling_defaults(const SamplerParams& gguf, double
 
 // Samples from the model's own distribution: the top_k largest logits, temperature, then the smallest head whose
 // mass reaches top_p. temp <= 0 is greedy (the argmax of the row, as the CLI decodes).
+//
+// Penalties: the caller reports every token it takes from pick() with accept(), in order, before the next pick().
+// The n-gram speculation stays lossless that way: row m of a verify batch is picked with the counts of the tokens
+// before it, exactly as token-by-token decoding would. Tokens flagged in `exempt` (the template's control and tag
+// tokens: <|im_end|>, </think>, <tool_call> ...) are never penalized, so a penalty cannot keep a response from
+// closing its reasoning, making a second tool call or ending.
 class Sampler {
 public:
-    Sampler(const SamplerParams& p, uint64_t seed) : p_(p), rng_(seed) {}
-    int32_t pick(std::span<const float> logits) {
+    Sampler(const SamplerParams& p, uint64_t seed, const std::vector<uint8_t>* exempt = nullptr) : p_(p), rng_(seed), exempt_(exempt) {}
+
+    void accept(int32_t token) {
+        if (!p_.penalized() || token < 0) return;
+        if (exempt_ && static_cast<size_t>(token) < exempt_->size() && (*exempt_)[static_cast<size_t>(token)]) return;
+        for (Count& c : counts_)
+            if (c.id == token) {
+                ++c.n;
+                return;
+            }
+        counts_.push_back(Count{token, 1});
+    }
+
+    int32_t pick(std::span<const float> row) {
+        std::span<const float> logits = row;
+        if (!counts_.empty()) {  // only with a penalty: a private copy of the row with the generated tokens lowered
+            pen_.assign(row.begin(), row.end());
+            for (const Count& c : counts_)
+                if (static_cast<size_t>(c.id) < pen_.size())
+                    pen_[static_cast<size_t>(c.id)] -= static_cast<float>(p_.presence_penalty + p_.frequency_penalty * c.n);
+            logits = pen_;
+        }
         if (p_.temp <= 0.0) return spec::argmax(logits);
         // the k largest logits (a full-vocabulary request is capped: the tail beyond 4096 tokens has no mass)
         const size_t k = static_cast<size_t>(std::clamp(p_.top_k <= 0 ? 4096 : p_.top_k, 1, 4096));
@@ -108,10 +141,17 @@ private:
         float logit;
         int32_t id;
     };
+    struct Count {
+        int32_t id;
+        int32_t n;
+    };
     SamplerParams p_;
     std::mt19937_64 rng_;
+    const std::vector<uint8_t>* exempt_;
     std::vector<Cand> cand_;
     std::vector<double> prob_;
+    std::vector<Count> counts_;  // distinct generated tokens (a response has at most a few thousand)
+    std::vector<float> pen_;
 };
 
 }  // namespace tritfabric::srv

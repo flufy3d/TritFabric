@@ -97,6 +97,7 @@ struct Options {
     Effort effort = Effort::High;
     double temp = -1, top_p = -1;  // < 0: the default of the request's effort (sampling.hpp)
     int top_k = -1;
+    double presence_penalty = 0, frequency_penalty = 0;
     std::string cache_dir = "runs/server-cache";
     double cache_gb = 8.0;
     int cache_min_tokens = 1024;  // shortest prefix worth a disk snapshot
@@ -157,6 +158,8 @@ void usage() {
                  "                      greedy). Default: thinking efforts temp 0.6 with the GGUF's top-p / top-k (0.95 / 20), effort\n"
                  "                      off temp 0.7 top-p 0.8. The GGUF's own temp 1.0 is the BF16 base model's value and costs this\n"
                  "                      ternary model accuracy (docs/server.md)\n"
+                 "  --presence-penalty P / --frequency-penalty F: OpenAI penalties of requests that do not set their own (default 0 = off):\n"
+                 "                      a token generated earlier in the response loses P once and F per occurrence from its logit\n"
                  "  --cache-max-gb:     disk budget of the prefix snapshot cache; least recently used entries are deleted\n"
                  "                      first (0 = no disk cache)\n"
                  "  --cache-min-tokens: shortest prefix that is worth a disk snapshot\n"
@@ -215,6 +218,8 @@ bool parse_args(int argc, char** argv, Options& o) {
         else if (a == "--temp" && (v = next())) ok = parse_double(v, o.temp);
         else if (a == "--top-p" && (v = next())) ok = parse_double(v, o.top_p);
         else if (a == "--top-k" && (v = next())) ok = parse_int(v, o.top_k);
+        else if (a == "--presence-penalty" && (v = next())) ok = parse_double(v, o.presence_penalty);
+        else if (a == "--frequency-penalty" && (v = next())) ok = parse_double(v, o.frequency_penalty);
         else if (a == "--cache-dir" && (v = next())) o.cache_dir = v;
         else if (a == "--cache-max-gb" && (v = next())) ok = parse_double(v, o.cache_gb);
         else if (a == "--cache-min-tokens" && (v = next())) ok = parse_int(v, o.cache_min_tokens);
@@ -368,6 +373,7 @@ private:
     std::vector<float> logits_;      // logits row of position logits_pos_ - 1
     int32_t logits_pos_ = -1;        // n_past the row belongs to (-1 = none)
     SamplingDefaults sampling_;
+    std::vector<uint8_t> penalty_exempt_;  // per token id: never penalized (Sampler)
     std::string model_path_;
     std::timed_mutex mu_;
     std::thread warm_thr_;
@@ -388,6 +394,11 @@ Session::Session(const Options& o) : o_(o) {
     gguf_sampling.top_p = static_cast<double>(model_->gguf->get_f32("general.sampling.top_p").value_or(0.95f));
     gguf_sampling.top_k = model_->gguf->get_i32("general.sampling.top_k").value_or(20);
     sampling_ = make_sampling_defaults(gguf_sampling, o.temp, o.top_p, o.top_k);
+    sampling_.thinking.presence_penalty = sampling_.off.presence_penalty = std::clamp(o.presence_penalty, -2.0, 2.0);
+    sampling_.thinking.frequency_penalty = sampling_.off.frequency_penalty = std::clamp(o.frequency_penalty, -2.0, 2.0);
+    // penalties never touch the template's control and tag tokens (anything that is not a normal vocabulary token)
+    penalty_exempt_.resize(static_cast<size_t>(tok_->n_vocab()));
+    for (int32_t i = 0; i < tok_->n_vocab(); ++i) penalty_exempt_[static_cast<size_t>(i)] = tok_->token_type(i) != 1;
 
     if (o.fpga.active()) {
         const double tf = now_ms();
@@ -540,7 +551,12 @@ std::string Session::describe() const {
                   fsess_ ? "Host + FPGA 1768" : "host-only", o_.n_ctx, o_.threads, o_.threads_prefill, o_.high_priority ? "high" : "normal", o_.spec_k,
                   sampling_.thinking.temp, sampling_.thinking.top_p, sampling_.thinking.top_k, sampling_.off.temp, sampling_.off.top_p, sampling_.off.top_k,
                   effort_name(o_.effort));
-    return buf;
+    std::string d = buf;
+    if (sampling_.thinking.penalized()) {
+        std::snprintf(buf, sizeof(buf), ", presence penalty %.2f, frequency penalty %.2f", sampling_.thinking.presence_penalty, sampling_.thinking.frequency_penalty);
+        d += buf;
+    }
+    return d;
 }
 
 void Session::recover() {
@@ -745,7 +761,7 @@ void Session::prepare(const std::vector<int32_t>& prompt, int32_t system_end, co
 GenReport Session::generate(const SamplerParams& sp, uint64_t seed, int max_tokens, const std::function<bool(int32_t)>& on_token) {
     GenReport r;
     if (logits_pos_ != eng_->n_past() || logits_.size() != NV) throw std::logic_error("generate: the engine is not at a prepared prompt");
-    Sampler sampler(sp, seed);
+    Sampler sampler(sp, seed, &penalty_exempt_);
     drafter_->reset();
     drafter_->push(live());
     const int spec_k = o_.spec_k;
@@ -797,7 +813,9 @@ GenReport Session::generate(const SamplerParams& sp, uint64_t seed, int max_toke
 
     ProfileStats prof;
     const double t0 = now_ms();
+    // every picked token is reported to the sampler before the next pick (penalty counts, sampling.hpp)
     int32_t cur = sampler.pick(logits_);
+    sampler.accept(cur);
     emit(cur);
     std::vector<int32_t> batch(static_cast<size_t>(spec_k) + 1);
     while (!stop) {
@@ -820,6 +838,7 @@ GenReport Session::generate(const SamplerParams& sp, uint64_t seed, int max_toke
             const std::span<const float> lg = eng_->forward(std::span<const int32_t>(&cur, 1), pos, false, nullptr, &prof);
             r.steps_b1 += 1;
             cur = sampler.pick(lg);
+            sampler.accept(cur);
             emit(cur);
             continue;
         }
@@ -829,6 +848,7 @@ GenReport Session::generate(const SamplerParams& sp, uint64_t seed, int max_toke
         int m = 0;
         for (;;) {
             cur = sampler.pick(lg.subspan(static_cast<size_t>(m) * NV, NV));
+            sampler.accept(cur);
             emit(cur);
             if (stop || m >= k || cur != batch[static_cast<size_t>(m) + 1]) break;
             ++m;
@@ -1077,6 +1097,8 @@ void Api::chat(const HttpRequest& req, HttpResponse& res) {
         sp.temp = std::clamp(body.num_or("temperature", sp.temp), 0.0, 5.0);
         sp.top_p = std::clamp(body.num_or("top_p", sp.top_p), 0.0, 1.0);
         sp.top_k = static_cast<int>(std::clamp(body.num_or("top_k", sp.top_k), 0.0, 1e6));
+        sp.presence_penalty = std::clamp(body.num_or("presence_penalty", sp.presence_penalty), -2.0, 2.0);
+        sp.frequency_penalty = std::clamp(body.num_or("frequency_penalty", sp.frequency_penalty), -2.0, 2.0);
         if (const js::Value* sd = body.get("seed"); sd && sd->is_num()) seed = static_cast<uint64_t>(static_cast<int64_t>(sd->num));
         if (const js::Value* st = body.get("stop")) {
             if (st->is_str()) stops.push_back(st->str);

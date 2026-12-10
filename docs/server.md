@@ -61,6 +61,7 @@ Request fields of `/v1/chat/completions`:
 |---|---|
 | `max_completion_tokens` / `max_tokens` | Cap on generated tokens (reasoning included); default: whatever fits the context. |
 | `temperature`, `top_p`, `top_k`, `seed` | Sampling. Defaults depend on the reasoning effort: 0.6 / 0.95 / 20 with thinking, 0.7 / 0.8 / 20 at `off` (see [Sampling](#sampling)). `temperature: 0` is greedy. |
+| `presence_penalty`, `frequency_penalty` | OpenAI penalties, −2 … 2, default 0 (see [Sampling](#sampling)). |
 | `reasoning_effort`, `enable_thinking`, `chat_template_kwargs`, `reasoning.effort`, `thinking.type` | See [Reasoning effort](#reasoning-effort). |
 | `tools`, `tool_choice` | `tool_choice: "none"` hides the tools; other values behave like `"auto"`. |
 | `stop` | String or array of strings; applies to the answer text. |
@@ -109,6 +110,15 @@ The GGUF's own `general.sampling.*` values (1.0 / 0.95 / 20) are the BF16 base m
 model, and sampling it at temperature 1 costs accuracy, so the server does not take the temperature from the GGUF.
 `--temp`, `--top-p` and `--top-k` (`-ExtraArgs '--temp 0.3'`) replace the default of every effort; a request's own
 fields win over both.
+
+**Penalties.** `presence_penalty` and `frequency_penalty` follow the OpenAI definition over the tokens generated so
+far in the response (reasoning included, the prompt not): a token that was already generated loses
+`presence_penalty` from its logit once and `frequency_penalty` per occurrence, before top-k / temperature / top-p.
+The template's control and tag tokens (`<|im_end|>`, `</think>`, `<tool_call>` …) are never penalized, so a penalty
+cannot keep a response from closing its reasoning, making a second tool call or ending. Both are 0 by default;
+`--presence-penalty` / `--frequency-penalty` set the default of requests that do not send their own. The n-gram
+speculation stays lossless with penalties: each draft row is sampled with the counts of the tokens before it.
+`repetition_penalty` (the multiplicative variant) is not implemented.
 
 ## Prefix cache: what is not recomputed
 
