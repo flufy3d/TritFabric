@@ -14,7 +14,8 @@
     programmed) and the pre-packed DDR4 images exist, otherwise the host-only engine; fpga / host force one.
     The script never programs or flashes the board.
 
-    The server binary is built on demand (cmake preset, target tritfabric_server) when it does not exist yet.
+    Binary: a prebuilt bin\tritfabric_server.exe (GitHub release package) is used when present; otherwise it is
+    built on demand (cmake preset, target tritfabric_server). -Preset release / pgo-use always uses the source build.
     Logs go to runs\server\server-<timestamp>.log, the PID / port record to runs\server\server.json and prefix
     snapshots to runs\server-cache\ (all git-ignored).
 
@@ -44,7 +45,7 @@ param(
     [ValidateSet('auto', 'fpga', 'host')]
     [string]$Backend = 'auto',
     [ValidateSet('auto', 'release', 'pgo-use')]
-    [string]$Preset = 'auto',                   # auto: pgo-use when built, else release
+    [string]$Preset = 'auto',                   # auto: bin\ (release package), else pgo-use when built, else release
     [ValidateSet('off', 'low', 'high', 'xhigh')]
     [string]$Effort = 'high',                   # reasoning effort of requests that do not ask for one
     [int]$SpecK = 3,                            # lossless n-gram speculation drafts per step (0 = off)
@@ -190,11 +191,17 @@ try {
     } catch { }
     # ---- binary
     $presetUse = $Preset
-    if ($Preset -eq 'auto') {
-        $presetUse = if (Test-Path (Join-Path $HostDir 'build\pgo-use\tritfabric_server.exe')) { 'pgo-use' } else { 'release' }
+    $prebuilt = Join-Path $RepoRoot 'bin\tritfabric_server.exe'
+    if ($Preset -eq 'auto' -and (Test-Path $prebuilt)) {
+        $presetUse = 'prebuilt'
+        $exe = $prebuilt
+    } else {
+        if ($Preset -eq 'auto') {
+            $presetUse = if (Test-Path (Join-Path $HostDir 'build\pgo-use\tritfabric_server.exe')) { 'pgo-use' } else { 'release' }
+        }
+        $exe = Join-Path $HostDir "build\$presetUse\tritfabric_server.exe"
+        if (-not (Test-Path $exe)) { Build-Server $presetUse }
     }
-    $exe = Join-Path $HostDir "build\$presetUse\tritfabric_server.exe"
-    if (-not (Test-Path $exe)) { Build-Server $presetUse }
     if (-not (Test-Path $exe)) { throw "build did not produce $exe" }
 
     # ---- backend
