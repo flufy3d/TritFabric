@@ -46,8 +46,16 @@ ultra-long-context ternary MoE inference — without retraining or GPUs.**
 `tritfabric_server` serves the model over the OpenAI chat-completions API (streaming, tool calls, four reasoning
 efforts, prefix caching). Full reference: [`docs/server.md`](docs/server.md).
 
-**You need:** Windows 10 x64, an AVX2 / FMA CPU, 32 GB of RAM, the toolchain of the [Environment](#environment) table
-(VS 2022, LLVM `clang-cl`, CMake + Ninja), and the model GGUF ([`models/README.md`](models/README.md)) **on an SSD**:
+**Fastest route: the prebuilt package.** Download `TritFabric-<version>-win-x64.zip` from the
+[latest release](https://github.com/flufy3d/TritFabric/releases/latest) (server + tools, no build toolchain needed),
+unzip it, put the model GGUF from Hugging Face
+([`Aitherium/AitherZeal-35B-v2-PTQ1_0-MoTE`](https://huggingface.co/Aitherium/AitherZeal-35B-v2-PTQ1_0-MoTE), 21.9 GiB)
+in `C:\TritFabric\models\` and run `pwsh -File scripts\start_server.ps1` inside the unzipped folder. The weights are
+not part of the release.
+
+**From source you need:** Windows 10 x64, an AVX2 / FMA CPU (Haswell or newer), 32 GB of RAM, the toolchain of the
+[Environment](#environment) table (VS 2022, LLVM `clang-cl`, CMake + Ninja), and the model GGUF
+([`models/README.md`](models/README.md)) **on an SSD**:
 `start_server.ps1` looks in `C:\TritFabric\models\` first (`-ModelDir` / `-Model` / `$env:TRITFABRIC_MODEL` change
 that), then in `models\qwen4-ternary\`. From a hard disk the same server is 2.5x slower on new text and 4x slower on
 new prompts ([FAQ](#faq)). The FPGA 1768 is optional: without it the same server runs on the host-only engine.

@@ -11,8 +11,18 @@ models/qwen4-ternary/
   AitherZeal-35B-v2-PTQ1_0-MoTE.gguf   23,550,832,512 bytes (21.93 GiB)
 ```
 
-The file is published as 13 raw byte parts (`*.gguf.part00` … `part12`, 1.9 GB each, with `MANIFEST.json` and
-`SHA256SUMS.txt`) under release tag `aitherzeal-35b-v2-ptq1-mote` of `Aitherium/aitherkvcache`. Join them in order:
+**Download** the single file from Hugging Face,
+[`Aitherium/AitherZeal-35B-v2-PTQ1_0-MoTE`](https://huggingface.co/Aitherium/AitherZeal-35B-v2-PTQ1_0-MoTE) (only
+`AitherZeal-35B-v2-PTQ1_0-MoTE.gguf` is needed; the MTP and `mmproj` files are not used):
+
+```powershell
+# browser: https://huggingface.co/Aitherium/AitherZeal-35B-v2-PTQ1_0-MoTE/resolve/main/AitherZeal-35B-v2-PTQ1_0-MoTE.gguf
+# or the Hugging Face CLI (pip install -U huggingface_hub):
+hf download Aitherium/AitherZeal-35B-v2-PTQ1_0-MoTE AitherZeal-35B-v2-PTQ1_0-MoTE.gguf --local-dir C:\TritFabric\models
+```
+
+The same file is also published as 13 raw byte parts (`*.gguf.part00` … `part12`, 1.9 GB each, with `MANIFEST.json`
+and `SHA256SUMS.txt`) under release tag `aitherzeal-35b-v2-ptq1-mote` of `Aitherium/aitherkvcache`. Join them in order:
 
 ```powershell
 cmd /c copy /b AitherZeal-35B-v2-PTQ1_0-MoTE.gguf.part00+AitherZeal-35B-v2-PTQ1_0-MoTE.gguf.part01+... AitherZeal-35B-v2-PTQ1_0-MoTE.gguf
