@@ -113,24 +113,35 @@ model, and sampling it at temperature 1 costs accuracy, so the server does not t
 `--temp`, `--top-p` and `--top-k` (`-ExtraArgs '--temp 0.3'`) replace the default of every effort; a request's own
 fields win over both.
 
-Measured through the HTTP API on the FPGA box (2026-12-10). Each run is 40 auto-graded tasks (24 variable-tracking
-arithmetic chains, 16 Python output predictions) with one fixed seed; a row with 80 is two seeds:
+Measured through the HTTP API on the FPGA box (2026-12-10) with
+[`benchmarks/run_server_sampling.py`](../benchmarks/run_server_sampling.py). Each run is 40 auto-graded tasks (24
+variable-tracking arithmetic chains, 16 Python output predictions) with one fixed seed; a row with 80 is two seeds.
+Next to the correct answers the report counts the two ways such a model degenerates: responses that **hit the token
+limit** (1,500 tokens with thinking, 700 at `off`) and responses with a **repeated block** (at least 200 characters
+that are one block written back to back four times or more):
 
-| Effort | Sampling | Correct |
-|---|---|---:|
-| `low` | greedy | 30 / 40 |
-| `low` | temperature 0.3, top-p 0.95 | 28 / 40 |
-| `low` | temperature 0.6, top-p 0.95 (**default**) | 54 / 80 |
-| `low` | temperature 1.0, top-p 0.95 (GGUF) | 24 / 40 |
-| `off` | greedy | 27 / 40 |
-| `off` | temperature 0.7, top-p 0.8 (**default**) | 53 / 80 |
-| `off` | temperature 0.7, top-p 0.8, `presence_penalty` 1.5 | 56 / 80 |
-| `off` | temperature 1.0, top-p 0.95 (GGUF) | 45 / 80 |
+| Effort | Sampling | Correct | Hit the token limit | Repeated block |
+|---|---|---:|---:|---:|
+| `low` | greedy | 30 / 40 | 0 | 0 |
+| `low` | temperature 0.3, top-p 0.95 | 28 / 40 | 0 | 0 |
+| `low` | temperature 0.6, top-p 0.95 (**default**) | 54 / 80 | 0 | 0 |
+| `low` | temperature 1.0, top-p 0.95 (GGUF) | 24 / 40 | 0 | 0 |
+| `off` | greedy | 27 / 40 | 0 | 0 |
+| `off` | temperature 0.7, top-p 0.8 (**default**) | 53 / 80 | 1 | 1 |
+| `off` | temperature 0.7, top-p 0.8, `presence_penalty` 1.5 | 56 / 80 | 0 | 0 |
+| `off` | temperature 1.0, top-p 0.95 (GGUF) | 45 / 80 | 1 | 1 |
 
 Paired by task with the same seed, temperature 1.0 loses 6 tasks against greedy and gains none at `low`, and loses 10
 against 0.7 / 0.8 and gains 2 at `off`; 0.3 and 0.6 are level (2 each way). The arithmetic chains are solved at every
 setting with thinking; the losses are in the program-tracing tasks. The runs are small: they show the direction, not
 the size. A request without sampling fields reproduces the explicit 0.7 / 0.8 / 20 run text for text (40 / 40).
+
+The two columns are kept apart because they fail differently. Both responses that hit the limit here are loops (a
+10-character block 66 times, a 12-character block 69 times), both in the answer at `off`, both wrong: 2 of 520
+answers. With thinking, none of 200 answers repeated or reached 1,500 tokens — but at a 700-token limit several
+thinking answers were cut in the middle of long, sound reasoning, which a single "length" count would have reported
+as the same failure. These runs predate the [loop guard](#loop-guard), whose default of 1,024 tokens is above either
+limit.
 
 **Penalties.** `presence_penalty` and `frequency_penalty` follow the OpenAI definition over the tokens generated so
 far in the response (reasoning included, the prompt not): a token that was already generated loses
