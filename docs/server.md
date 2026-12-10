@@ -9,6 +9,7 @@ C++).
 - [API](#api)
 - [Reasoning effort](#reasoning-effort)
 - [Sampling](#sampling)
+- [Loop guard](#loop-guard)
 - [Prefix cache](#prefix-cache-what-is-not-recomputed)
 - [opencode](#opencode)
 - [Performance and tuning](#performance-and-tuning)
@@ -52,7 +53,7 @@ anything beyond a trusted LAN put a reverse proxy in front of it.
 | `POST /v1/chat/completions` | Streaming (`"stream": true`, SSE) or not. `messages` with `system` / `developer` / `user` / `assistant` / `tool` roles, `tools` + `tool_calls` (OpenAI function-calling format), `reasoning_content` in and out. |
 | `GET /v1/models` | The alias, plus `alias:off`, `alias:low`, `alias:high`, `alias:xhigh` (effort by model name for clients that cannot send a reasoning parameter). |
 | `GET /health` | `{"status":"ok","busy":false}`; never needs the API key. |
-| `GET /stats` | Requests, tokens (prompt / cached / completion), where reused prefixes came from, last prefill / decode tok/s, disk cache fill, process memory, FPGA die temperature. |
+| `GET /stats` | Requests, tokens (prompt / cached / completion), where reused prefixes came from, how responses ended (`finish`: `stop` / `length` / `tool_calls`), loop guard actions, last prefill / decode tok/s, disk cache fill, process memory, FPGA die temperature. |
 | `POST /admin/shutdown` | Graceful stop; accepted from the local machine only. |
 
 Request fields of `/v1/chat/completions`:
@@ -62,6 +63,7 @@ Request fields of `/v1/chat/completions`:
 | `max_completion_tokens` / `max_tokens` | Cap on generated tokens (reasoning included); default: whatever fits the context. |
 | `temperature`, `top_p`, `top_k`, `seed` | Sampling. Defaults depend on the reasoning effort: 0.6 / 0.95 / 20 with thinking, 0.7 / 0.8 / 20 at `off` (see [Sampling](#sampling)). `temperature: 0` is greedy. |
 | `presence_penalty`, `frequency_penalty` | OpenAI penalties, −2 … 2, default 0 (see [Sampling](#sampling)). |
+| `loop_guard` | Tokens of back-to-back repetition after which a circling response is cut short; `0` / `false` = off for this request (see [Loop guard](#loop-guard)). Default: the server's `--loop-guard` (1,024). |
 | `reasoning_effort`, `enable_thinking`, `chat_template_kwargs`, `reasoning.effort`, `thinking.type` | See [Reasoning effort](#reasoning-effort). |
 | `tools`, `tool_choice` | `tool_choice: "none"` hides the tools; other values behave like `"auto"`. |
 | `stop` | String or array of strings; applies to the answer text. |
@@ -69,7 +71,7 @@ Request fields of `/v1/chat/completions`:
 
 The response carries `usage` (with `prompt_tokens_details.cached_tokens` and
 `completion_tokens_details.reasoning_tokens`) and a `timings` object (`cache_source`, `cache_n`, `prompt_n`,
-`prompt_per_second`, `predicted_n`, `predicted_per_second`). Reasoning text is returned as
+`prompt_per_second`, `predicted_n`, `predicted_per_second`, and `loop_guard` when the [loop guard](#loop-guard) acted). Reasoning text is returned as
 `message.reasoning_content` / `delta.reasoning_content`, separate from `content`. A prompt that does not fit answers
 HTTP 400 with `code: "context_length_exceeded"`. While a long prompt is processed, a streaming response receives SSE
 comment lines (`: prefill 2048/9962`) so clients and proxies do not time out; a client that disconnects stops the work.
@@ -143,6 +145,37 @@ The base model card recommends `presence_penalty` 1.5 without thinking, against 
 above it does no harm (56 / 80 against 53 / 80; the one run that repeated itself up to the token limit ends normally
 with it). It stays off by default because its effect on long code output has not been measured; turn it on with
 `-ExtraArgs '--presence-penalty 1.5'` or per request.
+
+## Loop guard
+
+A model this compressed sometimes does not stop: it writes the same block of tokens again and again until the token
+limit (`5974 + 75 = ` 69 times in a row in the sampling runs above; one 8,192-token response in real use kept the next
+request waiting for eight minutes). The server holds one sequence, so everything queues behind such a response. The
+loop guard ends the circling:
+
+| Where the response circles | What the server does | After how many tokens of repetition |
+|---|---|---:|
+| reasoning (inside `<think>`) | closes the block: the next token is forced to `</think>` and the model goes on to its answer | N / 4 (256) |
+| answer or tool call | ends the response with `finish_reason: "length"` | N (1,024) |
+
+"Repetition" is exact: the generated tokens of that part of the response end in one block of at most 512 tokens
+written back to back at least 4 times, and the repeats cover the token count above. N is `--loop-guard`
+(`-ExtraArgs '--loop-guard 2048'`, `0` = off) or the request's `loop_guard`; values below 64 are raised to 64. The
+logits are not touched, so a response that does not circle is exactly what it would be without the guard, and the
+n-gram speculation stays lossless. When the guard acts, the response's `timings.loop_guard` says where (`reasoning`,
+`answer`, `reasoning+answer`), the request log line says the same, and `/stats` counts both actions.
+
+Measured on the host-only build at temperature 0 (2026-12-10). A prompt that sends the reasoning into a 123-token
+paragraph repeated word for word produces 1,200 of 1,200 tokens of reasoning and no answer without the guard; with
+the default the block is closed at the fourth repeat (after 1,015 tokens) and the model writes its answer. An answer
+that is one word over and over ends after 65 tokens at `"loop_guard": 64`; 300 tokens of the same repetition pass the
+default untouched, and an answer that does not circle is the same text with the guard on or off. Reasoning that goes
+round in different words each time is not exact repetition and is not caught.
+
+N is long on purpose: text that repeats for a good reason (a table of zeros, "print this line 100 times") has to fit
+under it, and a response cut by the guard is incomplete. A client that needs more than 1,024 tokens of exact
+repetition sends `"loop_guard": 0`. Not caught: a loop that changes a little every round (a counter in each line), and
+an agent that sends the same tool call again in a later response.
 
 ## Prefix cache: what is not recomputed
 

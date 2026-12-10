@@ -2,7 +2,7 @@
 //
 //   tritfabric_server [--model <gguf>] [--host 127.0.0.1] [--port 8080] [--api-key KEY] [--alias NAME]
 //                     [--n-ctx 65536] [--threads 6] [--threads-prefill 12] [--chunk 512] [--spec-ngram K]
-//                     [--reasoning-effort off|low|high|xhigh] [--temp T] [--top-p P] [--top-k K]
+//                     [--reasoning-effort off|low|high|xhigh] [--temp T] [--top-p P] [--top-k K] [--loop-guard N]
 //                     [--cache-dir DIR] [--cache-max-gb G] [--cache-min-tokens N] [--cache-save-new N]
 //                     [--ram-checkpoints N] [--no-prefault] [--no-lock-weights] [--no-warm-ple] [--fast-math]
 //                     [--priority high|normal] [--log-file PATH] [--dump-dir DIR]
@@ -31,7 +31,9 @@
 // Decoding samples from the model's own distribution (temperature / top-k / top-p, defaults per reasoning effort in
 // sampling.hpp; temperature 0 = greedy) and keeps the WP-1.5 n-gram speculation: K drafts are
 // verified in one B = K + 1 batch with B = 1 numerics per row, a draft is kept when the token chosen from
-// its row equals it, so the output distribution is exactly that of token-by-token decoding.
+// its row equals it, so the output distribution is exactly that of token-by-token decoding. A response that
+// circles (one block of tokens written over and over) is cut short by the loop guard (loop_guard.hpp), which
+// never touches the logits.
 #include <windows.h>
 #include <io.h>
 #include <psapi.h>
@@ -60,6 +62,7 @@
 #include "chat_template.hpp"
 #include "http.hpp"
 #include "json.hpp"
+#include "loop_guard.hpp"
 #include "prefix_cache.hpp"
 #include "sampling.hpp"
 #include "tritfabric/engine.hpp"
@@ -105,6 +108,7 @@ struct Options {
     double temp = -1, top_p = -1;  // < 0: the default of the request's effort (sampling.hpp)
     int top_k = -1;
     double presence_penalty = 0, frequency_penalty = 0;
+    int loop_guard = kLoopAnswerTokens;  // loop_guard.hpp; 0 = off
     std::string cache_dir = "runs/server-cache";
     double cache_gb = 8.0;
     int cache_min_tokens = 1024;  // shortest prefix worth a disk snapshot
@@ -144,7 +148,7 @@ void usage() {
     std::fprintf(stderr,
                  "usage: tritfabric_server [--model <gguf>] [--host 127.0.0.1] [--port 8080] [--api-key KEY] [--alias NAME]\n"
                  "                         [--n-ctx 65536] [--threads 6] [--threads-prefill 12] [--chunk 512] [--spec-ngram K=3]\n"
-                 "                         [--reasoning-effort off|low|high|xhigh] [--temp T] [--top-p P] [--top-k K]\n"
+                 "                         [--reasoning-effort off|low|high|xhigh] [--temp T] [--top-p P] [--top-k K] [--loop-guard N=1024]\n"
                  "                         [--cache-dir DIR] [--cache-max-gb G=8] [--cache-min-tokens N=1024] [--cache-save-new N=4096]\n"
                  "                         [--ram-checkpoints N=3] [--no-prefault] [--no-lock-weights] [--no-warm-ple] [--fast-math]\n"
                  "                         [--priority high|normal] [--log-file PATH] [--dump-dir DIR]\n"
@@ -167,6 +171,10 @@ void usage() {
                  "                      ternary model accuracy (docs/server.md)\n"
                  "  --presence-penalty P / --frequency-penalty F: OpenAI penalties of requests that do not set their own (default 0 = off):\n"
                  "                      a token generated earlier in the response loses P once and F per occurrence from its logit\n"
+                 "  --loop-guard N:     ends a response that circles: once its last N tokens are one block of tokens repeated back to back (at\n"
+                 "                      least 4 times), an answer or tool call stops there with finish_reason length; a reasoning block is\n"
+                 "                      closed after N / 4 such tokens and the model goes on to its answer. 0 = off; a request's\n"
+                 "                      \"loop_guard\" field overrides it\n"
                  "  --cache-max-gb:     disk budget of the prefix snapshot cache; least recently used entries are deleted\n"
                  "                      first (0 = no disk cache)\n"
                  "  --cache-min-tokens: shortest prefix that is worth a disk snapshot; also how far ahead of the restored prefix the\n"
@@ -228,6 +236,7 @@ bool parse_args(int argc, char** argv, Options& o) {
         else if (a == "--top-k" && (v = next())) ok = parse_int(v, o.top_k);
         else if (a == "--presence-penalty" && (v = next())) ok = parse_double(v, o.presence_penalty);
         else if (a == "--frequency-penalty" && (v = next())) ok = parse_double(v, o.frequency_penalty);
+        else if (a == "--loop-guard" && (v = next())) ok = parse_int(v, o.loop_guard);
         else if (a == "--cache-dir" && (v = next())) o.cache_dir = v;
         else if (a == "--cache-max-gb" && (v = next())) ok = parse_double(v, o.cache_gb);
         else if (a == "--cache-min-tokens" && (v = next())) ok = parse_int(v, o.cache_min_tokens);
@@ -253,8 +262,8 @@ bool parse_args(int argc, char** argv, Options& o) {
     if (o.threads_prefill <= 0) o.threads_prefill = o.threads;
     o.threads_prefill = std::min(o.threads_prefill, 64);
     if (o.n_ctx < 256 || o.n_ctx % 4 != 0 || o.threads < 1 || o.chunk < 1 || o.spec_k < 0 || o.spec_k > 15 || o.port < 1 || o.port > 65535 ||
-        o.cache_gb < 0 || o.cache_min_tokens < 1 || o.cache_save_new < 1 || o.ram_checkpoints < 0 || o.ram_checkpoints > 64) {
-        std::fprintf(stderr, "invalid numeric option (n-ctx: multiple of 4, >= 256; spec-ngram K in 0..15; port 1..65535)\n");
+        o.cache_gb < 0 || o.cache_min_tokens < 1 || o.cache_save_new < 1 || o.ram_checkpoints < 0 || o.ram_checkpoints > 64 || o.loop_guard < 0) {
+        std::fprintf(stderr, "invalid numeric option (n-ctx: multiple of 4, >= 256; spec-ngram K in 0..15; port 1..65535; loop-guard >= 0)\n");
         return false;
     }
     if (o.fpga.any_given && !o.fpga.active()) {
@@ -323,6 +332,8 @@ struct GenReport {
     int steps_b1 = 0, steps_verify = 0;
     int64_t drafted = 0, accepted = 0;
     const char* finish = "stop";  // stop | length | cancelled
+    // loop guard (loop_guard.hpp): generated tokens at which it closed the reasoning / ended the response (0 = it did not)
+    int loop_closed_at = 0, loop_stopped_at = 0;
     std::string profile;          // the three most expensive op buckets, ms per engine step
 };
 
@@ -345,7 +356,8 @@ public:
     void prepare(const std::vector<int32_t>& prompt, int32_t system_end, const std::function<bool()>& alive,
                  const std::function<void(int32_t, int32_t)>& progress, PrefillReport& rep);
     // Decodes from the prepared state. on_token returns false to stop (the token then counts as not emitted).
-    GenReport generate(const SamplerParams& sp, uint64_t seed, int max_tokens, const std::function<bool(int32_t)>& on_token);
+    // guard sees every emitted token and may close the reasoning block or end the response (loop_guard.hpp).
+    GenReport generate(const SamplerParams& sp, uint64_t seed, int max_tokens, LoopGuard& guard, const std::function<bool(int32_t)>& on_token);
     // After any exception from prepare() / generate(): back to a defined empty state.
     void recover();
     // Shutdown: writes the conversation the engine holds to the disk cache (if it is worth it).
@@ -560,6 +572,7 @@ std::string Session::describe() const {
                   sampling_.thinking.temp, sampling_.thinking.top_p, sampling_.thinking.top_k, sampling_.off.temp, sampling_.off.top_p, sampling_.off.top_k,
                   effort_name(o_.effort));
     std::string d = buf;
+    d += o_.loop_guard > 0 ? ", loop guard " + std::to_string(std::max(o_.loop_guard, kLoopMinTokens)) + " tokens" : std::string(", loop guard off");
     if (sampling_.thinking.penalized()) {
         std::snprintf(buf, sizeof(buf), ", presence penalty %.2f, frequency penalty %.2f", sampling_.thinking.presence_penalty, sampling_.thinking.frequency_penalty);
         d += buf;
@@ -788,7 +801,7 @@ void Session::prepare(const std::vector<int32_t>& prompt, int32_t system_end, co
     rep.ms = now_ms() - t0;
 }
 
-GenReport Session::generate(const SamplerParams& sp, uint64_t seed, int max_tokens, const std::function<bool(int32_t)>& on_token) {
+GenReport Session::generate(const SamplerParams& sp, uint64_t seed, int max_tokens, LoopGuard& guard, const std::function<bool(int32_t)>& on_token) {
     GenReport r;
     if (logits_pos_ != eng_->n_past() || logits_.size() != NV) throw std::logic_error("generate: the engine is not at a prepared prompt");
     Sampler sampler(sp, seed, &penalty_exempt_);
@@ -821,7 +834,7 @@ GenReport Session::generate(const SamplerParams& sp, uint64_t seed, int max_toke
         return best_k;
     };
 
-    bool stop = false;
+    bool stop = false, close_reasoning = false;
     const auto emit = [&](int32_t t) {
         if (tok_->is_eog(t)) {
             r.finish = "stop";
@@ -839,13 +852,32 @@ GenReport Session::generate(const SamplerParams& sp, uint64_t seed, int max_toke
             r.finish = "length";
             stop = true;
         }
+        const LoopAction act = guard.push(t);
+        if (act == LoopAction::None || stop) return;
+        const bool closing = act == LoopAction::CloseReasoning;
+        logf("loop guard: the %s repeats a block of %d tokens (%d tokens of it so far): %s after %d generated tokens", closing ? "reasoning" : "answer",
+             guard.period(), guard.covered(), closing ? "closing the reasoning block" : "ending the response", r.n_emitted);
+        if (closing) {
+            close_reasoning = true;
+            r.loop_closed_at = r.n_emitted;
+        } else {
+            r.finish = "length";
+            r.loop_stopped_at = r.n_emitted;
+            stop = true;
+        }
+    };
+    // The next token: the sampler's choice from the row, or </think> when the guard closes a circling reasoning block.
+    // Every token is reported to the sampler before the next pick (penalty counts, sampling.hpp).
+    const auto pick = [&](std::span<const float> row) {
+        const int32_t t = close_reasoning ? guard.close_token() : sampler.pick(row);
+        close_reasoning = false;
+        sampler.accept(t);
+        return t;
     };
 
     ProfileStats prof;
     const double t0 = now_ms();
-    // every picked token is reported to the sampler before the next pick (penalty counts, sampling.hpp)
-    int32_t cur = sampler.pick(logits_);
-    sampler.accept(cur);
+    int32_t cur = pick(logits_);
     emit(cur);
     std::vector<int32_t> batch(static_cast<size_t>(spec_k) + 1);
     while (!stop) {
@@ -867,18 +899,17 @@ GenReport Session::generate(const SamplerParams& sp, uint64_t seed, int max_toke
         if (k == 0) {
             const std::span<const float> lg = eng_->forward(std::span<const int32_t>(&cur, 1), pos, false, nullptr, &prof);
             r.steps_b1 += 1;
-            cur = sampler.pick(lg);
-            sampler.accept(cur);
+            cur = pick(lg);
             emit(cur);
             continue;
         }
         batch[0] = cur;
         const std::span<const float> lg = eng_->verify(std::span<const int32_t>(batch.data(), static_cast<size_t>(k) + 1), &prof);
         // row m is the distribution after batch[0..m]: a draft is kept when the token picked from its row is the draft
+        // (a </think> forced by the loop guard differs from the draft: the batch ends there, like any correction)
         int m = 0;
         for (;;) {
-            cur = sampler.pick(lg.subspan(static_cast<size_t>(m) * NV, NV));
-            sampler.accept(cur);
+            cur = pick(lg.subspan(static_cast<size_t>(m) * NV, NV));
             emit(cur);
             if (stop || m >= k || cur != batch[static_cast<size_t>(m) + 1]) break;
             ++m;
@@ -917,6 +948,8 @@ struct ServerStats {
     uint64_t requests = 0, errors = 0, cancelled = 0;
     uint64_t prompt_tokens = 0, cached_tokens = 0, completion_tokens = 0;
     uint64_t reuse_live = 0, reuse_ram = 0, reuse_disk = 0, reuse_none = 0;
+    uint64_t finish_stop = 0, finish_length = 0, finish_tool_calls = 0;  // how delivered responses ended
+    uint64_t loop_closed = 0, loop_stopped = 0;                          // loop guard actions
     double last_prefill_tok_s = 0, last_decode_tok_s = 0, last_temp_c = 0;
     int32_t n_past = 0;
     size_t ram_checkpoints = 0;
@@ -1042,6 +1075,14 @@ void Api::stats_json(HttpResponse& res) {
     r.set("ram_checkpoint", js::Value::number(static_cast<double>(stats_.reuse_ram)));
     r.set("disk_snapshot", js::Value::number(static_cast<double>(stats_.reuse_disk)));
     r.set("none", js::Value::number(static_cast<double>(stats_.reuse_none)));
+    js::Value& f = o.set("finish", js::Value::object());
+    f.set("stop", js::Value::number(static_cast<double>(stats_.finish_stop)));
+    f.set("length", js::Value::number(static_cast<double>(stats_.finish_length)));
+    f.set("tool_calls", js::Value::number(static_cast<double>(stats_.finish_tool_calls)));
+    js::Value& g = o.set("loop_guard", js::Value::object());
+    g.set("tokens", js::Value::number(s_.opt().loop_guard > 0 ? std::max(s_.opt().loop_guard, kLoopMinTokens) : 0));
+    g.set("reasoning_closed", js::Value::number(static_cast<double>(stats_.loop_closed)));
+    g.set("responses_ended", js::Value::number(static_cast<double>(stats_.loop_stopped)));
     js::Value& l = o.set("last", js::Value::object());
     l.set("prefill_tok_s", js::Value::number(std::round(stats_.last_prefill_tok_s * 100) / 100));
     l.set("decode_tok_s", js::Value::number(std::round(stats_.last_decode_tok_s * 100) / 100));
@@ -1084,6 +1125,7 @@ void Api::chat(const HttpRequest& req, HttpResponse& res) {
     std::string model_name = s_.opt().alias;
     bool stream = false, include_usage = false;
     int max_tokens = 0;
+    int loop_tokens = s_.opt().loop_guard;
     uint64_t seed = std::random_device{}();
     std::vector<std::string> stops;
     try {
@@ -1130,6 +1172,10 @@ void Api::chat(const HttpRequest& req, HttpResponse& res) {
         sp.presence_penalty = std::clamp(body.num_or("presence_penalty", sp.presence_penalty), -2.0, 2.0);
         sp.frequency_penalty = std::clamp(body.num_or("frequency_penalty", sp.frequency_penalty), -2.0, 2.0);
         if (const js::Value* sd = body.get("seed"); sd && sd->is_num()) seed = static_cast<uint64_t>(static_cast<int64_t>(sd->num));
+        if (const js::Value* lg = body.get("loop_guard")) {  // tokens of repetition that end a response; 0 / false = off, true = the default
+            if (lg->is_num()) loop_tokens = static_cast<int>(std::clamp(lg->num, 0.0, 1e9));
+            else if (lg->is_bool()) loop_tokens = lg->b ? kLoopAnswerTokens : 0;
+        }
         if (const js::Value* st = body.get("stop")) {
             if (st->is_str()) stops.push_back(st->str);
             else if (st->is_arr())
@@ -1200,6 +1246,7 @@ void Api::chat(const HttpRequest& req, HttpResponse& res) {
     PrefillReport pre;
     GenReport gen;
     OutputParser parser(s_.tok(), prompt.thinking, tools);
+    LoopGuard guard(loop_tokens, prompt.thinking, s_.tok().token_id("</think>"), s_.tok().token_id("<tool_call>"));
     StopFilter stop_filter(stops);
     std::string all_reasoning, all_content;
     std::vector<ToolCall> all_calls;
@@ -1261,7 +1308,7 @@ void Api::chat(const HttpRequest& req, HttpResponse& res) {
             },
             pre);
         int since_probe = 0;
-        gen = s_.generate(sp, seed, max_tokens, [&](int32_t t) {
+        gen = s_.generate(sp, seed, max_tokens, guard, [&](int32_t t) {
             if (dumping) raw_out += s_.tok().decode(t, true);
             Delta d;
             parser.feed(t, d);
@@ -1307,6 +1354,9 @@ void Api::chat(const HttpRequest& req, HttpResponse& res) {
     timings.set("predicted_n", js::Value::number(gen.n_emitted));
     timings.set("predicted_ms", js::Value::number(std::round(gen.ms)));
     timings.set("predicted_per_second", js::Value::number(std::round(decode_tok_s * 100) / 100));
+    // which part of the response the loop guard cut short, if any
+    const char* loop_note = gen.loop_closed_at && gen.loop_stopped_at ? "reasoning+answer" : gen.loop_closed_at ? "reasoning" : gen.loop_stopped_at ? "answer" : "";
+    if (loop_note[0]) timings.set("loop_guard", js::Value::string(loop_note));
 
     if (!client_lost) {
         if (stream) {
@@ -1369,11 +1419,11 @@ void Api::chat(const HttpRequest& req, HttpResponse& res) {
     char fpga_note[48] = "";
     if (s_.fpga()) std::snprintf(fpga_note, sizeof(fpga_note), ", die %.1f C", temp_c);
     logf("%s %s effort=%s%s: prompt %d tok (reused %d from %s, computed %d in %.1f s = %.1f tok/s%s) | generated %d tok in %.1f s = %.2f tok/s "
-         "(%d B=1 + %d verify steps, %lld/%lld drafts kept; %s) | %s%s | queued %.1f s%s",
+         "(%d B=1 + %d verify steps, %lld/%lld drafts kept; %s) | %s%s%s%s | queued %.1f s%s",
          req.remote.c_str(), model_name.c_str(), effort_name(effort), tools ? " +tools" : "", P, pre.reused, pre.source, pre.computed,
          pre.ms / 1000.0, prefill_tok_s, pre.saved ? ", snapshot saved" : "", gen.n_emitted, gen.ms / 1000.0, decode_tok_s, gen.steps_b1,
          gen.steps_verify, static_cast<long long>(gen.accepted), static_cast<long long>(gen.drafted), gen.profile.c_str(), finish,
-         client_lost ? " (client disconnected)" : "", (t_start - t_arrive) / 1000.0, fpga_note);
+         loop_note[0] ? ", loop guard: " : "", loop_note, client_lost ? " (client disconnected)" : "", (t_start - t_arrive) / 1000.0, fpga_note);
 
     std::lock_guard<std::mutex> lk(stats_.mu);
     stats_.requests += 1;
@@ -1381,6 +1431,9 @@ void Api::chat(const HttpRequest& req, HttpResponse& res) {
     stats_.prompt_tokens += static_cast<uint64_t>(P);
     stats_.cached_tokens += static_cast<uint64_t>(pre.reused);
     stats_.completion_tokens += static_cast<uint64_t>(gen.n_emitted);
+    if (!client_lost) (std::strcmp(finish, "length") == 0 ? stats_.finish_length : std::strcmp(finish, "stop") == 0 ? stats_.finish_stop : stats_.finish_tool_calls) += 1;
+    stats_.loop_closed += gen.loop_closed_at != 0;
+    stats_.loop_stopped += gen.loop_stopped_at != 0;
     const std::string_view src = pre.source;
     (src == "live" ? stats_.reuse_live : src == "ram" ? stats_.reuse_ram : src == "disk" ? stats_.reuse_disk : stats_.reuse_none) += 1;
     if (pre.computed > 0) stats_.last_prefill_tok_s = prefill_tok_s;

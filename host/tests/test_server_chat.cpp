@@ -5,9 +5,10 @@
 //     prefix property the server's prefix cache relies on;
 //   * the generated-output parser (reasoning / answer / tool calls, UTF-8 boundaries);
 //   * the disk prefix cache: round trip, index rebuild, least-recently-used eviction under a byte budget, branch points;
-//   * the sampler: defaults per reasoning effort, greedy / temperature / top-k / top-p.
+//   * the sampler: defaults per reasoning effort, greedy / temperature / top-k / top-p;
+//   * the loop guard: exact repetition at the end of the generated tokens, per part of the response.
 //
-//   test_server_chat [--model <gguf>] [--cases <json>] [--tmp <dir>] [--only json|template|parser|cache|sampler]
+//   test_server_chat [--model <gguf>] [--cases <json>] [--tmp <dir>] [--only json|template|parser|cache|sampler|loop]
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -20,6 +21,7 @@
 
 #include "../src/server/chat_template.hpp"
 #include "../src/server/json.hpp"
+#include "../src/server/loop_guard.hpp"
 #include "../src/server/prefix_cache.hpp"
 #include "../src/server/sampling.hpp"
 #include "tritfabric/gguf_loader.hpp"
@@ -604,6 +606,95 @@ void test_penalty_exempt(const Tokenizer& tok) {
     check(ok && !word.empty() && tok.token_type(word[0]) == 1, "control and tag tokens are not normal vocabulary tokens, text tokens are");
 }
 
+// ---------------------------------------------------------------------------------------------
+void test_loop_guard(const Tokenizer& tok) {
+    std::printf("[loop]\n");
+    const auto cyc = [](int32_t first, int period, int i) { return first + i % period; };  // token i of a block repeated for ever
+    {
+        LoopDetector d;
+        for (int i = 0; i < 30; ++i) d.push(cyc(100, 3, i));
+        check(d.circling(30) == 3 && d.covered(3) == 30, "a block of 3 tokens written 10 times: 30 tokens of repetition");
+        check(d.circling(31) == 0, "not circling before the token count is reached");
+        check(d.circling(12, 11) == 0 && d.circling(12, 10) == 3, "nor before the repeat count is");
+        d.push(999);
+        check(d.circling(4) == 0, "one different token ends the run");
+    }
+    {
+        LoopDetector d;
+        for (int i = 0; i < 100; ++i) d.push(7);
+        check(d.circling(64) == 1 && d.covered(1) == 100, "one token over and over is a block of 1");
+    }
+    {
+        LoopDetector d;  // a block of 40 tokens: three copies are 120 tokens but only 3 repeats
+        for (int i = 0; i < 120; ++i) d.push(cyc(500, 40, i));
+        check(d.circling(64) == 0, "three repeats are not a loop yet");
+        for (int i = 120; i < 160; ++i) d.push(cyc(500, 40, i));
+        check(d.circling(64) == 40, "the fourth repeat is");
+    }
+    {
+        LoopDetector d;  // every round differs in one token (a counter): never an exact repeat
+        bool any = false;
+        for (int i = 0; i < 400; ++i) {
+            for (const int32_t t : {11, 12, 1000 + i, 13}) {
+                d.push(t);
+                any |= d.circling(16) != 0;
+            }
+        }
+        check(!any, "rounds that differ in one token are not an exact repeat");
+        LoopDetector small(8);
+        for (int i = 0; i < 90; ++i) small.push(cyc(100, 9, i));
+        check(small.circling(16) == 0, "a block longer than the detector's longest period is not recognized");
+    }
+
+    const int32_t close = tok.token_id("</think>"), tool = tok.token_id("<tool_call>");
+    check(close >= 0 && tool >= 0 && close != tool, "the tokenizer has </think> and <tool_call>");
+    // tokens until the guard acts on a 10-token block repeated without end (after `lead` unrelated tokens)
+    const auto run = [&](LoopGuard& g, int lead, LoopAction& act) {
+        for (int i = 0; i < lead; ++i) check(g.push(3000 + i) == LoopAction::None, "unrelated tokens do nothing");
+        int n = 0;
+        for (act = LoopAction::None; act == LoopAction::None && n < 5000; ++n) act = g.push(cyc(4000, 10, n));
+        return n;
+    };
+    LoopAction act = LoopAction::None;
+    {
+        LoopGuard g(64, false, close, tool);
+        const int n = run(g, 20, act);
+        check(act == LoopAction::Stop && n == 64 && g.period() == 10 && g.covered() == 64, "answer: ends at N tokens of repetition, not before (" + std::to_string(n) + ")");
+    }
+    {
+        LoopGuard g(256, true, close, tool);
+        check(g.reasoning_tokens() == 64 && g.close_token() == close, "reasoning: a quarter of the answer's N");
+        int n = run(g, 20, act);
+        check(act == LoopAction::CloseReasoning && n == 64, "reasoning: the block is closed, the response is not ended (" + std::to_string(n) + ")");
+        check(g.push(close) == LoopAction::None, "the forced </think> is taken like the model's own");
+        n = run(g, 0, act);
+        check(act == LoopAction::Stop && n == 256, "the answer after it is judged by the answer's N (" + std::to_string(n) + ")");
+    }
+    {
+        LoopGuard g(256, true, close, tool);
+        for (int i = 0; i < 40; ++i) check(g.push(cyc(4000, 10, i)) == LoopAction::None, "short repetition in the reasoning passes");
+        check(g.push(close) == LoopAction::None, "the model closes its reasoning itself");
+        const int n = run(g, 0, act);
+        check(act == LoopAction::Stop && n == 256, "the answer starts clean: repetition before </think> does not count (" + std::to_string(n) + ")");
+    }
+    {
+        LoopGuard g(256, true, close, tool);
+        check(g.push(tool) == LoopAction::None, "a tool call straight out of the reasoning block");
+        const int n = run(g, 0, act);
+        check(act == LoopAction::Stop && n == 256, "is judged as answer (" + std::to_string(n) + ")");
+    }
+    {
+        LoopGuard off(0, true, close, tool), low(8, false, close, tool), dflt(kLoopAnswerTokens, false, close, tool);
+        const int n = run(off, 0, act);
+        check(!off.enabled() && act == LoopAction::None && n == 5000, "0 turns the guard off");
+        check(low.answer_tokens() == kLoopMinTokens, "an N below the minimum is raised to it");
+        // legitimate repetition under the default: 16 identical rows of a 16 x 16 zero matrix, 35 tokens each
+        bool quiet = true;
+        for (int i = 0; i < 16 * 35; ++i) quiet &= dflt.push(cyc(6000, 35, i)) == LoopAction::None;
+        check(quiet, "the default lets 560 tokens of exact repetition pass");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -615,18 +706,19 @@ int main(int argc, char** argv) {
         else if (a == "--tmp") tmp = argv[i + 1];
         else if (a == "--only") only = argv[i + 1];
         else {
-            std::fprintf(stderr, "usage: test_server_chat [--model <gguf>] [--cases <json>] [--tmp <dir>] [--only json|template|parser|cache|sampler]\n");
+            std::fprintf(stderr, "usage: test_server_chat [--model <gguf>] [--cases <json>] [--tmp <dir>] [--only json|template|parser|cache|sampler|loop]\n");
             return 2;
         }
     }
     try {
         if (only.empty() || only == "json") test_json();
-        if (only.empty() || only == "template" || only == "parser" || only == "sampler") {
+        if (only.empty() || only == "template" || only == "parser" || only == "sampler" || only == "loop") {
             const GgufFile gguf(model);
             const Tokenizer tok(gguf);
             if (only.empty() || only == "template") test_template(tok, cases);
             if (only.empty() || only == "parser") test_parser(tok);
             if (only.empty() || only == "sampler") test_penalty_exempt(tok);
+            if (only.empty() || only == "loop") test_loop_guard(tok);
         }
         if (only.empty() || only == "cache") test_cache(tmp);
         if (only.empty() || only == "sampler") test_sampler();
