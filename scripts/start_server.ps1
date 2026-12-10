@@ -240,9 +240,11 @@ try {
     $quoted = $srvArgs | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }
     Write-Host "Starting tritfabric_server ($backendName, $presetUse build, n_ctx $Ctx, port $Port) ..."
     # created through WMI, not as a child of this shell: the server inherits no handles (piping this script's output
-    # does not wait for it) and it outlives the terminal that started it
+    # does not wait for it) and it outlives the terminal that started it. ShowWindow = 0 (SW_HIDE): no console window
+    # on the desktop; the log file and -Status show what it does.
+    $startup = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ ShowWindow = [uint16]0 }
     $created = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
-        CommandLine = ('"' + $exe + '" ' + ($quoted -join ' ')); CurrentDirectory = $RepoRoot }
+        CommandLine = ('"' + $exe + '" ' + ($quoted -join ' ')); CurrentDirectory = $RepoRoot; ProcessStartupInformation = $startup }
     if ($created.ReturnValue -ne 0) { throw "could not start $exe (Win32_Process.Create returned $($created.ReturnValue))" }
     $proc = Get-Process -Id $created.ProcessId -ErrorAction SilentlyContinue
     [pscustomobject]@{ pid = [int]$created.ProcessId; port = $Port; host = $BindHost; apiKey = $ApiKey; alias = $Alias; backend = $backendName; log = $log; started = $stamp } |
