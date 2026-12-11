@@ -231,6 +231,61 @@ No. `start_server.ps1` falls back to the host-only engine when the board is not 
 Host-only was measured at 15.30 tok/s (64k decode); the FPGA adds about a third on decode (20.87 tok/s) and cuts cold
 prefill time by about 40 % (32k: 9.05 -> 5.49 min).
 
+**Is this a 1-bit model? How good is it?**
+It is ternary, and only in part: the 256 routed experts are `PTQ1_0` at 1.75 bits per weight, while attention,
+DeltaNet, the shared expert, the router, PLE and `lm_head` keep their `Q4_K` / `Q6_K` / BF16 / F32 tensors, and the KV
+cache is Q8. The quantization is Aitherium's work, not ours (`AitherZeal-35B-v2-PTQ1_0-MoTE`); their published
+numbers are a KL(teacher || student) of 0.306 nats after QAT against their BF16 SFT teacher. What TritFabric adds on top
+of the quant was measured to be nothing: the host engine is bit-exact to `llama.cpp` on the same GGUF, the FPGA path
+changes NLL by +0.001 (confidence interval spans 0), Q8 KV vs F16 KV by +0.0015 +- 0.0026, and QSA sparse attention
+vs forced dense attention by +0.004 +- 0.002 (QSA is the model's native attention, not our shortcut). Long-context
+retrieval on the board: 10 / 10 at 32k, 5 / 6 at 128k (4 / 4 exact needles, NoLiMa 1 / 2). The engine is a speed
+result; whether a ternary 35B fits your task is a model question.
+
+**What is the card called, and what does it cost?**
+It goes by several names, which makes searching painful: Microsoft **FPGA 1768**, also sold as "50G Accelerator
+Card" (model `MSIP-REM-MSK-1768`); internal codename Catapult v3 "Longs Peak"; PCB marking `M1003380-005`. The FPGA is
+an Altera Arria 10 marked `10AXF40GAA` (a 10AX115-class part), which is why listings say "Arria 10". Buy the PCIe card
+(Longs Peak), not its OCP mezzanine sibling (Dragontails Peak). The $50 in the table is a typical used price in
+Dec 2026; listings vary a lot by seller and region, and some eBay listings ask around $250. Either way it is the price
+of the card alone, as are the GPU prices next to it. Photos and identification:
+[Hardware Lab](https://github.com/flufy3d/MS-FPGA1768-Hardware-Lab).
+
+**Do I need a Quartus license?**
+To use the card, no. The repository ships the prebuilt `tf_shell.sof` (compiled with a full license, not
+time-limited); the free stand-alone Quartus Prime Pro Programmer loads it, and so does writing it to the configuration
+flash (below). To rebuild the RTL, yes: Arria 10 needs Quartus Prime Pro with a paid license (the free tier covers
+Cyclone 10 GX, Agilex 3 and Agilex 5 E-Series only); Quartus Pro's 30-day evaluation mode is enough to try a build.
+
+**Where does the JTAG cable go? I do not want to fry the board.**
+Into the card's own USB-B port. The card carries an FT232H USB-JTAG programmer, so no external programmer or header
+wiring is needed; Quartus sees it after a one-off plugin install
+([Hardware Lab: on-board USB-Blaster](https://github.com/flufy3d/MS-FPGA1768-Hardware-Lab/blob/main/docs/toolchain/onboard-usb-blaster.md)).
+The QSFP+ port is not used by `tf_shell`: bitstreams load over JTAG or from the configuration flash, never over the
+network port.
+
+**Can I stack cards? Will 4 cards give 80 tok/s?**
+No. One card adds about a third on decode (15.30 -> 20.87 tok/s); it does not bring 20 tok/s by itself. Decode is
+bound by memory bandwidth: each token reads ~1.5 GB of weights from host DDR4 and ~0.9 GB from the card's DDR4. A
+second card would add another 4.5 GiB of DDR4 with its own ~36 GB/s and could take more of the trunk and more experts
+off the host, but the host still owns the KV cache, attention and the PLE n-gram lookups, so the gain would flatten
+fast. Today the engine and the DDR4 map assume exactly one card; multi-card is not built.
+
+**Would a newer CPU be faster?**
+Not measured, but very likely: host decode reads ~1.5 GB per token, and its large matrix-vector products already run
+at 93 – 97 % of the i7-5820K's ~43 GB/s DRAM bandwidth, so memory bandwidth (channels x speed) matters more than core count. The JIT kernels need AVX2 / FMA
+(Haswell or newer).
+
+**Why not just run `llama.cpp` on the CPU?**
+At short context a plain CPU run is respectable. The gap opens with long context: on the same i7-5820K the `llama.cpp`
+baseline does 5.0 tok/s at 32k, TritFabric 15.30 tok/s host-only at 64k and 20.87 with the FPGA, and 128k costs
+almost the same as 64k (QSA reads ~2,048 selected tokens per layer). Cold prefill of 32k: 35.5 min vs 5.49 min.
+
+**What is the FPGA's on-chip memory used for?**
+The weights live in the card's DDR4; the M20K blocks (637 of 2,713 used) hold the double-buffered weight streams from
+both DDR4 channels, the activation banks for `B = 1..64` tokens, the result path and the PCIe shell FIFOs. Details:
+[`docs/architecture.md`](docs/architecture.md), fit report [`reports/m4-wp22-rtl-fit.md`](reports/m4-wp22-rtl-fit.md).
+
 **The FPGA 1768 runs hot on my desk. Is that normal?**
 The card is passively cooled and was built for server-chassis airflow; in a desktop case it has to get its own fan.
 We run it with the 40 mm fan shroud from the Hardware Lab, which is open source and printable:
