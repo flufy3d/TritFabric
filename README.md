@@ -82,6 +82,11 @@ pwsh -File scripts\start_server.ps1 -Stop
   in-RAM checkpoints of the last prompts, and prefix snapshots on disk (`runs\server-cache`, default budget 8 GiB,
   least recently used snapshots are deleted first; `-CacheGb` changes it). A coding agent's ~10k-token system prompt
   is computed once (~1.8 min) and restored in ~0.1 s by every later session, also after a server restart.
+- **Pictures:** with the model's vision projector next to the model file (`mmproj-Qwen4-35B-A3B-Q8_0.gguf`, 614 MB,
+  [`models/README.md`](models/README.md)) requests may carry OpenAI `image_url` parts (`data:` URLs). A 640 × 384
+  screenshot is 240 tokens and takes ~6 s before the answer starts, a 1280 × 800 one 1,000 tokens and ~25 s; later
+  turns reuse it from the prefix cache. The projector is loaded by the first picture: a text-only session is
+  unaffected. See [Image input](docs/server.md#image-input).
 - **Measured through the API on the dev box** (FPGA backend, defaults, model on a SATA SSD): 16.4 tok/s on text seen
   for the first time at a 10k-token context (17.9 when repeated, ~21 at a short context), cold prefill 93.5 tok/s,
   11.9 GiB working set at a 64k context window. See [Performance and tuning](docs/server.md#performance-and-tuning).
@@ -99,7 +104,7 @@ pwsh -File scripts\start_server.ps1 -Stop
       "aitherzeal-35b": {
         "name": "AitherZeal 35B (CPU + FPGA 1768)",
         "capabilities": {
-          "tools": true, "input": ["text"], "output": ["text"], "temperature": true,
+          "tools": true, "input": ["text", "image"], "output": ["text"], "temperature": true,
           "reasoning": { "supported": true, "effort": ["off", "low", "high", "xhigh"] }
         },
         "compatibility": { "reasoningField": "reasoning_content" },
@@ -209,10 +214,10 @@ pwsh -File scripts\verify_tritfabric.ps1 -Mode all -Preset pgo-use
 | Path | Contents |
 |---|---|
 | [`docs/architecture.md`](docs/architecture.md) | Dataflow, 4.5 GiB DDR map, C++20/Xbyak host & FPGA matrix core |
-| [`docs/server.md`](docs/server.md) | `tritfabric_server`: OpenAI-compatible API, reasoning efforts, prefix cache, opencode setup, tuning |
+| [`docs/server.md`](docs/server.md) | `tritfabric_server`: OpenAI-compatible API, reasoning efforts, image input, prefix cache, opencode setup, tuning |
 | [`docs/decisions/`](docs/decisions/) | Active ADRs (`0006`, `0007`) |
-| [`reports/`](reports/) | Measured reports, M2b → M6 |
-| [`host/`](host/) | Standalone C++20/Clang/AVX2/Xbyak engine, FPGA 1768 runtime, CLI, OpenAI-compatible server, tests |
+| [`reports/`](reports/) | Measured reports, M2b → M7 |
+| [`host/`](host/) | Standalone C++20/Clang/AVX2/Xbyak engine, vision tower, FPGA 1768 runtime, CLI, OpenAI-compatible server, tests |
 | [`fpga/`](fpga/) | Arria 10 dual-format matrix core RTL, flat PCIe + DDR4 shell, Quartus project, Questa sims |
 | [`benchmarks/`](benchmarks/) | Quality harnesses (32k G2b / G5, 128k M6) and micro-benchmarks |
 | [`scripts/`](scripts/) | `start_server.ps1` (one-click server), `verify_tritfabric.ps1` (one-click verification) and helpers |

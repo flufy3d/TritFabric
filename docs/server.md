@@ -1,15 +1,17 @@
 # TritFabric server (`tritfabric_server`)
 
 An OpenAI-compatible HTTP server on the TritFabric engine: one model
-(`AitherZeal-35B-v2-PTQ1_0-MoTE`), CPU + FPGA 1768 or CPU only, no GPU. Source: [`host/src/server/`](../host/src/server);
-no third-party dependencies (Winsock HTTP/1.1 + Server-Sent Events, the Qwen4 chat template and tool-call format in
-C++).
+(`AitherZeal-35B-v2-PTQ1_0-MoTE`), text and images in, text out, CPU + FPGA 1768 or CPU only, no GPU. Source:
+[`host/src/server/`](../host/src/server); Winsock HTTP/1.1 + Server-Sent Events, the Qwen4 chat template and tool-call
+format in C++, and for pictures the model's vision tower ([`host/src/vision/`](../host/src/vision)) with the vendored
+`stb_image` decoder.
 
 - [Start, stop, status](#start-stop-status)
 - [API](#api)
 - [Reasoning effort](#reasoning-effort)
 - [Sampling](#sampling)
 - [Loop guard](#loop-guard)
+- [Image input](#image-input)
 - [Prefix cache](#prefix-cache-what-is-not-recomputed)
 - [opencode](#opencode)
 - [Performance and tuning](#performance-and-tuning)
@@ -39,6 +41,8 @@ detached from the terminal, waits for `/health` and prints the endpoint. Options
 | `-CacheGb G`, `-CacheDir DIR` | `8`, `runs\server-cache` | Disk budget and location of the prefix snapshot cache (`0` = off). |
 | `-Alias NAME` | `aitherzeal-35b` | Model id reported by `/v1/models`. |
 | `-Model PATH`, `-ModelDir DIR` | `C:\TritFabric\models` | Where the GGUF is read from: `-Model`, else `$env:TRITFABRIC_MODEL`, else `-ModelDir` if the file is there, else `models\qwen4-ternary\`. **Keep it on an SSD** (see [Performance and tuning](#performance-and-tuning)); the script prints a note when it sits on a hard disk. |
+| `-Mmproj auto\|off\|PATH` | `auto` | [Image input](#image-input): the vision projector GGUF. `auto` takes `mmproj-Qwen4-35B-A3B-Q8_0.gguf` (else `-F16.gguf`) from the model's directory and serves text only when there is none; `off` forces text only. |
+| `-ImageMaxTokens N` | `1024` | A picture larger than N tokens (one per 32 × 32 pixels) is scaled down to N. |
 | `-Foreground` | off | Run in the console (Ctrl+C stops it) instead of the background. |
 | `-ExtraArgs '...'` | none | More `tritfabric_server.exe` options, e.g. `-ExtraArgs '--temp 0.7 --top-k 40'` (`tritfabric_server --help`). |
 
@@ -50,10 +54,10 @@ anything beyond a trusted LAN put a reverse proxy in front of it.
 
 | Endpoint | Notes |
 |---|---|
-| `POST /v1/chat/completions` | Streaming (`"stream": true`, SSE) or not. `messages` with `system` / `developer` / `user` / `assistant` / `tool` roles, `tools` + `tool_calls` (OpenAI function-calling format), `reasoning_content` in and out. |
-| `GET /v1/models` | The alias, plus `alias:off`, `alias:low`, `alias:high`, `alias:xhigh` (effort by model name for clients that cannot send a reasoning parameter). |
+| `POST /v1/chat/completions` | Streaming (`"stream": true`, SSE) or not. `messages` with `system` / `developer` / `user` / `assistant` / `tool` roles, `tools` + `tool_calls` (OpenAI function-calling format), `reasoning_content` in and out, `image_url` content parts in `user` and `tool` messages (see [Image input](#image-input)). |
+| `GET /v1/models` | The alias, plus `alias:off`, `alias:low`, `alias:high`, `alias:xhigh` (effort by model name for clients that cannot send a reasoning parameter). Each entry lists `input_modalities` (`["text"]`, or `["text", "image"]` with a projector). |
 | `GET /health` | `{"status":"ok","busy":false}`; never needs the API key. |
-| `GET /stats` | Requests, tokens (prompt / cached / completion), where reused prefixes came from, how responses ended (`finish`: `stop` / `length` / `tool_calls`), loop guard actions, last prefill / decode tok/s, disk cache fill, process memory, FPGA die temperature. |
+| `GET /stats` | Requests, tokens (prompt / cached / completion), where reused prefixes came from, how responses ended (`finish`: `stop` / `length` / `tool_calls`), loop guard actions, last prefill / decode tok/s, disk cache fill, process memory, image counters (`images`: received, run through the vision tower, embedding cache hits; only with a projector), FPGA die temperature. |
 | `POST /admin/shutdown` | Graceful stop; accepted from the local machine only. |
 
 Request fields of `/v1/chat/completions`:
@@ -71,7 +75,8 @@ Request fields of `/v1/chat/completions`:
 
 The response carries `usage` (with `prompt_tokens_details.cached_tokens` and
 `completion_tokens_details.reasoning_tokens`) and a `timings` object (`cache_source`, `cache_n`, `prompt_n`,
-`prompt_per_second`, `predicted_n`, `predicted_per_second`, and `loop_guard` when the [loop guard](#loop-guard) acted). Reasoning text is returned as
+`prompt_per_second`, `predicted_n`, `predicted_per_second`, `loop_guard` when the [loop guard](#loop-guard) acted, and
+`image_n`, `image_tokens`, `image_encoded_n`, `image_encode_ms` for a prompt with pictures). Reasoning text is returned as
 `message.reasoning_content` / `delta.reasoning_content`, separate from `content`. A prompt that does not fit answers
 HTTP 400 with `code: "context_length_exceeded"`. While a long prompt is processed, a streaming response receives SSE
 comment lines (`: prefill 2048/9962`) so clients and proxies do not time out; a client that disconnects stops the work.
@@ -192,6 +197,64 @@ under it, and a response cut by the guard is incomplete. A client that needs mor
 repetition sends `"loop_guard": 0`. Not caught: a loop that changes a little every round (a counter in each line), and
 an agent that sends the same tool call again in a later response.
 
+## Image input
+
+The model reads pictures: screenshots, photos of a screen, diagrams, scans. Its vision tower is a separate file of the
+same Hugging Face repository, `mmproj-Qwen4-35B-A3B-Q8_0.gguf` (614 MB; `-F16.gguf`, 899 MB, works as well). Put it
+next to the model ([`models/README.md`](../models/README.md)) and `start_server.ps1` passes it on as `--mmproj`.
+
+Send a picture as an OpenAI `image_url` content part with a `data:` URL, in a `user` message (or in a `tool` message, for
+a tool that returns a screenshot). PNG, JPEG, BMP, GIF (first frame), TGA, PSD, HDR and PNM decode; several pictures per
+message and per conversation are fine. Remote `http(s)` URLs are not fetched (HTTP 400): the server never makes outbound
+requests.
+
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" -d '{
+  "model": "aitherzeal-35b", "reasoning_effort": "off",
+  "messages": [{"role": "user", "content": [
+    {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo..."}},
+    {"type": "text", "text": "What does the error in this screenshot say?"}]}]}'
+```
+
+**What a picture costs.** It is resized to a multiple of 32 pixels per side (aspect ratio kept, Pillow bicubic) and takes
+one token per 32 × 32 pixels: 640 × 384 → 240 tokens, 1280 × 800 → 1,000. A picture above `--image-max-tokens` (default
+1,024; the projector itself allows 4,096) is scaled down to fit, one below 16 tokens is scaled up. Each new picture goes
+through the 27-layer vision tower on the CPU and then through the trunk like any other tokens. Measured on the dev box
+(FPGA backend, 12 prefill threads, high priority, 2026-12-11):
+
+| Picture | Tokens | Vision tower | Trunk prefill of its tokens | Total before the first answer token |
+|---|---:|---:|---:|---:|
+| 640 × 384 screenshot | 240 | 2.5 s | 3.3 s | ~6 s |
+| 1280 × 800 screenshot | 1,000 | 14.4 s | 10.7 s | ~25 s |
+
+The tower's time grows a little faster than the token count (its attention is quadratic: 0.3 s of the 2.5 s, 5.5 s of the
+14.4 s). Decoding afterwards runs at the usual speed for that context length. A 1,080p screenshot is scaled to about
+1344 × 736 (966 tokens); small text stays legible down to roughly 12 px glyph height after scaling, so raise
+`-ImageMaxTokens` for dense full-screen captures (2,048 tokens: about a minute per picture).
+
+**A picture is paid for once.** Its cells live in the KV cache like text, so the [prefix cache](#prefix-cache-what-is-not-recomputed)
+covers them: the next turn of the conversation reuses them from the live state, and a conversation restored from a RAM
+checkpoint or a disk snapshot brings its pictures along (the log line says `0 images computed`). A picture is identified by
+a hash of its file bytes; the same picture at the same place in another conversation matches a cached prefix exactly like
+the same text would, a different picture never does. When a prompt with a known picture does have to be recomputed, the
+tower is skipped: the embeddings of recently seen pictures are kept in RAM (`--image-cache-mb`, default 128 MiB, 2 MiB
+per 256 tokens).
+
+**What a text-only session pays: nothing.** Without a projector file the feature does not exist (image parts answer HTTP
+400). With one, the server records its path at startup and nothing else: the file is mapped when the first picture
+arrives, its weights are paged in by that first encode (about 2 s more on a cold file), and the tower borrows the engine's
+thread pool for the seconds it runs — no thread, no buffer and no branch of the decode loop belongs to it otherwise. The
+text path's kernels are the same code as before; an A/B of the two builds (decode at 8k context, six interleaved pairs)
+measured 76.6 and 76.5 ms per token. After a picture, the mapped projector (614 MB of file-backed pages) and the
+embedding cache stay until the OS wants the memory back.
+
+**Numerics.** The tower is bit-exact to the `llama.cpp` oracle's `mtmd` library, from the decoded pixels to the
+embeddings, and the trunk treats image cells exactly as the oracle's embedding batch does (2-D rotary positions, one
+sequence position per picture row / column block, the image token in the n-gram lookup): for the same picture and prompt
+the logits and the greedy tokens are identical ([`reports/m7-image-input.md`](../reports/m7-image-input.md)).
+
+Server options: `--mmproj PATH`, `--image-max-tokens N` (1024), `--image-min-tokens N` (16), `--image-cache-mb M` (128).
+
 ## Prefix cache: what is not recomputed
 
 The engine holds one sequence (full Q8 KV + f32 recurrent state), so requests run one at a time, and a request only
@@ -249,7 +312,7 @@ Tested with opencode 2.3.2. Add the provider to `~/.config/opencode/opencode.jso
           "name": "AitherZeal 35B (CPU + FPGA 1768)",
           "capabilities": {
             "tools": true,
-            "input": ["text"],
+            "input": ["text", "image"],   // ["text"] for a server without the vision projector
             "output": ["text"],
             "temperature": true,
             "reasoning": { "supported": true, "effort": ["off", "low", "high", "xhigh"] }
@@ -270,6 +333,9 @@ Tested with opencode 2.3.2. Add the provider to `~/.config/opencode/opencode.jso
   (`high`) applies.
 - `reasoningField` makes opencode send the reasoning of earlier turns back, which is what the template expects and
   what lets the next request continue the live state instead of rewinding to a checkpoint.
+- **Pictures:** `"input": ["text", "image"]` is what lets opencode attach them (paste or drag a picture into the prompt,
+  or `opencode run -f screenshot.png "..."`); with `["text"]` it refuses before anything reaches the server. See
+  [Image input](#image-input) for what a picture costs.
 - Keep `limit.context` equal to the server's `-Ctx`; opencode compacts the conversation before it overflows.
 - opencode's system prompt and tool definitions are about 10k tokens. The first request of a setup computes them
   (~1.8 min at 95 tok/s on the FPGA box), every later session restores them from the disk cache in ~0.1 s. The
@@ -346,7 +412,8 @@ services). These are single smoke measurements of the server path, not the 3-rep
 
 - One model, one sequence: requests are served one at a time in arrival order (a waiting streaming request gets
   keep-alive comments). There are no parallel slots.
-- Text only (the template's image / audio / video placeholders are rejected with a 400).
+- Text and images in, text out. Audio and video parts are rejected with a 400, as are images in `system` / `assistant`
+  messages and remote image URLs; an image request needs the vision projector (`--mmproj`).
 - `n > 1`, `logprobs`, `response_format` / JSON-schema constrained output and the legacy `/v1/completions` endpoint
   are not implemented.
 - No TLS; the API key is a single shared bearer token.

@@ -165,6 +165,19 @@ unified descriptor-driven dual-format matrix core**:
      with fan in lab tests); on-die temperature sensor telemetry monitored
      during prefill bursts.
 
+### Image input (host-only, optional)
+
+Pictures never touch the FPGA map or the PCIe protocol. The model's vision tower (`mmproj-Qwen4-35B-A3B-*.gguf`, a
+27-layer ViT + 2 x 2 merger, 0.45 B parameters) is a separate host library (`host/src/vision/`, `tritfabric_vision`):
+image file -> `stb_image` -> Pillow bicubic resize to a multiple of 32 px -> tower -> one 2048-wide embedding row per
+32 x 32 pixels. The trunk then runs those rows as **image cells** (`Qwen4Engine::forward_image`): the same 40 layers,
+the same host / FPGA row split, the same KV / indexer / GDN state as text cells; only the input embedding (the tower's
+row instead of a `token_embd` row) and the rotary position (2-D M-RoPE, `StateCache::ImageSpan`) differ. The n-gram
+PLE lookup sees the image token. Hidden / partial tensors on PCIe are unchanged in shape and count.
+
+Cost on the dev box: 2.5 s of tower for a 240-token picture, 14.4 s for 1,000 tokens, plus the trunk prefill of those
+tokens (reports/m7-image-input.md). A text-only run loads and executes none of it.
+
 ## 6. Precision and numerics
 
 | Item | Format | Notes |
@@ -176,6 +189,7 @@ unified descriptor-driven dual-format matrix core**:
 | KV cache | Q8_0 (full retention, no eviction) | Host DRAM |
 | GDN state | IEEE-754 f32 (no quantization) | Host DRAM |
 | Partial sums on PCIe | f32 / bf16 | Validated against oracle |
+| Vision tower (optional `mmproj`) | Q8_0 / F16 weights, f32 activations (Q8_0-quantized per product as ggml does) | Host only; bit-exact vs the oracle's `mtmd` (embeddings and intermediates) |
 
 ## 7. What is deliberately NOT here
 

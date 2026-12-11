@@ -11,14 +11,27 @@ models/qwen4-ternary/
   AitherZeal-35B-v2-PTQ1_0-MoTE.gguf   23,550,832,512 bytes (21.93 GiB)
 ```
 
-**Download** the single file from Hugging Face,
-[`Aitherium/AitherZeal-35B-v2-PTQ1_0-MoTE`](https://huggingface.co/Aitherium/AitherZeal-35B-v2-PTQ1_0-MoTE) (only
-`AitherZeal-35B-v2-PTQ1_0-MoTE.gguf` is needed; the MTP and `mmproj` files are not used):
+**Download** the model file from Hugging Face,
+[`Aitherium/AitherZeal-35B-v2-PTQ1_0-MoTE`](https://huggingface.co/Aitherium/AitherZeal-35B-v2-PTQ1_0-MoTE) (the MTP
+files of that repository are not used):
 
 ```powershell
 # browser: https://huggingface.co/Aitherium/AitherZeal-35B-v2-PTQ1_0-MoTE/resolve/main/AitherZeal-35B-v2-PTQ1_0-MoTE.gguf
 # or the Hugging Face CLI (pip install -U huggingface_hub):
 hf download Aitherium/AitherZeal-35B-v2-PTQ1_0-MoTE AitherZeal-35B-v2-PTQ1_0-MoTE.gguf --local-dir C:\TritFabric\models
+```
+
+**Image input (optional).** The model's vision tower is a second file of the same repository. Put it in the same
+directory and `start_server.ps1` enables image input (`docs/server.md`, "Image input"); without it the server is
+text-only. Nothing of it is loaded until a request carries a picture.
+
+```powershell
+hf download Aitherium/AitherZeal-35B-v2-PTQ1_0-MoTE mmproj-Qwen4-35B-A3B-Q8_0.gguf --local-dir C:\TritFabric\models
+```
+
+```text
+mmproj-Qwen4-35B-A3B-Q8_0.gguf   614,194,208 bytes  sha256 a9a7a9f782a7865bf7df063814d0c7914d4c726979c397f9bcad7bd8a79cc491   (recommended)
+mmproj-Qwen4-35B-A3B-F16.gguf    899,282,880 bytes  sha256 a5fb984a04aa59eab1cc70383f4d70bc93cf8a02cbdd241f6bf02cd5858b43a6   (same tower, F16 weights)
 ```
 
 The same file is also published as 13 raw byte parts (`*.gguf.part00` … `part12`, 1.9 GB each, with `MANIFEST.json`

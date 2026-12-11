@@ -13,6 +13,11 @@
   dual-format streaming matrix core (`PTQ1_0` + `Q4_K`/`Q6_K`/`BF16`, `B=1..64`)
   over DDR4-resident weights (ADR 0006 / ADR 0007).
 - **No GPU dependency.** Deployment is strictly CPU + FPGA 1768.
+- **Image input is host-only and optional.** The model's vision tower (`mmproj-Qwen4-35B-A3B-*.gguf`) runs on the
+  host (`host/src/vision/`, library `tritfabric_vision`), bit-exact to the oracle's `mtmd`; its embeddings enter the
+  trunk as image cells (`Qwen4Engine::forward_image`, 2-D M-RoPE positions in `StateCache::ImageSpan`). A text-only
+  run must not load, allocate or execute any of it, and core edits for it stay PGO-neutral (new branches in new
+  functions).
 - **PCIe carries hidden/partial tensors only.** Never stream weights per token.
 - **Default numerics are bit-exact** (`rel L2 = 0` against the `llama.cpp`
   oracle on host; bit-exact to the DSP reference model on FPGA). Opt-in
@@ -22,10 +27,11 @@
 
 - `docs/architecture.md` — dataflow, 4.5 GiB DDR4 map, PCIe protocol, host/FPGA blocks.
 - `docs/decisions/` — active architecture decision records (`0006`, `0007`).
-- `docs/server.md` — `tritfabric_server` (OpenAI-compatible API in `host/src/server/`): endpoints, reasoning efforts, prefix cache, tuning.
-- `reports/` — measured milestone reports (`m2b`–`m6`).
+- `docs/server.md` — `tritfabric_server` (OpenAI-compatible API in `host/src/server/`): endpoints, reasoning efforts, image input, prefix cache, tuning.
+- `reports/` — measured milestone reports (`m2b`–`m7`).
 - `configs/` — hardware and model manifests.
-- `host/` — standalone C++20 inference engine (`clang-cl` + ThinLTO + PGO + AVX2 + Xbyak).
+- `host/` — standalone C++20 inference engine (`clang-cl` + ThinLTO + PGO + AVX2 + Xbyak), incl. the vision tower (`src/vision/`).
+- `third_party/` — vendored headers: Xbyak, `stb_image` (the oracle's image decoder).
 - `fpga/` — Arria 10 dual-format matrix core RTL, flat PCIe+DDR4 shell, Quartus project, Questa sims.
 - `benchmarks/` — long-context quality harnesses (32k / 128k) and analysis scripts.
 - `scripts/` — one-click server (`start_server.ps1`), one-click verification (`verify_tritfabric.ps1`) and utilities.
