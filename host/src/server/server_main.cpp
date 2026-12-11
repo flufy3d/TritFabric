@@ -6,10 +6,11 @@
 //                     [--cache-dir DIR] [--cache-max-gb G] [--cache-min-tokens N] [--cache-save-new N]
 //                     [--ram-checkpoints N] [--no-prefault] [--no-lock-weights] [--no-warm-ple] [--fast-math]
 //                     [--priority high|normal] [--log-file PATH] [--dump-dir DIR]
+//                     [--mmproj <gguf>] [--image-max-tokens N] [--image-min-tokens N] [--image-cache-mb M]
 //                     [--fpga | --fpga-mock ...]            (the tritfabric CLI's --fpga* options)
 //
-// Endpoints: POST /v1/chat/completions (streaming or not, tools, reasoning_content), GET /v1/models,
-// GET /health, GET /stats, POST /admin/shutdown (loopback only).
+// Endpoints: POST /v1/chat/completions (streaming or not, tools, reasoning_content, image_url content parts
+// with --mmproj), GET /v1/models, GET /health, GET /stats, POST /admin/shutdown (loopback only).
 //
 // One model, one sequence: the engine holds a single conversation state (full Q8 KV + f32 GDN state), so
 // requests are served one at a time in arrival order. What makes that workable for a chat / agent client
@@ -65,6 +66,7 @@
 #include "loop_guard.hpp"
 #include "prefix_cache.hpp"
 #include "sampling.hpp"
+#include "vision_service.hpp"
 #include "tritfabric/engine.hpp"
 #include "tritfabric/fpga_session.hpp"
 #include "tritfabric/profiler.hpp"
@@ -121,6 +123,10 @@ struct Options {
     bool high_priority = true;
     std::string log_file;
     std::string dump_dir;
+    // image input (vision_service.hpp): the model's vision projector; empty = a text-only server
+    std::string mmproj;
+    int image_min_tokens = 16, image_max_tokens = 1024;
+    int image_cache_mb = 128;
     fpga::FpgaCliOptions fpga;
 };
 
@@ -152,6 +158,7 @@ void usage() {
                  "                         [--cache-dir DIR] [--cache-max-gb G=8] [--cache-min-tokens N=1024] [--cache-save-new N=4096]\n"
                  "                         [--ram-checkpoints N=3] [--no-prefault] [--no-lock-weights] [--no-warm-ple] [--fast-math]\n"
                  "                         [--priority high|normal] [--log-file PATH] [--dump-dir DIR]\n"
+                 "                         [--mmproj <gguf>] [--image-max-tokens N=1024] [--image-min-tokens N=16] [--image-cache-mb M=128]\n"
                  "                         [--fpga | --fpga-mock | --fpga-mock-dsp ...]\n"
                  "  --host:             listen address (127.0.0.1 = this machine only; 0.0.0.0 = every interface, set --api-key)\n"
                  "  --api-key:          require 'Authorization: Bearer KEY' on every endpoint except /health\n"
@@ -188,7 +195,15 @@ void usage() {
                  "                      automatically when the machine's RAM cannot hold the whole model file\n"
                  "  --log-file PATH:    append stdout / stderr to PATH (for a server started without a console)\n"
                  "  --dump-dir DIR:     debugging: write every request body (<id>.request.json) and the raw generated text with\n"
-                 "                      its control tokens (<id>.output.txt) to DIR. Prompts are stored in clear text\n");
+                 "                      its control tokens (<id>.output.txt) to DIR. Prompts are stored in clear text\n"
+                 "  --mmproj PATH:      image input: the model's vision projector (mmproj-Qwen4-35B-A3B-Q8_0.gguf or -F16.gguf). Requests\n"
+                 "                      may then carry image_url content parts (data: URLs). Nothing of it is loaded before the first\n"
+                 "                      image; without the option images are refused with a 400\n"
+                 "  --image-max-tokens: an image larger than N tokens (one per 32 x 32 pixels) is scaled down to N. 1024 keeps a\n"
+                 "                      1280 x 800 screenshot at full size (~15 s for the vision tower plus ~11 s of prefill on the dev\n"
+                 "                      box); the projector's own limit is 4096\n"
+                 "  --image-min-tokens: a smaller image is scaled up to N tokens (default and minimum 16)\n"
+                 "  --image-cache-mb:   embeddings of recently encoded images kept in RAM (2 MiB per 256 tokens; 0 = only the last)\n");
     std::fprintf(stderr, "%s", fpga::fpga_options_usage());
 }
 
@@ -249,6 +264,10 @@ bool parse_args(int argc, char** argv, Options& o) {
         else if (a == "--priority" && (v = next())) o.high_priority = std::string(v) == "high";
         else if (a == "--log-file" && (v = next())) o.log_file = v;
         else if (a == "--dump-dir" && (v = next())) o.dump_dir = v;
+        else if (a == "--mmproj" && (v = next())) o.mmproj = v;
+        else if (a == "--image-max-tokens" && (v = next())) ok = parse_int(v, o.image_max_tokens);
+        else if (a == "--image-min-tokens" && (v = next())) ok = parse_int(v, o.image_min_tokens);
+        else if (a == "--image-cache-mb" && (v = next())) ok = parse_int(v, o.image_cache_mb);
         else if (a == "-h" || a == "--help") return false;
         else {
             std::fprintf(stderr, "unknown or incomplete argument: %s\n", a.c_str());
@@ -324,6 +343,10 @@ struct PrefillReport {
     double ms = 0;                // restore + prefill
     double restore_ms = 0;
     int saved = 0;                // disk snapshots written by this request
+    // images whose cells this request had to compute (an image inside the reused prefix costs nothing)
+    int images = 0, images_encoded = 0;  // of them, run through the vision tower now (the rest: cached embeddings)
+    int32_t image_tokens = 0;
+    double vision_ms = 0;         // decode + resize + tower, part of ms
 };
 
 struct GenReport {
@@ -349,11 +372,13 @@ public:
     const SamplerParams& default_sampling(Effort e) const { return sampling_.of(e); }
     std::timed_mutex& mutex() { return mu_; }
     bool fpga() const { return fsess_ != nullptr; }
+    VisionService* vision() { return vision_.get(); }  // nullptr: a text-only server
     std::string describe() const;
 
     // Brings the engine to the end of prompt, reusing every prefix it can. alive() is polled between prefill
-    // pieces (false -> Cancelled); progress(done, total) after each piece.
-    void prepare(const std::vector<int32_t>& prompt, int32_t system_end, const std::function<bool()>& alive,
+    // pieces (false -> Cancelled); progress(done, total) after each piece. images: the request's pictures, in the
+    // order of prompt.images' index (encoded only if their cells have to be computed).
+    void prepare(const RenderedPrompt& prompt, std::span<const RequestImage> images, const std::function<bool()>& alive,
                  const std::function<void(int32_t, int32_t)>& progress, PrefillReport& rep);
     // Decodes from the prepared state. on_token returns false to stop (the token then counts as not emitted).
     // guard sees every emitted token and may close the reasoning block or end the response (loop_guard.hpp).
@@ -374,12 +399,20 @@ private:
         std::vector<float> recurrent;
         std::vector<float> logits;
     };
-    std::span<const int32_t> live() const { return {eng_->state().tokens(), static_cast<size_t>(eng_->n_past())}; }
+    // the token ids the engine holds (image cells read as the image pad token)
+    std::span<const int32_t> raw() const { return {eng_->state().tokens(), static_cast<size_t>(eng_->n_past())}; }
+    // the same sequence as prefix-matching keys (StateCache::sequence_keys): the token ids themselves unless the
+    // sequence holds images. The span is valid until the next call.
+    std::span<const int32_t> live() const {
+        if (!eng_->state().has_images()) return raw();
+        eng_->state().sequence_keys(keys_);
+        return keys_;
+    }
     void restore(const Checkpoint& c);
     void checkpoint_here();
     void preload_hot_weights();
-    void prefill(const std::vector<int32_t>& prompt, int32_t to, const std::function<bool()>& alive,
-                 const std::function<void(int32_t, int32_t)>& progress, int32_t total_from);
+    void prefill(const RenderedPrompt& prompt, std::span<const RequestImage> images, int32_t to, const std::function<bool()>& alive,
+                 const std::function<void(int32_t, int32_t)>& progress, int32_t total_from, PrefillReport& rep);
     bool save_disk(PrefixCache::Kind kind, const char* what);
 
     Options o_;
@@ -388,6 +421,8 @@ private:
     std::unique_ptr<fpga::FpgaSession> fsess_;  // must outlive the engine
     std::unique_ptr<Qwen4Engine> eng_;
     std::unique_ptr<PrefixCache> cache_;
+    std::unique_ptr<VisionService> vision_;  // --mmproj
+    mutable std::vector<int32_t> keys_;      // live() of a sequence with images
     std::unique_ptr<spec::NgramDrafter> drafter_;
     std::vector<Checkpoint> ckpts_;  // ascending positions, all prefixes of the live sequence
     std::vector<float> logits_;      // logits row of position logits_pos_ - 1
@@ -457,6 +492,18 @@ Session::Session(const Options& o) : o_(o) {
         logf("prefix cache: disk snapshots disabled (--cache-max-gb 0)");
     }
     drafter_ = std::make_unique<spec::NgramDrafter>(std::max(o.n_ctx, 64));
+
+    if (!o.mmproj.empty()) {
+        VisionOptions vo;
+        vo.mmproj = o.mmproj;
+        vo.limits.min_tokens = o.image_min_tokens;
+        vo.limits.max_tokens = o.image_max_tokens;
+        vo.cache_bytes = static_cast<size_t>(std::max(o.image_cache_mb, 0)) << 20;
+        vision_ = std::make_unique<VisionService>(std::move(vo));
+        logf("image input: %s", vision_->describe().c_str());
+    } else {
+        logf("image input: off (no --mmproj): image content parts are refused");
+    }
 }
 
 // Every tensor except the PLE n-gram table (trunk, lm_head, embeddings, routed experts: ~10.4 GiB) is read by
@@ -644,14 +691,36 @@ void Session::park(const char* why) {
     save_disk(PrefixCache::Kind::Conversation, "conversation");
 }
 
-void Session::prefill(const std::vector<int32_t>& prompt, int32_t to, const std::function<bool()>& alive,
-                      const std::function<void(int32_t, int32_t)>& progress, int32_t total_from) {
+void Session::prefill(const RenderedPrompt& rp, std::span<const RequestImage> images, int32_t to, const std::function<bool()>& alive,
+                      const std::function<void(int32_t, int32_t)>& progress, int32_t total_from, PrefillReport& rep) {
+    const std::vector<int32_t>& prompt = rp.tokens;
     // pieces of a few chunks: the client can be told about progress, and a disconnect costs at most one piece
     const int32_t piece = std::max(o_.chunk, 512) * 2;
     while (eng_->n_past() < to) {
         const int32_t pos = eng_->n_past();
-        const int32_t n = std::min(piece, to - pos);
-        const std::span<const float> lg = eng_->forward(std::span<const int32_t>(prompt.data() + pos, static_cast<size_t>(n)), pos);
+        int32_t n = 0;
+        std::span<const float> lg;
+        if (const PromptImage* im = rp.image_at(pos)) {
+            // an image: its embeddings (the vision tower's, or a cached copy) feed all of its cells in one go
+            n = im->n_cells();
+            if (pos + n > to || !vision_ || static_cast<size_t>(im->index) >= images.size())
+                throw std::logic_error("prefill: an image of the prompt cannot be placed");
+            const RequestImage& ri = images[static_cast<size_t>(im->index)];
+            const VisionService::Encoded enc = vision_->embeddings(ri, eng_->pool(), alive ? &alive : nullptr);
+            if (!enc.rows) throw Cancelled{};
+            rep.images += 1;
+            rep.image_tokens += n;
+            if (!enc.cached) {
+                rep.images_encoded += 1;
+                rep.vision_ms += enc.ms;
+                logf("vision: %d x %d px -> %d x %d px, %d x %d = %d tokens, tower %s", ri.width, ri.height, ri.geo.width, ri.geo.height, im->nx, im->ny, n,
+                     enc.stats.summary().c_str());
+            }
+            lg = eng_->forward_image(*enc.rows, im->nx, im->ny, im->id);
+        } else {
+            n = std::min(piece, std::min(to, rp.next_image(pos)) - pos);
+            lg = eng_->forward(std::span<const int32_t>(prompt.data() + pos, static_cast<size_t>(n)), pos);
+        }
         logits_pos_ = -1;
         if (pos + n == to) {
             logits_.assign(lg.begin(), lg.end());
@@ -662,14 +731,19 @@ void Session::prefill(const std::vector<int32_t>& prompt, int32_t to, const std:
     }
 }
 
-void Session::prepare(const std::vector<int32_t>& prompt, int32_t system_end, const std::function<bool()>& alive,
+void Session::prepare(const RenderedPrompt& rp, std::span<const RequestImage> images, const std::function<bool()>& alive,
                       const std::function<void(int32_t, int32_t)>& progress, PrefillReport& rep) {
     const double t0 = now_ms();
+    const std::vector<int32_t>& prompt = rp.tokens;
+    const int32_t system_end = rp.system_end;
     const int32_t P = static_cast<int32_t>(prompt.size());
     const int32_t n = eng_->n_past();
-    const std::span<const int32_t> lv = live();
     int32_t lcp = 0;
-    while (lcp < n && lcp < P && lv[static_cast<size_t>(lcp)] == prompt[static_cast<size_t>(lcp)]) ++lcp;
+    {
+        const std::span<const int32_t> lv = live();
+        while (lcp < n && lcp < P && lv[static_cast<size_t>(lcp)] == prompt[static_cast<size_t>(lcp)]) ++lcp;
+    }
+    lcp = rp.snap(lcp);  // an image is reused or computed whole
 
     // ---- what can be reused
     enum class Src { None, Live, Ram, Disk } src = Src::None;
@@ -727,7 +801,7 @@ void Session::prepare(const std::vector<int32_t>& prompt, int32_t system_end, co
             try {
                 const SnapshotIoStats st = cache_->load(*de, eng_->state(), &logits_);
                 // never continue a state that is not this prompt's prefix
-                if (eng_->n_past() != pos || !std::equal(prompt.begin(), prompt.begin() + pos, eng_->state().tokens()))
+                if (eng_->n_past() != pos || !std::equal(prompt.begin(), prompt.begin() + pos, live().begin()))
                     throw std::runtime_error("the snapshot does not hold this prompt's prefix");
                 if (logits_.size() == NV) logits_pos_ = eng_->n_past();
                 logf("cache: restored %d tokens from disk, %.0f MB in %.0f ms", eng_->n_past(), static_cast<double>(st.file_bytes) / 1e6, st.ms);
@@ -768,7 +842,7 @@ void Session::prepare(const std::vector<int32_t>& prompt, int32_t system_end, co
         size_t n_stops = 0;
         if (cache_->enabled()) {
             const auto cached = [&](int32_t at) { return cache_->contains(std::span<const int32_t>(prompt.data(), static_cast<size_t>(at))); };
-            const int32_t branch = cache_->branch_point(prompt) / kBranchGrid * kBranchGrid;
+            const int32_t branch = rp.snap(cache_->branch_point(prompt) / kBranchGrid * kBranchGrid);
             if (branch >= pos + o_.cache_min_tokens && branch < P && branch != system_end && !cached(branch))
                 stops[n_stops++] = Stop{branch, PrefixCache::Kind::Branch, "branch-point"};
             if (system_end > pos && system_end < P && system_end >= o_.cache_min_tokens && !cached(system_end))
@@ -778,13 +852,13 @@ void Session::prepare(const std::vector<int32_t>& prompt, int32_t system_end, co
         try {
             if (pf_map) fsess_->enter(fpga::FpgaSession::Phase::Prefill, *eng_);
             for (size_t i = 0; i < n_stops; ++i) {
-                prefill(prompt, stops[i].at, alive, progress, pos);
+                prefill(rp, images, stops[i].at, alive, progress, pos, rep);
                 rep.saved += save_disk(stops[i].kind, stops[i].what);
                 // a branch point also stays in RAM: the next question about the same document rewinds to it
                 if (stops[i].kind == PrefixCache::Kind::Branch) checkpoint_here();
                 if (alive && !alive()) throw Cancelled{};
             }
-            prefill(prompt, P, alive, progress, pos);
+            prefill(rp, images, P, alive, progress, pos, rep);
         } catch (...) {
             rep.computed = eng_->n_past() - pos;
             rep.ms = now_ms() - t0;
@@ -806,7 +880,7 @@ GenReport Session::generate(const SamplerParams& sp, uint64_t seed, int max_toke
     if (logits_pos_ != eng_->n_past() || logits_.size() != NV) throw std::logic_error("generate: the engine is not at a prepared prompt");
     Sampler sampler(sp, seed, &penalty_exempt_);
     drafter_->reset();
-    drafter_->push(live());
+    drafter_->push(raw());
     const int spec_k = o_.spec_k;
 
     // cost-aware draft length (speculative.cpp): per suffix-match length n and draft position i, the
@@ -1047,6 +1121,9 @@ void Api::models(HttpResponse& res) {
         m.set("created", js::Value::number(1765238400));
         m.set("owned_by", js::Value::string("tritfabric"));
         m.set("context_length", js::Value::number(s_.opt().n_ctx));
+        js::Value& in = m.set("input_modalities", js::Value::array());
+        in.arr.push_back(js::Value::string("text"));
+        if (s_.vision()) in.arr.push_back(js::Value::string("image"));
         data.arr.push_back(std::move(m));
     }
     res.send(200, "application/json", js::dumps(out));
@@ -1100,6 +1177,17 @@ void Api::stats_json(HttpResponse& res) {
     m.set("working_set_mib", js::Value::number(std::floor(static_cast<double>(pmc.WorkingSetSize) / 1048576.0)));
     m.set("peak_working_set_mib", js::Value::number(std::floor(static_cast<double>(pmc.PeakWorkingSetSize) / 1048576.0)));
     m.set("private_commit_mib", js::Value::number(std::floor(static_cast<double>(pmc.PagefileUsage) / 1048576.0)));
+    if (VisionService* vs = s_.vision()) {  // image input (absent on a text-only server)
+        const VisionService::Stats v = vs->stats();
+        js::Value& im = o.set("images", js::Value::object());
+        im.set("projector_loaded", js::Value::boolean(v.loaded));
+        im.set("received", js::Value::number(static_cast<double>(v.images)));
+        im.set("encoded", js::Value::number(static_cast<double>(v.encoded)));
+        im.set("embedding_cache_hits", js::Value::number(static_cast<double>(v.cache_hits)));
+        im.set("encode_ms_total", js::Value::number(std::round(v.encode_ms)));
+        im.set("embedding_cache_mib", js::Value::number(std::floor(static_cast<double>(v.cache_bytes) / 1048576.0)));
+        im.set("max_tokens_per_image", js::Value::number(vs->options().limits.max_tokens));
+    }
     if (s_.fpga()) o.set("fpga_die_temp_c", js::Value::number(std::round(stats_.last_temp_c * 10) / 10));
     res.send(200, "application/json", js::dumps(o));
 }
@@ -1128,6 +1216,7 @@ void Api::chat(const HttpRequest& req, HttpResponse& res) {
     int loop_tokens = s_.opt().loop_guard;
     uint64_t seed = std::random_device{}();
     std::vector<std::string> stops;
+    std::vector<RequestImage> images;  // the request's pictures, in the order the prompt places them
     try {
         body = js::parse(req.body);
         if (!body.is_obj()) throw BadRequest("the request body must be a JSON object");
@@ -1182,7 +1271,12 @@ void Api::chat(const HttpRequest& req, HttpResponse& res) {
                 for (const js::Value& x : st->arr)
                     if (x.is_str() && !x.str.empty()) stops.push_back(x.str);
         }
-        prompt = render_chat(s_.tok(), *messages, tools, effort, preserve);
+        const ImageResolver resolve_image = [&](const js::Value& part) {
+            if (images.size() >= 64) throw BadRequest("a request may hold at most 64 images");
+            images.push_back(s_.vision()->resolve(part));
+            return ImageInfo{images.back().id, images.back().geo.nx, images.back().geo.ny};
+        };
+        prompt = render_chat(s_.tok(), *messages, tools, effort, preserve, s_.vision() ? &resolve_image : nullptr);
     } catch (const BadRequest& e) {
         return fail(400, e.what(), "invalid_request_error", "");
     } catch (const std::exception& e) {
@@ -1300,7 +1394,7 @@ void Api::chat(const HttpRequest& req, HttpResponse& res) {
     try {
         double last_note = now_ms();
         s_.prepare(
-            prompt.tokens, prompt.system_end, [&] { return !res.client_gone(); },
+            prompt, images, [&] { return !res.client_gone(); },
             [&](int32_t done, int32_t total) {
                 if (!stream || now_ms() - last_note < 5000) return;
                 last_note = now_ms();
@@ -1331,6 +1425,9 @@ void Api::chat(const HttpRequest& req, HttpResponse& res) {
     } catch (const Cancelled&) {
         client_lost = true;
         gen.finish = "cancelled";
+    } catch (const BadRequest& e) {  // an image that passed its header check and then did not decode
+        s_.recover();
+        return fail(400, e.what(), "invalid_request_error", "");
     } catch (const std::exception& e) {
         s_.recover();
         return fail(500, std::string("inference failed: ") + e.what(), "server_error", "");
@@ -1357,6 +1454,14 @@ void Api::chat(const HttpRequest& req, HttpResponse& res) {
     // which part of the response the loop guard cut short, if any
     const char* loop_note = gen.loop_closed_at && gen.loop_stopped_at ? "reasoning+answer" : gen.loop_closed_at ? "reasoning" : gen.loop_stopped_at ? "answer" : "";
     if (loop_note[0]) timings.set("loop_guard", js::Value::string(loop_note));
+    if (!prompt.images.empty()) {
+        int32_t cells = 0;
+        for (const PromptImage& im : prompt.images) cells += im.n_cells();
+        timings.set("image_n", js::Value::number(static_cast<double>(prompt.images.size())));
+        timings.set("image_tokens", js::Value::number(cells));
+        timings.set("image_encoded_n", js::Value::number(pre.images_encoded));
+        timings.set("image_encode_ms", js::Value::number(std::round(pre.vision_ms)));
+    }
 
     if (!client_lost) {
         if (stream) {
@@ -1418,9 +1523,17 @@ void Api::chat(const HttpRequest& req, HttpResponse& res) {
     const double temp_c = s_.sample_temp();
     char fpga_note[48] = "";
     if (s_.fpga()) std::snprintf(fpga_note, sizeof(fpga_note), ", die %.1f C", temp_c);
-    logf("%s %s effort=%s%s: prompt %d tok (reused %d from %s, computed %d in %.1f s = %.1f tok/s%s) | generated %d tok in %.1f s = %.2f tok/s "
+    char image_note[160] = "";
+    if (!prompt.images.empty()) {
+        int32_t cells = 0;
+        for (const PromptImage& im : prompt.images) cells += im.n_cells();
+        std::snprintf(image_note, sizeof(image_note), " incl. %zu image%s = %d tok; %d image%s computed, %d through the vision tower in %.1f s",
+                      prompt.images.size(), prompt.images.size() == 1 ? "" : "s", cells, pre.images, pre.images == 1 ? "" : "s", pre.images_encoded,
+                      pre.vision_ms / 1000.0);
+    }
+    logf("%s %s effort=%s%s: prompt %d tok%s (reused %d from %s, computed %d in %.1f s = %.1f tok/s%s) | generated %d tok in %.1f s = %.2f tok/s "
          "(%d B=1 + %d verify steps, %lld/%lld drafts kept; %s) | %s%s%s%s | queued %.1f s%s",
-         req.remote.c_str(), model_name.c_str(), effort_name(effort), tools ? " +tools" : "", P, pre.reused, pre.source, pre.computed,
+         req.remote.c_str(), model_name.c_str(), effort_name(effort), tools ? " +tools" : "", P, image_note, pre.reused, pre.source, pre.computed,
          pre.ms / 1000.0, prefill_tok_s, pre.saved ? ", snapshot saved" : "", gen.n_emitted, gen.ms / 1000.0, decode_tok_s, gen.steps_b1,
          gen.steps_verify, static_cast<long long>(gen.accepted), static_cast<long long>(gen.drafted), gen.profile.c_str(), finish,
          loop_note[0] ? ", loop guard: " : "", loop_note, client_lost ? " (client disconnected)" : "", (t_start - t_arrive) / 1000.0, fpga_note);

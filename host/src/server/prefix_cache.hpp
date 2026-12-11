@@ -5,6 +5,10 @@
 // rebuilt at startup without opening the snapshots). A request whose prompt starts with an entry's tokens
 // restores it instead of recomputing that prefix; this survives server restarts.
 //
+// "Tokens" here are the sequence's keys (StateCache::sequence_keys): token ids, with the cells of an image
+// replaced by keys of that image, so a prompt with pictures matches an entry only where both hold the same
+// pictures. For a text-only sequence the keys are the token ids.
+//
 // The cache has a fixed byte budget. When a save takes it over the budget, entries are deleted least
 // recently used first (a hit refreshes an entry; the entry just written is never the victim).
 //

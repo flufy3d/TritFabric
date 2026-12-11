@@ -1,6 +1,8 @@
 // TritFabric server — Qwen4 chat template rendering and generated-output parsing. See chat_template.hpp.
 #include "chat_template.hpp"
 
+#include "tritfabric/state_cache.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -40,6 +42,21 @@ public:
         flush();
         return static_cast<int32_t>(out_.tokens.size());
     }
+    // the template's '<|vision_start|><|image_pad|><|vision_end|>', the pad being the image's cells
+    void image(const ImageInfo& im) {
+        if (im.nx <= 0 || im.ny <= 0) throw std::runtime_error("chat template: an image resolved to no tokens");
+        special("<|vision_start|>");
+        PromptImage p;
+        p.cell0 = static_cast<int32_t>(out_.tokens.size());
+        p.nx = im.nx;
+        p.ny = im.ny;
+        p.id = im.id;
+        p.index = static_cast<int>(out_.images.size());
+        for (int32_t i = 0; i < p.n_cells(); ++i) out_.tokens.push_back(StateCache::image_key(im.id, im.nx, im.ny, i));
+        out_.images.push_back(p);
+        out_.flat += "<|image_pad|>";
+        special("<|vision_end|>");
+    }
 
 private:
     void flush() {
@@ -73,16 +90,38 @@ std::string render_content(const js::Value* c) {
             const std::string type = item.str_or("type", "");
             if (type == "text") {
                 o += item.str_or("text", "");
-            } else if (type == "image" || type == "image_url" || type == "video" || type == "video_url" || type == "audio" ||
-                       type == "audio_url") {
-                throw BadRequest("content part type '" + type + "' is not supported: this engine is text-only");
+            } else if (type == "image" || type == "image_url") {
+                throw BadRequest("content part type '" + type + "' is supported in user and tool messages only");
+            } else if (type == "video" || type == "video_url" || type == "audio" || type == "audio_url") {
+                throw BadRequest("content part type '" + type + "' is not supported: this engine takes text and images");
             } else {
-                throw BadRequest("Unexpected content part type " + type + ". Supported type is text.");
+                throw BadRequest("Unexpected content part type " + type + ". Supported types are text, image and image_url.");
             }
         }
         return o;
     }
     return js::dumps(*c, true);
+}
+
+// render_content straight into the builder, for the roles whose content may hold images
+void emit_content(Builder& b, const js::Value* c, const ImageResolver* images) {
+    if (!c || c->is_null()) return;
+    if (!c->is_arr()) {
+        b.text(render_content(c));
+        return;
+    }
+    for (const js::Value& item : c->arr) {
+        const std::string type = item.is_str() ? std::string() : item.str_or("type", "");
+        if (type != "image" && type != "image_url") {
+            js::Value one = js::Value::array();
+            one.arr.push_back(item);
+            b.text(render_content(&one));  // text parts, and the refusals of everything else
+            continue;
+        }
+        if (!images || !*images)
+            throw BadRequest("content part type '" + type + "' is not supported: this server was started without a vision projector (--mmproj)");
+        b.image((*images)(item));
+    }
 }
 
 // render_reasoning macro
@@ -238,8 +277,26 @@ bool parse_effort(std::string_view s, Effort& out) {
     return true;
 }
 
+const PromptImage* RenderedPrompt::image_at(int32_t cell) const {
+    for (const PromptImage& im : images)
+        if (im.cell0 == cell) return &im;
+    return nullptr;
+}
+
+int32_t RenderedPrompt::snap(int32_t cell) const {
+    for (const PromptImage& im : images)
+        if (cell > im.cell0 && cell < im.end()) return im.cell0;
+    return cell;
+}
+
+int32_t RenderedPrompt::next_image(int32_t cell) const {
+    for (const PromptImage& im : images)
+        if (im.cell0 >= cell) return im.cell0;
+    return static_cast<int32_t>(tokens.size());
+}
+
 RenderedPrompt render_chat(const Tokenizer& tok, const js::Value& messages, const js::Value* tools, Effort effort,
-                           bool preserve_thinking) {
+                           bool preserve_thinking, const ImageResolver* images) {
     if (!messages.is_arr() || messages.arr.empty()) throw BadRequest("\"messages\" must be a non-empty array");
     if (tools && (tools->is_null() || (tools->is_arr() && tools->arr.empty()))) tools = nullptr;
     if (tools && !tools->is_arr()) throw BadRequest("\"tools\" must be an array");
@@ -269,9 +326,15 @@ RenderedPrompt render_chat(const Tokenizer& tok, const js::Value& messages, cons
         const js::Value& m = *ordered[i];
         std::string role = role_of(m);
         if (role == "developer") role = "system";
-        if (role == "system" || role == "user") {
+        if (role == "system") {
             b.special("<|im_start|>");
             b.text(role + "\n" + render_content(m.get("content")));
+            b.special("<|im_end|>");
+            b.text("\n");
+        } else if (role == "user") {
+            b.special("<|im_start|>");
+            b.text("user\n");
+            emit_content(b, m.get("content"), images);
             b.special("<|im_end|>");
             b.text("\n");
         } else if (role == "assistant") {
@@ -292,7 +355,9 @@ RenderedPrompt render_chat(const Tokenizer& tok, const js::Value& messages, cons
             b.text("\n");
         } else if (role == "tool") {
             b.special("<|im_start|>");
-            b.text("tool\n" + render_content(m.get("content")) + "\n");
+            b.text("tool\n");
+            emit_content(b, m.get("content"), images);
+            b.text("\n");
             b.special("<|im_end|>");
             b.text("\n");
         } else {

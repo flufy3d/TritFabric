@@ -69,6 +69,11 @@ struct Hasher {
     }
 };
 
+// The image spans of a sequence that has any: a text-only digest is the one it always was.
+void hash_images(Hasher& h, const std::vector<ImageSpan>& images) {
+    if (!images.empty()) h.add(images.data(), images.size() * sizeof(ImageSpan));
+}
+
 // ---- TFSS on-disk format -------------------------------------------------------------------
 constexpr uint32_t kTfssVersion = 1;
 constexpr size_t kTfssAlign = 4096;
@@ -84,6 +89,7 @@ enum SectionId : uint32_t {
     kSecGdnConv = 7,
     kSecPleHist = 8,
     kSecLogits = 9,
+    kSecImages = 10,  // optional: ImageSpan[] of a sequence with image cells
 };
 
 const char* section_name(uint32_t id) {
@@ -100,6 +106,9 @@ const char* section_name(uint32_t id) {
         default: return "?";
     }
 }
+
+// section_name plus the optional sections added after the PGO profile was trained (see state_cache.hpp)
+const char* section_label(uint32_t id) { return id == kSecImages ? "images" : section_name(id); }
 
 struct TfssSection {
     uint32_t id = 0;
@@ -297,7 +306,83 @@ void StateCache::rewind_to(int32_t target_pos) {
     if (target_pos < 0 || target_pos > n_past_)
         throw std::invalid_argument("StateCache::rewind_to: target " + std::to_string(target_pos) + " outside [0, n_past " +
                                     std::to_string(n_past_) + "]");
+    drop_images_from(target_pos);
     n_past_ = target_pos;
+}
+
+void StateCache::drop_images_from(int32_t target_pos) {
+    size_t keep = images_.size();
+    while (keep > 0 && images_[keep - 1].cell0 >= target_pos) --keep;
+    if (keep > 0 && images_[keep - 1].end() > target_pos)
+        throw std::invalid_argument("StateCache::rewind_to: target " + std::to_string(target_pos) + " is inside the image at cells [" +
+                                    std::to_string(images_[keep - 1].cell0) + ", " + std::to_string(images_[keep - 1].end()) + ")");
+    images_.resize(keep);
+}
+
+void StateCache::adopt_images(std::vector<ImageSpan>&& images, int32_t n_kv, const std::string& where) {
+    int32_t prev_end = 0;
+    for (const ImageSpan& s : images) {
+        if (s.nx <= 0 || s.ny <= 0 || s.cell0 < prev_end || static_cast<int64_t>(s.cell0) + static_cast<int64_t>(s.nx) * s.ny > n_kv) {
+            n_past_ = 0;
+            images_.clear();
+            throw std::runtime_error("TFSS: malformed image spans" + where);
+        }
+        prev_end = s.end();
+    }
+    images_ = std::move(images);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Image cells
+// ---------------------------------------------------------------------------------------------
+
+const ImageSpan& StateCache::begin_image(int32_t nx, int32_t ny, uint64_t id) {
+    if (nx <= 0 || ny <= 0 || static_cast<int64_t>(nx) * ny > max_ctx_ - n_past_)
+        throw std::length_error("StateCache::begin_image: " + std::to_string(nx) + " x " + std::to_string(ny) + " cells do not fit after " +
+                                std::to_string(n_past_) + " of " + std::to_string(max_ctx_));
+    if (!images_.empty() && images_.back().end() > n_past_) throw std::logic_error("StateCache::begin_image: the previous image is not complete");
+    ImageSpan s;
+    s.cell0 = n_past_;
+    s.nx = nx;
+    s.ny = ny;
+    s.pos0 = pos_of(n_past_).t;
+    s.id = id;
+    images_.push_back(s);
+    return images_.back();
+}
+
+CellPos StateCache::pos_of(int32_t cell) const {
+    // the last image starting at or before the cell decides (there are few, and none in a text run)
+    for (size_t k = images_.size(); k-- > 0;) {
+        const ImageSpan& s = images_[k];
+        if (s.cell0 > cell) continue;
+        const int32_t i = cell - s.cell0;
+        if (i < s.n_cells()) return CellPos{s.pos0, s.pos0 + i / s.nx, s.pos0 + i % s.nx};
+        const int32_t p = s.pos0 + s.n_pos() + (i - s.n_cells());
+        return CellPos{p, p, p};
+    }
+    return CellPos{cell, cell, cell};
+}
+
+int32_t StateCache::token_at_pos(int32_t pos, int32_t before) const {
+    for (int32_t c = before - 1; c >= 0; --c)
+        if (pos_of(c).t <= pos) return tokens_[c];
+    return -1;
+}
+
+int32_t StateCache::image_key(uint64_t id, int32_t nx, int32_t ny, int32_t i) {
+    uint64_t z = id + 0x9E3779B97F4A7C15ull * (static_cast<uint64_t>(static_cast<uint32_t>(i)) + 1) +
+                 ((static_cast<uint64_t>(static_cast<uint32_t>(nx)) << 32) | static_cast<uint32_t>(ny)) * 0xD6E8FEB86659FD93ull;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    z ^= z >> 31;
+    return static_cast<int32_t>(0x40000000u | static_cast<uint32_t>(z & 0x3FFFFFFFu));
+}
+
+void StateCache::sequence_keys(std::vector<int32_t>& out) const {
+    out.assign(tokens_, tokens_ + n_past_);
+    for (const ImageSpan& s : images_)
+        for (int32_t i = 0; i < s.n_cells() && s.cell0 + i < n_past_; ++i) out[static_cast<size_t>(s.cell0 + i)] = image_key(s.id, s.nx, s.ny, i);
 }
 
 void StateCache::save_recurrent(float* dst) const {
@@ -322,6 +407,7 @@ void StateCache::clear() {
     std::memset(ple_hist_, 0, static_cast<size_t>(kPleHistFloats) * sizeof(float));
     // KV / indexer cells at or beyond n_past are never read, so they need no wipe.
     n_past_ = 0;
+    images_.clear();
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -342,6 +428,7 @@ uint64_t StateCache::digest() const {
     h.add(gdn_active(), static_cast<size_t>(cfg::N_GDN_LAYERS) * kGdnStateFloats * sizeof(float));
     h.add(gdn_conv_, static_cast<size_t>(cfg::N_GDN_LAYERS) * kGdnConvFloats * sizeof(float));
     h.add(ple_hist_, static_cast<size_t>(kPleHistFloats) * sizeof(float));
+    hash_images(h, images_);
     return h.finish();
 }
 
@@ -379,6 +466,24 @@ void build_sections(Cache& sc, int n_kv, const float* logits, int n_logits, uint
         sec(kSecLogits)->push_back({const_cast<float*>(logits), static_cast<size_t>(n_logits) * sizeof(float)});
 }
 
+// The optional last section: the image spans of a sequence that has any.
+void add_image_section(ImageSpan* images, size_t n_images, uint32_t* ids, std::vector<Piece>* pieces, int& n_sec) {
+    if (n_images == 0) return;
+    ids[n_sec] = kSecImages;
+    pieces[n_sec++].push_back({images, n_images * sizeof(ImageSpan)});
+}
+
+// Room for the spans a snapshot's header announces (empty for a text-only snapshot).
+std::vector<ImageSpan> image_section_spans(const TfssHeader& h, const std::string& where) {
+    std::vector<ImageSpan> images;
+    if (h.n_sections == 0 || h.n_sections > static_cast<uint32_t>(kMaxSections) || h.sections[h.n_sections - 1].id != kSecImages) return images;
+    const uint64_t bytes = h.sections[h.n_sections - 1].bytes;
+    if (bytes == 0 || bytes % sizeof(ImageSpan) != 0 || bytes / sizeof(ImageSpan) > static_cast<uint64_t>(h.n_kv))
+        throw std::runtime_error("TFSS: bad image section" + where);
+    images.resize(static_cast<size_t>(bytes / sizeof(ImageSpan)));
+    return images;
+}
+
 // Raw-pointer view of a StateCache for build_sections (keeps the class interface free of
 // snapshot plumbing).
 struct CacheView {
@@ -413,6 +518,7 @@ SnapshotIoStats StateCache::save_snapshot(const std::filesystem::path& path, con
     std::vector<Piece> pieces[kMaxSections];
     int n_sec = 0;
     build_sections(view, n_past_, meta.logits.data(), n_logits, ids, pieces, n_sec);
+    add_image_section(const_cast<ImageSpan*>(images_.data()), images_.size(), ids, pieces, n_sec);
 
     TfssHeader h;
     h.n_sections = static_cast<uint32_t>(n_sec);
@@ -490,17 +596,19 @@ SnapshotIoStats StateCache::load_snapshot(const std::filesystem::path& path, uin
     if (h.n_sections > static_cast<uint32_t>(kMaxSections)) throw std::runtime_error("TFSS: bad section count" + where);
 
     std::vector<float> logits(static_cast<size_t>(h.n_logits));
+    std::vector<ImageSpan> images = image_section_spans(h, where);  // image spans, when the snapshot has them
     uint32_t ids[kMaxSections];
     std::vector<Piece> pieces[kMaxSections];
     int n_sec = 0;
     CacheView view{this};
     build_sections(view, h.n_kv, logits.data(), h.n_logits, ids, pieces, n_sec);
+    add_image_section(images.data(), images.size(), ids, pieces, n_sec);
     if (static_cast<uint32_t>(n_sec) != h.n_sections) throw std::runtime_error("TFSS: section count mismatch" + where);
     for (int s = 0; s < n_sec; ++s) {
         const TfssSection& sh = h.sections[s];
         if (sh.id != ids[s] || sh.bytes != pieces_bytes(pieces[s]) || sh.offset % kTfssAlign != 0 ||
             sh.offset + sh.bytes > fsize)
-            throw std::runtime_error(std::string("TFSS: section ") + section_name(ids[s]) + " does not match this layout" + where);
+            throw std::runtime_error(std::string("TFSS: section ") + section_label(ids[s]) + " does not match this layout" + where);
     }
     // all checks passed: overwrite the state section by section, straight into its memory
     for (int s = 0; s < n_sec; ++s) {
@@ -508,6 +616,7 @@ SnapshotIoStats StateCache::load_snapshot(const std::filesystem::path& path, uin
         for (const Piece& p : pieces[s]) f.read(p.ptr, p.bytes);
     }
     n_past_ = h.n_kv;
+    adopt_images(std::move(images), h.n_kv, where);
     if (meta) {
         meta->model_hash = h.model_hash;
         meta->next_token = h.next_token;

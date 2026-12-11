@@ -154,6 +154,23 @@ CASES = [
         {"role": "user", "content": "u1"},
         {"role": "system", "content": "late system note"},
         {"role": "user", "content": "u2"}]),
+    # image parts (the template writes one <|image_pad|> per picture; the server puts the picture's cells there)
+    dict(name="user_and_tool_images_off", effort="off", tools=[READ], has_images=True, messages=[
+        {"role": "system", "content": "Describe pictures briefly."},
+        {"role": "user", "content": [
+            {"type": "text", "text": "Compare "},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUFB"}},
+            {"type": "text", "text": " with "},
+            {"type": "image", "image": "data:image/png;base64,QkJC"},
+            {"type": "text", "text": "."}]},
+        {"role": "assistant", "content": "", "tool_calls": [call("call_9", "read", {"filePath": "shot.png"})]},
+        {"role": "tool", "tool_call_id": "call_9", "content": [
+            {"type": "text", "text": "shot.png:"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,Q0ND"}}]},
+        {"role": "assistant", "content": "The first two match; the third differs."},
+        {"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUFB"}},
+            "Is this the first one again?"]}]),
 ]
 
 
@@ -197,6 +214,8 @@ def main():
         rec["tools"] = case.get("tools")
         rec["preserve_thinking"] = case.get("preserve_thinking", True)
         rec["data_has_specials"] = case.get("data_has_specials", False)
+        if case.get("has_images"):
+            rec["has_images"] = True
         rec["expected"] = template.render(**kwargs)
         out.append(rec)
 

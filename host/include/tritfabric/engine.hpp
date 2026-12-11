@@ -125,6 +125,16 @@ public:
     std::span<const float> forward(std::span<const int32_t> tokens, int32_t pos0, bool compute_all_logits = false,
                                    const OracleHook* hook = nullptr, ProfileStats* prof = nullptr);
 
+    // Appends the nx * ny cells of one image at n_past(): cell i reads row i of embd (N_EMBD floats,
+    // raster order: a vision tower's output, vision.hpp) in place of a token embedding. Everything
+    // else follows llama.cpp's embd batch of an M-RoPE image (StateCache::ImageSpan): the cells are
+    // the PLE image token to the n-gram lookup, they share one sequence position with their row /
+    // column on the spatial RoPE sections, and the image takes max(nx, ny) positions. id names the
+    // embeddings in the state (StateCache::sequence_keys). The cells run in chunks of max_chunk like
+    // forward()'s tokens; returns the logits after the last cell. Text-only runs never get here.
+    std::span<const float> forward_image(std::span<const float> embd, int32_t nx, int32_t ny, uint64_t id,
+                                         const OracleHook* hook = nullptr, ProfileStats* prof = nullptr);
+
     // ---- WP-1.5 speculative decoding ------------------------------------------------------
     // Runs B = tokens.size() (1 <= B <= max_verify) tokens at pos0 = n_past() and returns the
     // logits of every row (B * N_VOCAB). Unlike forward(), every kernel runs the B = 1 decode
@@ -203,6 +213,10 @@ private:
     void hc_post_coefs(int T, const float* inject);              // b.post = 2 * sigmoid(inject)
     void combine_rows(int T, const float* blk, int64_t r0, int64_t r1);  // fused hc_combine slice
     void ple_block(int T, const LayerWeights& lw);
+    // ---- image cells (forward_image): no-ops in every other chunk ----
+    void image_embd_rows(int T, int32_t pos0);  // the chunk's input embeddings from the caller's rows
+    void image_ple_rows(int T, int32_t pos0);   // n-gram rows of the leading cells of a chunk inside an image
+    void rope_at(kern::RopeCache& rc, int32_t cell) const;  // RoPE angles of a cell (text: cell == position)
     // ---- WP-3.3 layer stages: the serial layers below call them in order; forward_chunk_mb interleaves them
     //      over two micro-batches: device stages split into begin (st != nullptr: device half in flight as a ticket,
     //      host rows done) and *_end (join + epilogues), host-only stages run in between ----
@@ -266,6 +280,8 @@ private:
     double rollback_ms_ = 0;
     ForwardTimings timings_;
     int32_t cur_pos0_ = 0;          // position of the current chunk's first token
+    const float* img_rows_ = nullptr;  // forward_image: the embedding rows of the image being appended
+    int32_t img_cell0_ = 0;            //                and its first cell
     ProfileStats* prof_ = nullptr;  // active profiler of the current forward() (or nullptr)
     const for32::Matrix* find_for32(const TensorView& w) const;
     // the FOR-32 table of w only if it holds every row of [r0, r1) (WP-3.2: phase maps change host slices)

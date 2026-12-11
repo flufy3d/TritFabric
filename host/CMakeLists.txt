@@ -323,6 +323,38 @@ foreach(_t tritfabric bench_decode_profile)
     target_compile_definitions(${_t} PRIVATE "TRITFABRIC_ORACLE_ROOT=\"${TRITFABRIC_ORACLE_ROOT}\"")
 endforeach()
 
+# Image input: the model's vision tower (mmproj GGUF: 27-layer ViT + 2x2 merger), bit-exact to the oracle's mtmd
+# library, with stb_image (third_party/stb, the oracle's decoder) and the Pillow fixed-point resize. A separate
+# library: text-only executables do not link it, and nothing of it runs unless an image is encoded.
+add_library(tritfabric_vision STATIC
+    src/vision/image_io.cpp
+    src/vision/vision_kernels.cpp
+    src/vision/vision_tower.cpp
+)
+target_include_directories(tritfabric_vision SYSTEM PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../third_party")
+target_link_libraries(tritfabric_vision PUBLIC tritfabric_core)
+# preprocessing unit tests; with --oracle-dir the tower's embeddings and intermediate tensors against an
+# oracle_dumper --mmproj --image --vit-dump directory (the mmproj path is read from its manifest)
+add_executable(test_vision
+    tests/test_vision.cpp
+)
+target_link_libraries(test_vision PRIVATE tritfabric_vision)
+target_compile_definitions(test_vision PRIVATE "TRITFABRIC_REPO_ROOT=\"${CMAKE_CURRENT_SOURCE_DIR}/..\"")
+add_test(NAME vision_unit COMMAND test_vision)
+# Oracle dumps of the three vision cases (runs/oracle/vision_*, written by oracle_dumper --mmproj --image --vit-dump
+# from tests/data/vision_test.{png,jpg} + vision_prompt.txt): PNG with the Q8_0 projector, JPEG with the image cut
+# into two ubatches, the F16 projector with the picture scaled down to 60 tokens.
+#   vision_tower_*  the host tower against the oracle's embeddings and intermediate tensors (bit for bit)
+#   vision_trunk_*  the engine fed those embeddings: image batch, following text batch, greedy tokens
+foreach(_case png_q8 jpg_q8_b128 png_f16_t64)
+    add_test(NAME vision_tower_${_case}
+        COMMAND test_vision --oracle-dir "${TRITFABRIC_ORACLE_ROOT}/vision_${_case}" --optional)
+    add_test(NAME vision_trunk_${_case}
+        COMMAND test_layer_oracle --model "${TRITFABRIC_MODEL_GGUF}" --oracle-dir "${TRITFABRIC_ORACLE_ROOT}/vision_${_case}" --optional)
+    set_tests_properties(vision_tower_${_case} PROPERTIES TIMEOUT 900)
+    set_tests_properties(vision_trunk_${_case} PROPERTIES TIMEOUT 1800)
+endforeach()
+
 # OpenAI-compatible HTTP server (tritfabric_server.exe): Winsock HTTP/1.1 + SSE, the Qwen4 chat template in C++
 # (reasoning efforts, XML tool calls), sampling + lossless n-gram speculation, and the three-layer prefix reuse
 # (live state, RAM recurrent checkpoints, size-bounded disk snapshot cache). Started by scripts/start_server.ps1.
@@ -330,8 +362,11 @@ add_library(tritfabric_server_lib STATIC
     src/server/chat_template.cpp
     src/server/prefix_cache.cpp
     src/server/http.cpp
+    # image content parts (--mmproj): data: URL -> identity + token grid, then the vision tower on demand
+    src/server/vision_service.cpp
 )
-target_link_libraries(tritfabric_server_lib PUBLIC tritfabric_core)
+# tritfabric_fpga: XXH64 (fpga_image.hpp), the identity of an image's bytes
+target_link_libraries(tritfabric_server_lib PUBLIC tritfabric_core tritfabric_vision tritfabric_fpga)
 if (WIN32)
     target_link_libraries(tritfabric_server_lib PUBLIC ws2_32)
 endif()
@@ -408,9 +443,12 @@ if (TRITFABRIC_BUILD_ORACLE_TOOLS)
     target_include_directories(oracle_dumper SYSTEM PRIVATE
         "${TRITFABRIC_LLAMA_DIR}/include"
         "${TRITFABRIC_LLAMA_DIR}/ggml/include"
+        "${TRITFABRIC_LLAMA_DIR}/tools/mtmd"
     )
     target_link_libraries(oracle_dumper PRIVATE
         tritfabric_compile_opts
+        # the oracle's vision tower and image-chunk decode (--mmproj / --image)
+        "${TRITFABRIC_LLAMA_BUILD_DIR}/tools/mtmd/mtmd.lib"
         "${TRITFABRIC_LLAMA_BUILD_DIR}/src/llama.lib"
         "${TRITFABRIC_LLAMA_BUILD_DIR}/ggml/src/ggml.lib"
         "${TRITFABRIC_LLAMA_BUILD_DIR}/ggml/src/ggml-base.lib"
@@ -435,8 +473,9 @@ if (TRITFABRIC_PGO_USE AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
     endforeach()
     # The FPGA libraries (WP-2.1 packers, WP-3.1a transport / ring / backend / Gate G4) never run in
     # the PGO training workload, so their files have no profile records at all.
-    # ... and neither do the server sources
-    foreach(_t tritfabric_fpga tritfabric_fpga1768 tritfabric_server_lib tritfabric_server test_server_chat)
+    # ... and neither do the server sources or the vision tower
+    foreach(_t tritfabric_fpga tritfabric_fpga1768 tritfabric_server_lib tritfabric_server test_server_chat
+               tritfabric_vision test_vision)
         target_compile_options(${_t} PRIVATE -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date)
     endforeach()
 endif()

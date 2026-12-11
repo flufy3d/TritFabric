@@ -865,6 +865,64 @@ std::span<const float> Qwen4Engine::forward(std::span<const int32_t> tokens, int
                               : std::span<const float>(b_->logits, static_cast<size_t>(NV));
 }
 
+// ---------------------------------------------------------------------------
+// image cells
+// ---------------------------------------------------------------------------
+
+std::span<const float> Qwen4Engine::forward_image(std::span<const float> embd, int32_t nx, int32_t ny, uint64_t id,
+                                                  const OracleHook* hook, ProfileStats* prof) {
+    if (nx <= 0 || ny <= 0 || embd.size() != static_cast<size_t>(nx) * static_cast<size_t>(ny) * static_cast<size_t>(E))
+        throw std::invalid_argument("Qwen4Engine::forward_image: embd must hold nx * ny rows of N_EMBD floats");
+    if (verify_pending()) throw std::logic_error("Qwen4Engine::forward_image: a verify batch is pending (call accept first)");
+    const int32_t cell0 = state_.n_past();
+    state_.begin_image(nx, ny, id);  // the new cells' positions, before any of them is computed
+    // the cells are the PLE image token to everything that reads token ids
+    const std::vector<int32_t> toks(static_cast<size_t>(nx) * static_cast<size_t>(ny), cfg::PLE_IMAGE_TOKEN);
+    img_rows_ = embd.data();
+    img_cell0_ = cell0;
+    try {
+        const std::span<const float> lg = forward(toks, cell0, false, hook, prof);
+        img_rows_ = nullptr;
+        return lg;
+    } catch (...) {
+        img_rows_ = nullptr;
+        state_.rewind_to(cell0);  // drops the span; the caller resets or restores the recurrent state
+        throw;
+    }
+}
+
+void Qwen4Engine::image_embd_rows(int T, int32_t pos0) {
+    if (!img_rows_) return;
+    std::memcpy(bv_->emb, img_rows_ + static_cast<size_t>(pos0 - img_cell0_) * E, static_cast<size_t>(T) * E * sizeof(float));
+}
+
+// llama.cpp resolves the predecessors of an embd ubatch by order: a cell's predecessor inside the
+// ubatch is the image token; one before the ubatch is looked up by position, relative to the
+// position all cells of the image share. For the first ubatch of an image that is the token history
+// as usual. A later ubatch of the same image therefore sees, for its first two cells, the tokens
+// before the image, not the image cells of the previous ubatch.
+void Qwen4Engine::image_ple_rows(int T, int32_t pos0) {
+    if (!img_rows_ || pos0 == img_cell0_) return;
+    const int32_t p_img = state_.pos_of(img_cell0_).t;
+    const int32_t before1 = state_.token_at_pos(p_img - 1, img_cell0_);
+    const int32_t before2 = state_.token_at_pos(p_img - 2, img_cell0_);
+    for (int t = 0; t < T && t < cfg::PLE_NGRAM - 1; ++t) {
+        int32_t rows[cfg::PLE_N_HEADS];
+        if (t == 0) kern::ple_hash_rows(cfg::PLE_IMAGE_TOKEN, before1, before2, rows);
+        else kern::ple_hash_rows(cfg::PLE_IMAGE_TOKEN, cfg::PLE_IMAGE_TOKEN, before1, rows);
+        kern::ple_gather_rows(*model_.w.per_layer_token_embd, rows, bv_->ple_emb + static_cast<size_t>(t) * E);
+    }
+}
+
+void Qwen4Engine::rope_at(kern::RopeCache& rc, int32_t cell) const {
+    if (!state_.has_images()) {
+        kern::rope_cache_init(rc, cell, N_ROT, cfg::ROPE_THETA);
+        return;
+    }
+    const CellPos p = state_.pos_of(cell);
+    kern::rope_cache_init3(rc, p.t, p.h, p.w, N_ROT, cfg::ROPE_THETA);
+}
+
 void Qwen4Engine::forward_chunk(const int32_t* tok, int T, int32_t pos0, int n_out, float* logits_out,
                                 const OracleHook* hook) {
     Buffers& b = *bv_;
@@ -886,6 +944,7 @@ void Qwen4Engine::forward_chunk(const int32_t* tok, int T, int32_t pos0, int n_o
         });
         if (prof_) prof_->add_bytes(static_cast<uint64_t>(T) * rb);
     }
+    image_embd_rows(T, pos0);
     emit(hook, "model.input_embed", b.emb, E, E, T, pos0);
 
     // ---- PLE n-gram rows (build_inp_ple): predecessors from the token history
@@ -902,6 +961,7 @@ void Qwen4Engine::forward_chunk(const int32_t* tok, int T, int32_t pos0, int n_o
         if (prof_)
             prof_->add_bytes(static_cast<uint64_t>(T) * cfg::PLE_N_HEADS * (cfg::PLE_HEAD_DIM / QK5_0) * sizeof(BlockQ5_0));
     }
+    image_ple_rows(T, pos0);
     emit(hook, "ple_embd", b.ple_emb, E, E, T, pos0);
 
     // ---- hc_init: hc identical copies of the embedding
@@ -1639,7 +1699,7 @@ void Qwen4Engine::qsa_attn(int T, int32_t pos0, int il, const OracleHook* hook, 
             for (int i = 0; i < IDX_D; ++i) pooled[i] = pooled[i] * (1.0f / static_cast<float>(KPOOL));
             kern::rms_norm_mul(pooled, ikn, pooled, IDX_D, EPS);
             kern::RopeCache rc;
-            kern::rope_cache_init(rc, p * KPOOL, N_ROT, cfg::ROPE_THETA);
+            rope_at(rc, p * KPOOL);
             kern::rope_apply(pooled, 1, IDX_D, N_ROT, rc);
             kern::quantize_row_q8_0(pooled, state_.idx_pooled(L, p), IDX_D);
         }
@@ -1653,7 +1713,7 @@ void Qwen4Engine::qsa_attn(int T, int32_t pos0, int il, const OracleHook* hook, 
             float* q = b.idx_q + static_cast<size_t>(t) * IDX_H * IDX_D;
             for (int h = 0; h < IDX_H; ++h) kern::rms_norm_mul(q + h * IDX_D, iqn, q + h * IDX_D, IDX_D, EPS);
             kern::RopeCache rc;
-            kern::rope_cache_init(rc, pos0 + t, N_ROT, cfg::ROPE_THETA);
+            rope_at(rc, pos0 + t);
             kern::rope_apply(q, IDX_H, IDX_D, N_ROT, rc);
         });
     }
@@ -1688,7 +1748,7 @@ void Qwen4Engine::qsa_attn(int T, int32_t pos0, int il, const OracleHook* hook, 
             }
             for (int h = 0; h < NKV; ++h) kern::rms_norm_mul(k + h * HD, kn, k + h * HD, HD, EPS);
             kern::RopeCache rc;
-            kern::rope_cache_init(rc, pos, N_ROT, cfg::ROPE_THETA);
+            rope_at(rc, pos);
             kern::rope_apply(q, NH, HD, N_ROT, rc);
             kern::rope_apply(k, NKV, HD, N_ROT, rc);
             // attn_rot for the Q8_0 cache: q, k rotated by H_256; v by H_64

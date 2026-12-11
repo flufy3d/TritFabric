@@ -144,6 +144,23 @@ void rope_cache_init(RopeCache& c, int32_t pos, int n_rot, float freq_base) {
     }
 }
 
+void rope_cache_init3(RopeCache& c, int32_t pos_t, int32_t pos_h, int32_t pos_w, int n_rot, float freq_base) {
+    // ggml_mrope_cache_init, is_imrope: sector = pair index (n_rot / 2 == the 32 pairs of the sections),
+    // sector % 3 picks t / h / w (every sector of this model is below 3 * its section size), and all
+    // three thetas are scaled on every step.
+    const float theta_scale = std::pow(freq_base, -2.0f / static_cast<float>(n_rot));
+    float theta[3] = {static_cast<float>(pos_t), static_cast<float>(pos_h), static_cast<float>(pos_w)};
+    for (int i = 0; i < n_rot / 2; ++i) {
+        const float theta_extrap = theta[i % 3] / 1.0f;
+        const float theta_interp = 1.0f * theta_extrap;
+        c.cs[2 * i + 0] = std::cos(theta_interp) * 1.0f;
+        c.cs[2 * i + 1] = std::sin(theta_interp) * 1.0f;
+        theta[0] *= theta_scale;
+        theta[1] *= theta_scale;
+        theta[2] *= theta_scale;
+    }
+}
+
 void rope_apply(float* x, int n_heads, int head_dim, int n_rot, const RopeCache& c) {
     const int half = n_rot / 2;
     for (int h = 0; h < n_heads; ++h) {

@@ -24,6 +24,7 @@
 #include "../src/server/loop_guard.hpp"
 #include "../src/server/prefix_cache.hpp"
 #include "../src/server/sampling.hpp"
+#include "../src/server/vision_service.hpp"
 #include "tritfabric/gguf_loader.hpp"
 #include "tritfabric/state_cache.hpp"
 #include "tritfabric/tokenizer.hpp"
@@ -108,7 +109,15 @@ void test_template(const Tokenizer& tok, const fs::path& cases_path) {
     const js::Value cases = js::parse(read_file(cases_path));
     check(cases.is_arr() && cases.arr.size() >= 10, "golden case file loaded");
     const int32_t im_end = tok.token_id("<|im_end|>");
+    const int32_t image_pad = tok.token_id("<|image_pad|>");
+    check(image_pad == cfg::PLE_IMAGE_TOKEN, "the PLE image token is <|image_pad|>");
     const std::vector<int32_t> nl = tok.encode("\n", false);
+    // a stand-in for the server's VisionService: identity from the part's text, a 3 x 2 token grid
+    const ImageResolver stub_images = [](const js::Value& part) {
+        uint64_t h = 0xcbf29ce484222325ull;
+        for (const char ch : js::dumps(part)) h = (h ^ static_cast<unsigned char>(ch)) * 0x100000001b3ull;
+        return ImageInfo{h, 3, 2};
+    };
     for (const js::Value& c : cases.arr) {
         const std::string name = c.str_or("name", "?");
         Effort effort = Effort::High;
@@ -116,7 +125,7 @@ void test_template(const Tokenizer& tok, const fs::path& cases_path) {
         const js::Value* tools = c.get_nn("tools");
         RenderedPrompt p;
         try {
-            p = render_chat(tok, *c.get("messages"), tools, effort, c.bool_or("preserve_thinking", true));
+            p = render_chat(tok, *c.get("messages"), tools, effort, c.bool_or("preserve_thinking", true), &stub_images);
         } catch (const std::exception& e) {
             check(false, name + ": render threw: " + e.what());
             continue;
@@ -125,8 +134,28 @@ void test_template(const Tokenizer& tok, const fs::path& cases_path) {
         const bool same = p.flat == want;
         check(same, name + ": text equals the Jinja2 rendering of the GGUF template");
         if (!same) show_diff(p.flat, want);
+        check(p.images.empty() != c.bool_or("has_images", false), name + ": images found exactly in the image cases");
         // token form: data without control-token text tokenizes exactly like the flat string with parse_special
-        if (!c.bool_or("data_has_specials", false)) {
+        if (!p.images.empty()) {
+            // ... once every picture's cells are folded back into the template's single <|image_pad|>
+            std::vector<int32_t> folded;
+            bool cells_ok = true;
+            size_t at = 0;
+            for (const PromptImage& im : p.images) {
+                folded.insert(folded.end(), p.tokens.begin() + static_cast<std::ptrdiff_t>(at), p.tokens.begin() + im.cell0);
+                folded.push_back(image_pad);
+                for (int32_t i = 0; i < im.n_cells(); ++i)
+                    cells_ok = cells_ok && p.tokens[static_cast<size_t>(im.cell0 + i)] == StateCache::image_key(im.id, im.nx, im.ny, i);
+                cells_ok = cells_ok && im.cell0 > 0 && p.tokens[static_cast<size_t>(im.cell0) - 1] == tok.token_id("<|vision_start|>") &&
+                           p.tokens[static_cast<size_t>(im.end())] == tok.token_id("<|vision_end|>");
+                at = static_cast<size_t>(im.end());
+            }
+            folded.insert(folded.end(), p.tokens.begin() + static_cast<std::ptrdiff_t>(at), p.tokens.end());
+            check(folded == tok.encode(p.flat, true), name + ": tokens with each image folded to <|image_pad|> == encode(text, parse_special)");
+            check(cells_ok, name + ": image cells are their keys, between <|vision_start|> and <|vision_end|>");
+            check(p.images.size() == 4 && p.images[0].id == p.images[3].id && p.images[0].id != p.images[1].id && p.images[3].index == 3,
+                  name + ": the same picture gets the same identity, in request order");
+        } else if (!c.bool_or("data_has_specials", false)) {
             check(p.tokens == tok.encode(p.flat, true), name + ": tokens == encode(text, parse_special)");
         } else {
             check(p.tokens != tok.encode(p.flat, true), name + ": control-token text inside message data stays plain text");
@@ -147,7 +176,7 @@ void test_template(const Tokenizer& tok, const fs::path& cases_path) {
         if (msgs.arr.size() >= 2 && msgs.arr.back().str_or("role", "") == "user" && c.bool_or("preserve_thinking", true)) {
             js::Value shorter = js::Value::array();
             shorter.arr.assign(msgs.arr.begin(), msgs.arr.end() - 1);
-            const RenderedPrompt q = render_chat(tok, shorter, tools, effort, true);
+            const RenderedPrompt q = render_chat(tok, shorter, tools, effort, true, &stub_images);
             const size_t body = static_cast<size_t>(q.msg_ends.back());
             check(body <= p.tokens.size() && std::equal(q.tokens.begin(), q.tokens.begin() + static_cast<std::ptrdiff_t>(body), p.tokens.begin()),
                   name + ": a shorter conversation is a token prefix of its continuation");
@@ -170,7 +199,46 @@ void test_template(const Tokenizer& tok, const fs::path& cases_path) {
     rejects("{}", "messages is not an array");
     rejects("[{\"content\": \"x\"}]", "message without role");
     rejects("[{\"role\": \"wizard\", \"content\": \"x\"}]", "unknown role");
-    rejects("[{\"role\": \"user\", \"content\": [{\"type\": \"image_url\", \"image_url\": {\"url\": \"x\"}}]}]", "image content");
+    rejects("[{\"role\": \"user\", \"content\": [{\"type\": \"image_url\", \"image_url\": {\"url\": \"x\"}}]}]", "image content without a vision projector");
+    rejects("[{\"role\": \"user\", \"content\": [{\"type\": \"video_url\", \"video_url\": {\"url\": \"x\"}}]}]", "video content");
+    {
+        // with a resolver: images in user / tool messages only, a resolver's refusal is the request's
+        const auto with_images = [&](const char* messages_json, const ImageResolver& r) {
+            try {
+                render_chat(tok, js::parse(messages_json), nullptr, Effort::Off, true, &r);
+            } catch (const BadRequest&) {
+                return false;
+            }
+            return true;
+        };
+        const char* user_img = "[{\"role\": \"user\", \"content\": [{\"type\": \"image_url\", \"image_url\": {\"url\": \"x\"}}]}]";
+        check(with_images(user_img, stub_images), "an image in a user message renders with a resolver");
+        check(!with_images("[{\"role\": \"system\", \"content\": [{\"type\": \"image_url\", \"image_url\": {\"url\": \"x\"}}]}, {\"role\": \"user\", \"content\": \"hi\"}]", stub_images),
+              "rejected with BadRequest: an image in a system message");
+        check(!with_images("[{\"role\": \"user\", \"content\": \"hi\"}, {\"role\": \"assistant\", \"content\": [{\"type\": \"image\", \"image\": \"x\"}]}]", stub_images),
+              "rejected with BadRequest: an image in an assistant message");
+        check(!with_images(user_img, [](const js::Value&) -> ImageInfo { throw BadRequest("not a picture"); }), "a resolver's BadRequest is passed on");
+
+        // two prompts share their tokens exactly up to the first picture that differs; a cut never lands inside a picture
+        const auto render2 = [&](const char* second) {
+            const std::string m = std::string("[{\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"Look: \"}, "
+                                              "{\"type\": \"image_url\", \"image_url\": {\"url\": \"A\"}}, {\"type\": \"text\", \"text\": \" then \"}, "
+                                              "{\"type\": \"image_url\", \"image_url\": {\"url\": \"") + second + "\"}}]}]";
+            return render_chat(tok, js::parse(m), nullptr, Effort::Off, true, &stub_images);
+        };
+        const RenderedPrompt a = render2("B"), b = render2("C");
+        size_t lcp = 0;
+        while (lcp < a.tokens.size() && lcp < b.tokens.size() && a.tokens[lcp] == b.tokens[lcp]) ++lcp;
+        check(a.images.size() == 2 && b.images.size() == 2 && a.images[1].cell0 == b.images[1].cell0 && lcp == static_cast<size_t>(a.images[1].cell0),
+              "prompts with different pictures part at the first cell of the picture that differs");
+        const PromptImage& im = a.images[1];
+        check(a.snap(im.cell0) == im.cell0 && a.snap(im.cell0 + 1) == im.cell0 && a.snap(im.end() - 1) == im.cell0 && a.snap(im.end()) == im.end() &&
+                  a.snap(0) == 0,
+              "snap moves a cut inside a picture back to its first cell");
+        check(a.image_at(im.cell0) == &im && a.image_at(im.cell0 + 1) == nullptr && a.next_image(0) == a.images[0].cell0 &&
+                  a.next_image(a.images[0].cell0 + 1) == im.cell0 && a.next_image(im.cell0 + 1) == static_cast<int32_t>(a.tokens.size()),
+              "image_at / next_image");
+    }
     rejects("[{\"role\": \"assistant\", \"tool_calls\": [{\"function\": {\"name\": \"f\", \"arguments\": \"{oops\"}}]}]", "tool arguments that are not JSON");
 
     Effort e = Effort::High;
@@ -475,6 +543,79 @@ void test_cache(const fs::path& tmp) {
         check(cache.stats().entries == 3 && branches == 1, "the branch point keeps its kind across a restart");
     }
     fs::remove_all(tmp, ec);
+
+    // a sequence with pictures: the entry is its keys (StateCache::sequence_keys), and a restored snapshot must hold
+    // those pictures, not merely the same token ids
+    {
+        PrefixCache cache(tmp, uint64_t{1} << 40, hash);
+        const auto fill_image = [&](uint64_t id) {
+            fill(40, 9);
+            st.rewind_to(20);
+            st.begin_image(4, 3, id);  // cells 20 .. 31
+            for (int32_t i = 20; i < 32; ++i) st.tokens()[i] = cfg::PLE_IMAGE_TOKEN;
+            st.set_n_past(40);
+            std::vector<int32_t> keys;
+            st.sequence_keys(keys);
+            return keys;
+        };
+        const std::vector<int32_t> ka = fill_image(0xAAAAull);
+        const uint64_t digest_a = st.digest();
+        cache.save(st, ka, logits, PrefixCache::Kind::Conversation);
+        const std::vector<int32_t> kb = fill_image(0xBBBBull);
+        check(ka != kb && std::equal(ka.begin(), ka.begin() + 20, kb.begin()) && ka[20] != kb[20] && ka[32] == kb[32],
+              "two pictures in the same place give different keys for their cells only");
+        check(cache.best_match(ka, 40) != nullptr && cache.best_match(kb, 40) == nullptr && cache.branch_point(kb) == 20,
+              "a prompt with another picture does not match the entry, and parts from it at the picture");
+        st.clear();
+        std::vector<float> lg;
+        const PrefixCache::Entry* hit = cache.best_match(ka, 40);
+        bool ok = false;
+        if (hit) {
+            cache.load(*hit, st, &lg);
+            std::vector<int32_t> now;
+            st.sequence_keys(now);
+            ok = now == ka && st.images().size() == 1 && st.images()[0].id == 0xAAAAull && st.digest() == digest_a && st.pos_of(32).t == 24;
+        }
+        check(ok, "a snapshot with a picture restores the picture's cells, identity and positions");
+
+        // an entry whose token file names another picture than its snapshot holds is refused and dropped
+        const std::string id_b = PrefixCache::id_of(kb);
+        fs::copy_file(tmp / (hit ? hit->id + ".tfss" : std::string("x")), tmp / (id_b + ".tfss"), ec);
+        {
+            std::ifstream in(tmp / (PrefixCache::id_of(ka) + ".tok"), std::ios::binary);
+            std::string tokfile((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            const size_t body = tokfile.size() - kb.size() * sizeof(int32_t);
+            std::memcpy(tokfile.data() + body, kb.data(), kb.size() * sizeof(int32_t));
+            std::ofstream out(tmp / (id_b + ".tok"), std::ios::binary);
+            out.write(tokfile.data(), static_cast<std::streamsize>(tokfile.size()));
+        }
+        PrefixCache again(tmp, uint64_t{1} << 40, hash);
+        const PrefixCache::Entry* forged = again.best_match(kb, 40);
+        bool refused = false;
+        if (forged) {
+            try {
+                again.load(*forged, st, &lg);
+            } catch (const std::exception&) {
+                refused = true;
+            }
+        }
+        check(forged != nullptr && refused && again.best_match(kb, 40) == nullptr, "a snapshot holding another picture than its entry names is refused");
+    }
+    fs::remove_all(tmp, ec);
+}
+
+// ---------------------------------------------------------------------------------------------
+void test_base64() {
+    std::printf("[base64]\n");
+    std::vector<uint8_t> out;
+    check(base64_decode("aGVsbG8=", out) && std::string(out.begin(), out.end()) == "hello", "padded");
+    check(base64_decode("aGVsbG8", out) && std::string(out.begin(), out.end()) == "hello", "unpadded");
+    check(base64_decode("aGVs\r\nbG8g d29y\tbGQ=", out) && std::string(out.begin(), out.end()) == "hello world", "whitespace is skipped");
+    const uint8_t raw[5] = {0xFB, 0xFF, 0xFE, 0x00, 0x7F};
+    check(base64_decode("+//+AH8=", out) && out == std::vector<uint8_t>(raw, raw + 5), "standard alphabet");
+    check(base64_decode("-__-AH8", out) && out == std::vector<uint8_t>(raw, raw + 5), "URL-safe alphabet");
+    check(base64_decode("", out) && out.empty(), "empty");
+    check(!base64_decode("aGVs*G8=", out) && !base64_decode("data:image/png;base64,AAAA", out), "anything else is refused");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -712,6 +853,7 @@ int main(int argc, char** argv) {
     }
     try {
         if (only.empty() || only == "json") test_json();
+        if (only.empty() || only == "json") test_base64();
         if (only.empty() || only == "template" || only == "parser" || only == "sampler" || only == "loop") {
             const GgufFile gguf(model);
             const Tokenizer tok(gguf);

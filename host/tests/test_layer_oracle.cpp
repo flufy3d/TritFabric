@@ -517,7 +517,45 @@ CaseSummary run_case(const Qwen4Model& model, const fs::path& dir, const Options
     cap.target_pos = cs.n_prompt - 1;
     OracleHook hook{capture_fn, &cap};
     const double t0 = now_ms();
-    std::span<const float> logits = eng.forward(prompt, 0, false, &hook);
+    std::span<const float> logits;
+    if (const Json* segs = m.get("segments"); segs && segs->is_arr()) {
+        // a vision dump (oracle_dumper --mmproj --image): text / image / text, each segment its own run of ubatches
+        // as in the oracle. The image cells are fed the oracle's own embeddings (image_<k>.embd.bin), so this is the
+        // trunk's side of image input; test_vision checks that the host tower reproduces those embeddings.
+        int32_t cell = 0;
+        int n_img = 0;
+        for (const Json& sg : segs->arr()) {
+            const int n = static_cast<int>(sg.get("n")->num());
+            if (sg.get("type")->str() != "image") {
+                logits = eng.forward(std::span<const int32_t>(prompt.data() + cell, static_cast<size_t>(n)), cell, false, &hook);
+            } else {
+                const int nx = static_cast<int>(sg.get("nx")->num()), ny = static_cast<int>(sg.get("ny")->num());
+                std::vector<float> embd;
+                if (nx * ny != n || !read_bin(dir / sg.get("embd")->str(), embd, static_cast<size_t>(n) * cfg::N_EMBD)) {
+                    std::printf("  cannot read the embeddings of image %d\n", n_img);
+                    cs.pass = false;
+                    return cs;
+                }
+                Capture icap;
+                icap.target_pos = cell + n - 1;
+                OracleHook ihook{capture_fn, &icap};
+                const bool one_ubatch = n <= eo.max_chunk;  // the oracle dumps the image batch only when it is one ubatch
+                logits = eng.forward_image(embd, nx, ny, static_cast<uint64_t>(n_img) + 1, one_ubatch ? &ihook : nullptr);
+                std::printf("  image %d: %d x %d = %d cells at cell %d, position %d (next text position %d)\n", n_img, nx, ny, n, cell,
+                            eng.state().pos_of(cell).t, eng.state().pos_of(cell + n).t);
+                if (one_ubatch) {
+                    const std::string step = "image_" + std::to_string(n_img);
+                    auto irs = compare_step(m, dir, step, icap, opt.gate, nullptr, opt.verbose);
+                    print_step_report(step, irs, opt.gate);
+                    for (auto& r : irs) cs.results.push_back(r);
+                }
+                ++n_img;
+            }
+            cell += n;
+        }
+    } else {
+        logits = eng.forward(prompt, 0, false, &hook);
+    }
     cs.prefill_ms = now_ms() - t0;
     std::printf("  prefill: %d tokens in %.1f ms (%.2f tok/s, capture hook on)\n", cs.n_prompt, cs.prefill_ms,
                 1000.0 * cs.n_prompt / cs.prefill_ms);

@@ -568,5 +568,120 @@
   "preserve_thinking": true,
   "data_has_specials": false,
   "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>system\nfirst<|im_end|>\n<|im_start|>system\nsecond<|im_end|>\n<|im_start|>user\nu1<|im_end|>\n<|im_start|>system\nlate system note<|im_end|>\n<|im_start|>user\nu2<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "user_and_tool_images_off",
+  "effort": "off",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Describe pictures briefly."
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "Compare "
+     },
+     {
+      "type": "image_url",
+      "image_url": {
+       "url": "data:image/png;base64,QUFB"
+      }
+     },
+     {
+      "type": "text",
+      "text": " with "
+     },
+     {
+      "type": "image",
+      "image": "data:image/png;base64,QkJC"
+     },
+     {
+      "type": "text",
+      "text": "."
+     }
+    ]
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "call_9",
+      "type": "function",
+      "function": {
+       "name": "read",
+       "arguments": "{\"filePath\": \"shot.png\"}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_9",
+    "content": [
+     {
+      "type": "text",
+      "text": "shot.png:"
+     },
+     {
+      "type": "image_url",
+      "image_url": {
+       "url": "data:image/png;base64,Q0ND"
+      }
+     }
+    ]
+   },
+   {
+    "role": "assistant",
+    "content": "The first two match; the third differs."
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "image_url",
+      "image_url": {
+       "url": "data:image/png;base64,QUFB"
+      }
+     },
+     "Is this the first one again?"
+    ]
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "read",
+     "description": "Read a file.\nReturns <lines> of text.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "filePath": {
+        "type": "string"
+       },
+       "offset": {
+        "type": "number"
+       },
+       "limit": {
+        "type": "number"
+       }
+      },
+      "required": [
+       "filePath"
+      ],
+      "additionalProperties": false
+     },
+     "strict": false
+    }
+   }
+  ],
+  "preserve_thinking": true,
+  "data_has_specials": false,
+  "has_images": true,
+  "expected": "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"read\", \"description\": \"Read a file.\\nReturns <lines> of text.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filePath\": {\"type\": \"string\"}, \"offset\": {\"type\": \"number\"}, \"limit\": {\"type\": \"number\"}}, \"required\": [\"filePath\"], \"additionalProperties\": false}, \"strict\": false}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>system\nDescribe pictures briefly.<|im_end|>\n<|im_start|>user\nCompare <|vision_start|><|image_pad|><|vision_end|> with <|vision_start|><|image_pad|><|vision_end|>.<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=read>\n<parameter=filePath>\nshot.png\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nshot.png:<|vision_start|><|image_pad|><|vision_end|>\n<|im_end|>\n<|im_start|>assistant\n<think></think>The first two match; the third differs.<|im_end|>\n<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>Is this the first one again?<|im_end|>\n<|im_start|>assistant\n<think></think>"
  }
 ]

@@ -9,10 +9,18 @@
 //                    named intermediate tensors at prefill_last and decode_0.
 //
 // The context is always Q8_0 K/V + flash attention (TritFabric invariant).
+//
+// Vision (--mode oracle --mmproj <gguf> --image <file>): the prompt holds one media marker
+// ("<__media__>"); the oracle's mtmd library decodes and preprocesses the image, runs the vision
+// tower and feeds its embeddings as an embd batch between the text chunks, exactly as llama-server
+// does. The dump then also holds the image embeddings (image_0.embd.bin), the tower's intermediate
+// tensors (vit/*.bin, with --vit-dump) and a "segments" list in the manifest.
 
 #include "llama.h"
 #include "ggml.h"
 #include "ggml-backend.h"
+#include "mtmd.h"
+#include "mtmd-helper.h"
 
 #include <algorithm>
 #include <array>
@@ -152,6 +160,12 @@ struct Args {
     bool        full_prefill_last_layer = true;  // hotness: make the last layer route every prefill token
     bool        ignore_eos = false;
     bool        verbose = false;
+    // vision (oracle mode)
+    std::string mmproj;
+    std::string image;
+    int         image_min_tokens = 0;  // 0 = the mmproj's default
+    int         image_max_tokens = 0;
+    bool        vit_dump = false;
 };
 
 void usage() {
@@ -211,6 +225,11 @@ bool parse_args(int argc, char ** argv, Args & a) {
         else if (k == "--oracle-commit") { if (!(v = need("--oracle-commit"))) return false; a.oracle_commit = v; }
         else if (k == "--no-full-prefill-last-layer") { a.full_prefill_last_layer = false; }
         else if (k == "--ignore-eos")    { a.ignore_eos = true; }
+        else if (k == "--mmproj")        { if (!(v = need("--mmproj"))) return false; a.mmproj = v; }
+        else if (k == "--image")         { if (!(v = need("--image"))) return false; a.image = v; }
+        else if (k == "--image-min-tokens") { if (!need_int("--image-min-tokens", a.image_min_tokens)) return false; }
+        else if (k == "--image-max-tokens") { if (!need_int("--image-max-tokens", a.image_max_tokens)) return false; }
+        else if (k == "--vit-dump")      { a.vit_dump = true; }
         else if (k == "--verbose" || k == "-v") { a.verbose = true; }
         else if (k == "--help" || k == "-h") { usage(); std::exit(0); }
         else {
@@ -1050,6 +1069,83 @@ std::string ne_json(const std::array<int64_t, 4> & ne) {
     return "[" + std::to_string(ne[0]) + "," + std::to_string(ne[1]) + "," + std::to_string(ne[2]) + "," + std::to_string(ne[3]) + "]";
 }
 
+// ---------------------------------------------------------------------------
+// vision tower dump (mtmd cb_eval): whole tensors, logical element order, as f32
+// ---------------------------------------------------------------------------
+
+struct VitState {
+    bool enabled = false;
+    fs::path dir;
+    std::unordered_set<std::string> wanted;
+    std::unordered_map<std::string, int> occ;
+    std::string json;
+    size_t n = 0;
+    std::vector<uint8_t> scratch;
+    std::string error;
+};
+
+bool vit_cb(ggml_tensor * t, bool ask, void * ud) {
+    auto & vs = *static_cast<VitState *>(ud);
+    if (!vs.enabled) {
+        return false;
+    }
+    const bool want = vs.wanted.count(t->name) != 0;
+    if (ask) {
+        return want;
+    }
+    if (!want || !vs.error.empty()) {
+        return true;
+    }
+    if (t->type != GGML_TYPE_F32 && t->type != GGML_TYPE_F16) {
+        return true;
+    }
+    const uint8_t * base;
+    if (t->buffer && ggml_backend_buffer_is_host(t->buffer)) {
+        base = static_cast<const uint8_t *>(t->data);
+    } else {
+        vs.scratch.resize(ggml_nbytes(t));
+        ggml_backend_tensor_get(t, vs.scratch.data(), 0, ggml_nbytes(t));
+        base = vs.scratch.data();
+    }
+    std::string name = t->name;
+    const int occ = vs.occ[name]++;
+    if (occ > 0) {
+        name += "_" + std::to_string(occ);
+    }
+    std::vector<float> out(static_cast<size_t>(t->ne[0] * t->ne[1] * t->ne[2] * t->ne[3]));
+    size_t k = 0;
+    for (int64_t i3 = 0; i3 < t->ne[3]; ++i3) {
+        for (int64_t i2 = 0; i2 < t->ne[2]; ++i2) {
+            for (int64_t i1 = 0; i1 < t->ne[1]; ++i1) {
+                const uint8_t * row = base + i3 * t->nb[3] + i2 * t->nb[2] + i1 * t->nb[1];
+                for (int64_t i0 = 0; i0 < t->ne[0]; ++i0) {
+                    out[k++] = read_as_f32(row + i0 * t->nb[0], t->type);
+                }
+            }
+        }
+    }
+    std::ofstream f(vs.dir / (name + ".bin"), std::ios::binary);
+    if (!f) {
+        vs.error = "cannot write vit/" + name + ".bin";
+        return true;
+    }
+    f.write(reinterpret_cast<const char *>(out.data()), static_cast<std::streamsize>(out.size() * sizeof(float)));
+    vs.json += std::string(vs.n ? ",\n  " : "\n  ") + "{\"name\":" + jstr(name) + ",\"file\":" + jstr("vit/" + name + ".bin") +
+        ",\"src_type\":" + jstr(ggml_type_name(t->type)) + ",\"ne\":" + ne_json({ t->ne[0], t->ne[1], t->ne[2], t->ne[3] }) + "}";
+    ++vs.n;
+    return true;
+}
+
+// one stretch of the prompt: text tokens, or the cells of one image
+struct Segment {
+    bool image = false;
+    std::vector<llama_token> toks;  // text
+    const mtmd_input_chunk * chunk = nullptr;
+    int n = 0, nx = 0, ny = 0;
+    double encode_ms = 0.0;
+    std::string embd_file;
+};
+
 int run_oracle(const Args & a) {
     CallbackState st;
     st.hotness = false;
@@ -1077,7 +1173,106 @@ int run_oracle(const Args & a) {
         std::fprintf(stderr, "error: cannot read prompt file %s\n", a.prompt_files[0].c_str());
         return 1;
     }
-    const auto toks = tokenize(e, text);
+    const fs::path out_dir(a.out_dir);
+    std::error_code ec;
+    fs::create_directories(out_dir / "prefill_last", ec);
+    fs::create_directories(out_dir / "decode_0", ec);
+
+    // ---- the prompt as segments: one text run, or text / image / text through the oracle's mtmd
+    std::vector<Segment> segs;
+    std::vector<llama_token> toks;  // every cell; an image cell shows as the PLE image token
+    VitState vs;
+    mtmd_context * mctx = nullptr;
+    mtmd_input_chunks * chunks = nullptr;
+    mtmd_helper_bitmap_wrapper bw{ nullptr, nullptr };
+    const bool vision = !a.mmproj.empty();
+    if (vision) {
+        mtmd_context_params mp = mtmd_context_params_default();
+        mp.use_gpu = false;
+        mp.print_timings = false;
+        mp.n_threads = a.threads_batch;
+        mp.warmup = false;
+        if (a.image_min_tokens > 0) mp.image_min_tokens = a.image_min_tokens;
+        if (a.image_max_tokens > 0) mp.image_max_tokens = a.image_max_tokens;
+        mp.cb_eval = vit_cb;
+        mp.cb_eval_user_data = &vs;
+        mctx = mtmd_init_from_file(a.mmproj.c_str(), e.model, mp);
+        if (!mctx) {
+            std::fprintf(stderr, "error: cannot load mmproj %s\n", a.mmproj.c_str());
+            return 1;
+        }
+        bw = mtmd_helper_bitmap_init_from_file(mctx, a.image.c_str(), false, mtmd_helper_init_opt_default());
+        if (!bw.bitmap) {
+            std::fprintf(stderr, "error: cannot read image %s\n", a.image.c_str());
+            return 1;
+        }
+        const mtmd_input_text it{ text.c_str(), text.size(), /*add_special=*/true, /*parse_special=*/true };
+        chunks = mtmd_input_chunks_init();
+        const mtmd_bitmap * bitmaps[1] = { bw.bitmap };
+        const int32_t rc = mtmd_tokenize(mctx, chunks, &it, bitmaps, 1);
+        if (rc != 0) {
+            std::fprintf(stderr, "error: mtmd_tokenize returned %d (the prompt needs exactly one %s marker)\n", rc, mtmd_default_marker());
+            return 1;
+        }
+        char arch[128] = {};
+        llama_model_meta_val_str(e.model, "general.architecture", arch, sizeof(arch));
+        const int image_tok = meta_int(e.model, std::string(arch) + ".ple.image_token_id", 0);
+        for (size_t i = 0; i < mtmd_input_chunks_size(chunks); ++i) {
+            const mtmd_input_chunk * c = mtmd_input_chunks_get(chunks, i);
+            Segment sg;
+            sg.chunk = c;
+            if (mtmd_input_chunk_get_type(c) == MTMD_INPUT_CHUNK_TYPE_TEXT) {
+                size_t n = 0;
+                const llama_token * tt = mtmd_input_chunk_get_tokens_text(c, &n);
+                sg.toks.assign(tt, tt + n);
+                sg.n = static_cast<int>(n);
+                toks.insert(toks.end(), sg.toks.begin(), sg.toks.end());
+            } else if (mtmd_input_chunk_get_type(c) == MTMD_INPUT_CHUNK_TYPE_IMAGE) {
+                const mtmd_image_tokens * im = mtmd_input_chunk_get_tokens_image(c);
+                sg.image = true;
+                sg.n = static_cast<int>(mtmd_input_chunk_get_n_tokens(c));
+                // raster order: x wraps to 0 at the start of the second row
+                sg.nx = sg.n;
+                for (int k = 1; k < sg.n; ++k) {
+                    if (mtmd_image_tokens_get_decoder_pos(im, 0, static_cast<size_t>(k)).x == 0) {
+                        sg.nx = k;
+                        break;
+                    }
+                }
+                sg.ny = sg.n / sg.nx;
+                if (sg.nx * sg.ny != sg.n || mtmd_input_chunk_get_n_pos(c) != std::max(sg.nx, sg.ny)) {
+                    std::fprintf(stderr, "error: unexpected image token layout (%d tokens, nx %d)\n", sg.n, sg.nx);
+                    return 1;
+                }
+                toks.insert(toks.end(), static_cast<size_t>(sg.n), static_cast<llama_token>(image_tok));
+            } else {
+                std::fprintf(stderr, "error: unsupported chunk type\n");
+                return 1;
+            }
+            segs.push_back(std::move(sg));
+        }
+        if (a.vit_dump) {
+            vs.dir = out_dir / "vit";
+            fs::create_directories(vs.dir, ec);
+            for (const char * g : { "patch_bias", "inp_pos_emb" }) vs.wanted.insert(g);
+            for (int il = 0; il < 64; ++il) {
+                const std::string sfx = "-" + std::to_string(il);
+                vs.wanted.insert("layer_out" + sfx);
+                if (il == 0 || il == 13) {
+                    for (const char * p : { "ln1", "Qcur", "Kcur", "Vcur", "Qcur_rope", "Kcur_rope", "kqv_out", "attn_out", "ffn_inp",
+                                            "ffn_inp_normed", "ffn_up", "ffn_up_b", "ffn_gelu", "ffn_out" }) {
+                        vs.wanted.insert(p + sfx);
+                    }
+                }
+            }
+        }
+    } else {
+        toks = tokenize(e, text);
+        Segment sg;
+        sg.toks = toks;
+        sg.n = static_cast<int>(toks.size());
+        segs.push_back(std::move(sg));
+    }
     if (toks.empty()) {
         std::fprintf(stderr, "error: tokenization failed\n");
         return 1;
@@ -1091,16 +1286,58 @@ int run_oracle(const Args & a) {
 
     // prefill: capture only on the final ubatch (n_batch == n_ubatch, so one call = one ubatch)
     double t0 = now_ms();
-    for (int off = 0; off < n_prompt; off += a.n_batch) {
-        const int n = std::min(a.n_batch, n_prompt - off);
-        const bool last = off + n >= n_prompt;
-        st.capture = last;
-        st.step = "prefill_last";
-        st.ubatch_tokens = n;
-        st.occ.clear();
-        if (!run_batch(e, toks.data() + off, n, false) || !st.error.empty()) {
-            std::fprintf(stderr, "error: prefill failed %s\n", st.error.c_str());
-            return 1;
+    int n_image = 0;
+    for (size_t si = 0; si < segs.size(); ++si) {
+        Segment & sg = segs[si];
+        if (sg.image) {
+            const double te = now_ms();
+            vs.enabled = a.vit_dump;
+            const int32_t rc = mtmd_encode_chunk(mctx, sg.chunk);
+            vs.enabled = false;
+            if (rc != 0 || !vs.error.empty()) {
+                std::fprintf(stderr, "error: mtmd_encode_chunk failed (%d) %s\n", rc, vs.error.c_str());
+                return 1;
+            }
+            sg.encode_ms = now_ms() - te;
+            float * embd = mtmd_get_output_embd(mctx);
+            const size_t n_embd = static_cast<size_t>(llama_model_n_embd_inp(e.model));
+            sg.embd_file = "image_" + std::to_string(n_image) + ".embd.bin";
+            {
+                std::ofstream f(out_dir / sg.embd_file, std::ios::binary);
+                f.write(reinterpret_cast<const char *>(embd), static_cast<std::streamsize>(static_cast<size_t>(sg.n) * n_embd * sizeof(float)));
+                if (!f) {
+                    std::fprintf(stderr, "error: cannot write %s\n", sg.embd_file.c_str());
+                    return 1;
+                }
+            }
+            // the trunk's intermediates of the image batch, when it is one ubatch
+            st.capture = sg.n <= a.n_batch;
+            st.step = "image_" + std::to_string(n_image);
+            st.ubatch_tokens = sg.n;
+            st.occ.clear();
+            fs::create_directories(out_dir / st.step, ec);
+            llama_pos new_past = e.n_past;
+            const int32_t rd = mtmd_helper_decode_image_chunk(mctx, e.ctx, sg.chunk, embd, e.n_past, 0, a.n_batch, &new_past, nullptr, nullptr);
+            st.capture = false;
+            if (rd != 0 || !st.error.empty()) {
+                std::fprintf(stderr, "error: decoding the image chunk failed (%d) %s\n", rd, st.error.c_str());
+                return 1;
+            }
+            e.n_past = new_past;
+            ++n_image;
+            continue;
+        }
+        for (int off = 0; off < sg.n; off += a.n_batch) {
+            const int n = std::min(a.n_batch, sg.n - off);
+            const bool last = si + 1 == segs.size() && off + n >= sg.n;
+            st.capture = last;
+            st.step = "prefill_last";
+            st.ubatch_tokens = n;
+            st.occ.clear();
+            if (!run_batch(e, sg.toks.data() + off, n, false) || !st.error.empty()) {
+                std::fprintf(stderr, "error: prefill failed %s\n", st.error.c_str());
+                return 1;
+            }
         }
     }
     st.capture = false;
@@ -1144,10 +1381,6 @@ int run_oracle(const Args & a) {
     for (llama_token t : gen) gen_text += piece(e, t);
 
     // write tensors
-    const fs::path out_dir(a.out_dir);
-    std::error_code ec;
-    fs::create_directories(out_dir / "prefill_last", ec);
-    fs::create_directories(out_dir / "decode_0", ec);
     std::string tensors_json = "[";
     size_t written = 0;
     for (const auto & ct : st.captured) {
@@ -1190,6 +1423,21 @@ int run_oracle(const Args & a) {
          ",\"type_k\":\"q8_0\",\"type_v\":\"q8_0\",\"flash_attn\":true,\"sampling\":\"greedy\",\"dump_layers\":" + jstr(a.dump_layers) + ",\n";
     m += "\"prompt\":" + jstr(text) + ",\n";
     m += "\"prompt_tokens\":" + jarr_int(toks) + ",\n";
+    if (vision) {
+        m += "\"mmproj\":" + jstr(a.mmproj) + ",\"image\":" + jstr(a.image) + ",\"image_min_tokens\":" + std::to_string(a.image_min_tokens) +
+             ",\"image_max_tokens\":" + std::to_string(a.image_max_tokens) + ",\n\"segments\":[";
+        for (size_t i = 0; i < segs.size(); ++i) {
+            const Segment & sg = segs[i];
+            m += i ? ",\n  " : "\n  ";
+            if (sg.image) {
+                m += "{\"type\":\"image\",\"n\":" + std::to_string(sg.n) + ",\"nx\":" + std::to_string(sg.nx) + ",\"ny\":" + std::to_string(sg.ny) +
+                     ",\"embd\":" + jstr(sg.embd_file) + ",\"encode_ms\":" + jnum(sg.encode_ms) + "}";
+            } else {
+                m += "{\"type\":\"text\",\"n\":" + std::to_string(sg.n) + "}";
+            }
+        }
+        m += "\n],\n\"vit_tensors\":[" + vs.json + "\n],\n";
+    }
     m += "\"n_gen\":" + std::to_string(a.n_gen) + ",\"stopped_eog\":" + (stopped_eog ? "true" : "false") + ",\n";
     m += "\"generated_tokens\":" + jarr_int(gen) + ",\n";
     m += "\"generated_text\":" + jstr(gen_text) + ",\n";
@@ -1214,6 +1462,9 @@ int run_oracle(const Args & a) {
     std::printf("prefill_ms=%.1f decode_ms=%.1f (%d steps) tok/s(uncaptured)=%.2f\n", prefill_ms, decode_ms, decode_steps, tps);
     std::printf("captured tensors=%zu  missing(requested-but-absent)=%zu  skipped dtype=%zu\n", written, missing.size(), st.skipped.size());
     std::printf("wrote %s\n", (out_dir / "manifest.json").string().c_str());
+    if (chunks) mtmd_input_chunks_free(chunks);
+    if (bw.bitmap) mtmd_bitmap_free(bw.bitmap);
+    if (mctx) mtmd_free(mctx);
     return 0;
 }
 
@@ -1226,6 +1477,7 @@ int main(int argc, char ** argv) {
         return 1;
     }
     llama_log_set(log_cb, &a.verbose);
+    mtmd_helper_log_set(log_cb, &a.verbose);
     llama_backend_init();
     const int rc = a.mode == "hotness" ? run_hotness(a) : run_oracle(a);
     llama_backend_free();

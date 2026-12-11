@@ -142,6 +142,10 @@ struct RopeCache {
     float cs[2 * 64];  // [cos, sin] for each rotated pair (n_rot/2 <= 64)
 };
 void rope_cache_init(RopeCache& c, int32_t pos, int n_rot, float freq_base);
+// The general form (an image cell): rotated pair p turns by the temporal position for p % 3 == 0, the
+// height for p % 3 == 1, the width for p % 3 == 2 (ggml_mrope_cache_init, interleaved sections
+// 11 / 11 / 10 over 32 pairs). With t == h == w it equals rope_cache_init bit for bit.
+void rope_cache_init3(RopeCache& c, int32_t pos_t, int32_t pos_h, int32_t pos_w, int n_rot, float freq_base);
 // Rotates the first n_rot dims of each of n_heads rows (head_dim apart).
 void rope_apply(float* x, int n_heads, int head_dim, int n_rot, const RopeCache& c);
 

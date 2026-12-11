@@ -226,9 +226,15 @@ SnapshotIoStats PrefixCache::load(const Entry& e, StateCache& state, std::vector
         const SnapshotIoStats st = state.load_snapshot(tfss_path(id), model_hash_, &meta);
         // the file must hold this entry's prefix: a state restored from any other snapshot would be continued as if
         // it were the caller's conversation
-        if (static_cast<size_t>(state.n_past()) != e.tokens.size() ||
-            std::memcmp(state.tokens(), e.tokens.data(), e.tokens.size() * sizeof(int32_t)) != 0)
-            throw std::runtime_error("prefix cache: snapshot " + id + " does not hold its entry's tokens");
+        bool same = static_cast<size_t>(state.n_past()) == e.tokens.size();
+        if (same && !state.has_images()) {
+            same = std::memcmp(state.tokens(), e.tokens.data(), e.tokens.size() * sizeof(int32_t)) == 0;
+        } else if (same) {
+            std::vector<int32_t> keys;
+            state.sequence_keys(keys);
+            same = keys == e.tokens;
+        }
+        if (!same) throw std::runtime_error("prefix cache: snapshot " + id + " does not hold its entry's tokens");
         if (logits) *logits = std::move(meta.logits);
         refresh(id);
         ++loads_;

@@ -13,9 +13,17 @@
 // Every message ends with <|im_end|> "\n" and the next one starts with a control token, so the tokens of a
 // conversation are a prefix of the tokens of any continuation of it: that is what the server's prefix cache
 // relies on (see server_main.cpp).
+//
+// Images: an image / image_url content part of a user or tool message renders as the template does,
+// <|vision_start|> <|image_pad|> <|vision_end|>, with the pad standing for the image's nx * ny cells (the vision
+// tower's embeddings, fed by Qwen4Engine::forward_image). In RenderedPrompt::tokens those cells are the keys
+// StateCache::image_key(id, nx, ny, i), so two prompts share a token prefix exactly as far as they share text
+// and images. What an image part is (its bytes, identity and token grid) is the caller's ImageResolver; without
+// one, image parts are refused.
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -36,17 +44,44 @@ struct BadRequest : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
+// One image of a prompt: the cells [cell0, cell0 + nx * ny) of RenderedPrompt::tokens.
+struct PromptImage {
+    int32_t cell0 = 0;
+    int32_t nx = 0, ny = 0;  // image tokens per row / column
+    uint64_t id = 0;         // identity of the picture and its preprocessing (the resolver's)
+    int index = 0;           // which image part of the request, in rendering order
+    int32_t n_cells() const { return nx * ny; }
+    int32_t end() const { return cell0 + nx * ny; }
+};
+
 struct RenderedPrompt {
-    std::vector<int32_t> tokens;
+    std::vector<int32_t> tokens;    // token ids; image cells as StateCache::image_key
     std::string flat;               // the template's text output (control tokens spelled out)
     int32_t system_end = 0;         // tokens up to the end of the leading system block(s): effort + tools + system prompt
     std::vector<int32_t> msg_ends;  // token count after each rendered message (in rendering order)
     bool thinking = false;          // the generation prompt leaves <think> open
+    std::vector<PromptImage> images;  // ascending cell0 (empty for a text-only prompt)
+
+    // the image whose cells start at `cell`, or nullptr
+    const PromptImage* image_at(int32_t cell) const;
+    // `cell` moved back to the start of the image it falls inside (unchanged elsewhere): an image is computed whole
+    int32_t snap(int32_t cell) const;
+    // the first image start at or after `cell`, or tokens.size()
+    int32_t next_image(int32_t cell) const;
 };
 
-// messages: the request's array; tools: its tool array or nullptr. Throws BadRequest on malformed input.
+// What the caller makes of one image / image_url content part: called once per part, in rendering order.
+// Throws BadRequest when the part cannot be used.
+struct ImageInfo {
+    uint64_t id = 0;
+    int32_t nx = 0, ny = 0;
+};
+using ImageResolver = std::function<ImageInfo(const js::Value& part)>;
+
+// messages: the request's array; tools: its tool array or nullptr; images: resolver of image content parts, or
+// nullptr for a text-only server. Throws BadRequest on malformed input.
 RenderedPrompt render_chat(const Tokenizer& tok, const js::Value& messages, const js::Value* tools, Effort effort,
-                           bool preserve_thinking = true);
+                           bool preserve_thinking = true, const ImageResolver* images = nullptr);
 
 struct ToolCall {
     std::string id;

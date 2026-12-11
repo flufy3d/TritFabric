@@ -54,6 +54,8 @@ param(
     [string]$FpgaImages = 'runs\fpga-images-rebal',
     [string]$Model = '',                        # GGUF path; default: $env:TRITFABRIC_MODEL, else -ModelDir, else models\qwen4-ternary
     [string]$ModelDir = 'C:\TritFabric\models',  # preferred model location: keep the GGUF on an SSD (see docs/server.md)
+    [string]$Mmproj = 'auto',                   # image input: the vision projector GGUF. auto = the mmproj-Qwen4-35B-A3B-*.gguf next to the model (none: text only); off = text only
+    [int]$ImageMaxTokens = 1024,                # larger pictures are scaled down to this many tokens (one per 32 x 32 pixels)
     [ValidateSet('normal', 'high')]
     [string]$Priority = 'high',                 # normal: other busy processes preempt the engine's spinning threads (slow)
     [string]$ExtraArgs = '',                    # more tritfabric_server.exe options, e.g. -ExtraArgs '--temp 0.7 --top-k 40'
@@ -73,6 +75,18 @@ $ModelName = 'AitherZeal-35B-v2-PTQ1_0-MoTE.gguf'
 if (-not $Model -and $env:TRITFABRIC_MODEL) { $Model = $env:TRITFABRIC_MODEL }
 if (-not $Model -and $ModelDir -and (Test-Path (Join-Path $ModelDir $ModelName))) { $Model = Join-Path $ModelDir $ModelName }
 if (-not $Model) { $Model = Join-Path $RepoRoot (Join-Path 'models\qwen4-ternary' $ModelName) }
+# image input: the model's vision projector (a separate GGUF of the same Hugging Face repository). The server maps it when
+# the first image arrives, so a text-only session pays nothing for it. Q8_0 is the smaller and faster of the two.
+$MmprojPath = ''
+if ($Mmproj -eq 'auto') {
+    foreach ($dir in @((Split-Path $Model -Parent), $ModelDir, (Join-Path $RepoRoot 'models\qwen4-ternary'))) {
+        foreach ($name in @('mmproj-Qwen4-35B-A3B-Q8_0.gguf', 'mmproj-Qwen4-35B-A3B-F16.gguf')) {
+            if (-not $MmprojPath -and $dir -and (Test-Path (Join-Path $dir $name))) { $MmprojPath = Join-Path $dir $name }
+        }
+    }
+} elseif ($Mmproj -and $Mmproj -ne 'off') {
+    $MmprojPath = $Mmproj
+}
 New-Item -ItemType Directory -Force -Path $RunDir | Out-Null
 
 function Get-State {
@@ -225,6 +239,10 @@ try {
         '--cache-max-gb', $CacheGb.ToString([System.Globalization.CultureInfo]::InvariantCulture))
     if ($ApiKey) { $srvArgs += @('--api-key', $ApiKey) }
     if ($useFpga) { $srvArgs += @('--fpga', '--fpga-images', $images, '--fpga-moe-host-share', '4', '--fpga-chunks', '32', '--fpga-prefill', 'auto') }
+    if ($MmprojPath) {
+        if (-not (Test-Path $MmprojPath)) { throw "vision projector not found: $MmprojPath (pass -Mmproj off for a text-only server)" }
+        $srvArgs += @('--mmproj', $MmprojPath, '--image-max-tokens', "$ImageMaxTokens")
+    }
     $srvArgs += @('--priority', $Priority)
     if ($ExtraArgs) { $srvArgs += @($ExtraArgs -split '\s+' | Where-Object { $_ }) }
 
@@ -270,6 +288,8 @@ try {
     Write-Host "  OpenAI base URL : $url/v1"
     Write-Host "  model file      : $Model"
     Write-Host "  model id        : $Alias   (reasoning effort per request: reasoning_effort = off | low | high | xhigh)"
+    if ($MmprojPath) { Write-Host "  image input     : $MmprojPath (up to $ImageMaxTokens tokens per image; loaded by the first image)" }
+    else { Write-Host '  image input     : off (no mmproj-Qwen4-35B-A3B-*.gguf next to the model; see models\README.md)' }
     if ($ApiKey) { Write-Host '  API key         : required (Authorization: Bearer <key>)' }
     Write-Host "  log             : $log"
     Write-Host "  status / stop   : pwsh -File scripts\start_server.ps1 -Status | -Stop"
