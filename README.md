@@ -43,6 +43,25 @@ ultra-long-context ternary MoE inference — without retraining or GPUs.**
 > in **0.78 s**, bit-identical to continuing directly. Final report:
 > [`reports/m6-128k-and-hardening.md`](reports/m6-128k-and-hardening.md).
 
+## Model quality: what the ternary model can and cannot do
+
+The served model trades quality for size: it is clearly weaker than its base model at 4 bits, most of all on code and
+broad knowledge, while tool calling holds up best. Same 776 prompts, effort `high`, default sampling
+([full report](reports/quality-benchmarks.md): methods, 95 % intervals, paired tests, greedy runs, limitations):
+
+| | BFCL v4 tool calls (280) | HumanEval+ code (164) | IFEval (120) | GSM8K math (100) | MMLU-Pro knowledge (112) |
+|---|---:|---:|---:|---:|---:|
+| **Ternary model on TritFabric** (21.9 GB GGUF) | **80.0 %** | **54.9 %** | **66.7 %** | **88.0 %** | **60.7 %** |
+| Base `Qwen4-35B-A3B` `Q4_K_M` (32.9 GB, GPU) | 85.4 % | 88.4 % | 83.3 % | 98.0 % | 91.1 % |
+
+- **TritFabric adds no loss:** the same GGUF scores the same on the `llama.cpp` oracle (100 paired greedy items, 69 vs
+  64, p = 0.30), and the host engine is bit-exact to it.
+- **Repetition loops:** 3.9 % of the ternary model's responses end in a loop (base model: none), mostly in long
+  open-ended writing. The server's loop guard rescues part of them; anti-loop sampling (`temperature 0.2`,
+  `presence_penalty 1.0`) does not fix it. The publisher confirmed it is in the model (its SFT teacher already loops on
+  some prompts, ternary QAT amplifies it) and is training a fix:
+  [Aitherium/aitherkvcache#2](https://github.com/Aitherium/aitherkvcache/issues/2).
+
 ## Quick start: a local OpenAI-compatible server
 
 `tritfabric_server` serves the model over the OpenAI chat-completions API (streaming, tool calls, four reasoning
