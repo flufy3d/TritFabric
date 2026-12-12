@@ -275,8 +275,55 @@ private:
 
 inline Value parse(std::string_view s) { return Parser(s).parse(); }
 
-// JSON string literal, non-ASCII bytes passed through (Python json.dumps(ensure_ascii=False) escapes).
-inline void quote(std::string_view s, std::string& out) {
+// `s` if it is valid UTF-8; otherwise a copy in `buf` with every maximal invalid subpart replaced by U+FFFD (the
+// Unicode / WHATWG decoder convention). The model can generate byte tokens that do not form a character (a lead byte
+// followed by an ASCII digit was seen), and JSON text must be valid UTF-8.
+inline std::string_view utf8_sanitized(std::string_view s, std::string& buf) {
+    // length of the valid sequence at s[i], 0 if invalid; *bad = bytes to replace by one U+FFFD (>= 1)
+    auto seq = [&](size_t i, size_t* bad) -> size_t {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c < 0x80) return 1;
+        size_t len = 0;
+        unsigned char lo = 0x80, hi = 0xBF;
+        if (c >= 0xC2 && c <= 0xDF) len = 2;
+        else if (c >= 0xE0 && c <= 0xEF) { len = 3; if (c == 0xE0) lo = 0xA0; if (c == 0xED) hi = 0x9F; }
+        else if (c >= 0xF0 && c <= 0xF4) { len = 4; if (c == 0xF0) lo = 0x90; if (c == 0xF4) hi = 0x8F; }
+        else { *bad = 1; return 0; }
+        size_t k = 1;
+        for (; k < len && i + k < s.size(); ++k) {
+            const unsigned char d = static_cast<unsigned char>(s[i + k]);
+            if (d < (k == 1 ? lo : 0x80) || d > (k == 1 ? hi : 0xBF)) break;
+        }
+        if (k == len) return len;
+        *bad = k;
+        return 0;
+    };
+    size_t i = 0, bad = 0;
+    while (i < s.size()) {
+        const size_t n = seq(i, &bad);
+        if (n == 0) break;
+        i += n;
+    }
+    if (i == s.size()) return s;
+    buf.assign(s.data(), i);
+    while (i < s.size()) {
+        const size_t n = seq(i, &bad);
+        if (n) {
+            buf.append(s.data() + i, n);
+            i += n;
+        } else {
+            buf += "\xEF\xBF\xBD";
+            i += bad;
+        }
+    }
+    return buf;
+}
+
+// JSON string literal, non-ASCII bytes passed through (Python json.dumps(ensure_ascii=False) escapes); invalid UTF-8
+// becomes U+FFFD.
+inline void quote(std::string_view raw, std::string& out) {
+    std::string fixed;
+    const std::string_view s = utf8_sanitized(raw, fixed);
     out.push_back('"');
     for (const char ch : s) {
         const unsigned char c = static_cast<unsigned char>(ch);

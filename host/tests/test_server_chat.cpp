@@ -84,6 +84,19 @@ void test_json() {
     check(js::dumps(js::parse(js::dumps(v))) == js::dumps(v), "compact dump round trip");
     check(js::dumps(js::Value::number(42)) == "42" && js::dumps(js::Value::number(0.5)) == "0.5", "number formatting");
     check(js::quoted(std::string("\x01\x1f", 2)) == "\"\\u0001\\u001f\"", "control characters are \\u-escaped");
+    {
+        // invalid UTF-8 becomes U+FFFD, one per maximal invalid subpart; valid text (1-4 byte characters) is untouched
+        const std::string R = "\xEF\xBF\xBD";
+        const std::string ok = "a\xC3\xA9\xE2\x81\xBB\xF0\x9F\x9A\x80z";
+        check(js::quoted(ok) == "\"" + ok + "\"", "valid UTF-8 passes through");
+        check(js::quoted("10\xE2\x81\xBB\xE2" "9") == "\"10\xE2\x81\xBB" + R + "9\"", "lead byte + ASCII -> U+FFFD, ASCII kept");
+        check(js::quoted("\xE2\x81" "x") == "\"" + R + "x\"", "truncated 3-byte sequence -> one U+FFFD");
+        check(js::quoted("\x80\xBF") == "\"" + R + R + "\"", "lone continuation bytes -> one U+FFFD each");
+        check(js::quoted("\xC0\xAF\xED\xA0\x80\xF4\x90\x80\x80") == "\"" + R + R + R + R + R + R + R + R + R + "\"",
+              "overlong, surrogate and > U+10FFFF sequences are rejected byte by byte");
+        check(js::quoted("ab\xF0\x9F\x9A") == "\"ab" + R + "\"", "truncated 4-byte sequence at the end -> one U+FFFD");
+        check(js::dumps(js::Value::string("\xFF")) == "\"" + R + "\"", "dump goes through the same path");
+    }
     for (const char* bad : {"", "{", "[1,]", "{\"a\" 1}", "\"abc", "tru", "1 2", "{\"a\":1,}", "\"\\x\""}) {
         bool threw = false;
         try {
