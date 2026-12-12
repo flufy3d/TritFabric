@@ -23,6 +23,15 @@ vs forced dense attention by +0.004 +- 0.002 (QSA is the model's native attentio
 retrieval on the board: 10 / 10 at 32k, 5 / 6 at 128k (4 / 4 exact needles, NoLiMa 1 / 2). The engine is a speed
 result; whether a ternary 35B fits your task is a model question.
 
+On standard benchmarks the ternary model is clearly weaker than its base model at 4 bits, and the loss is the model's:
+the same GGUF scores the same on the `llama.cpp` oracle, while 3.9 % of its responses end in a loop
+([full report](../reports/quality-benchmarks.md): methods, intervals, limitations):
+
+| Effort `high`, default sampling | BFCL tool calls (280) | HumanEval+ (164) | IFEval (120) | GSM8K (100) | MMLU-Pro (112) |
+|---|---:|---:|---:|---:|---:|
+| Ternary model on TritFabric | 80.0 % | 54.9 % | 66.7 % | 88.0 % | 60.7 % |
+| Base `Qwen4-35B-A3B` `Q4_K_M` (32.9 GB) | 85.4 % | 88.4 % | 83.3 % | 98.0 % | 91.1 % |
+
 ### Can I stack cards? Will 4 cards give 80 tok/s?
 
 No. One card adds about a third on decode (15.30 -> 20.87 tok/s); it does not bring 20 tok/s by itself. Decode is
