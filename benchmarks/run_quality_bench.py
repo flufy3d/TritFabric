@@ -404,6 +404,8 @@ def cmd_run(a) -> None:
         ids = items["tasks"][task]
         if a.limit and a.limit < len(ids):  # evenly spaced, so a subset still covers every category
             ids = [ids[(k * len(ids)) // a.limit] for k in range(a.limit)]
+        if a.ids:  # explicit subset, e.g. re-running the items that looped
+            ids = [i for i in ids if str(i) in set(a.ids)]
         its = build_items(task, ids, data)
         path = outdir / ("%s.jsonl" % task)
         done = set()
@@ -423,7 +425,7 @@ def cmd_run(a) -> None:
             else:
                 body.update({"temperature": a.temperature, "top_p": a.top_p, "top_k": a.top_k, "min_p": 0.0,
                              "seed": item_seed(task, it["id"], a.seed_base)})
-            body.update({"presence_penalty": 0.0, "frequency_penalty": 0.0})
+            body.update({"presence_penalty": a.presence_penalty, "frequency_penalty": 0.0})
             if it.get("tools"):
                 body["tools"] = it["tools"]
             for attempt in range(3):
@@ -1039,6 +1041,8 @@ def main() -> None:
     p.add_argument("--loop-ratio", type=float, default=0.05)
     p.add_argument("--loop-checks", type=int, default=3)
     p.add_argument("--limit", type=int, default=0, help="N evenly spaced items of each task (subset runs)")
+    p.add_argument("--ids", nargs="+", default=[], help="only these item ids (of every task in --tasks)")
+    p.add_argument("--presence-penalty", type=float, default=0.0)
     p.set_defaults(func=cmd_run)
 
     p = sub.add_parser("grade")
