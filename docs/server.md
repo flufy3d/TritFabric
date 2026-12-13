@@ -67,7 +67,7 @@ Request fields of `/v1/chat/completions`:
 | `max_completion_tokens` / `max_tokens` | Cap on generated tokens (reasoning included); default: whatever fits the context. |
 | `temperature`, `top_p`, `top_k`, `seed` | Sampling. Defaults depend on the reasoning effort: 0.6 / 0.95 / 20 with thinking, 0.7 / 0.8 / 20 at `off` (see [Sampling](#sampling)). `temperature: 0` is greedy. |
 | `presence_penalty`, `frequency_penalty` | OpenAI penalties, −2 … 2, default 0 (see [Sampling](#sampling)). |
-| `loop_guard` | Tokens of back-to-back repetition after which a circling response is cut short; `0` / `false` = off for this request (see [Loop guard](#loop-guard)). Default: the server's `--loop-guard` (1,024). |
+| `loop_guard` | Tokens of back-to-back repetition after which a circling response is cut short; `0` / `false` = off for this request, the check for copies of earlier agent turns included (see [Loop guard](#loop-guard)). Default: the server's `--loop-guard` (1,024). |
 | `reasoning_effort`, `enable_thinking`, `chat_template_kwargs`, `reasoning.effort`, `thinking.type` | See [Reasoning effort](#reasoning-effort). |
 | `tools`, `tool_choice` | `tool_choice: "none"` hides the tools; other values behave like `"auto"`. |
 | `stop` | String or array of strings; applies to the answer text. |
@@ -166,36 +166,62 @@ with it). It stays off by default because its effect on long code output has not
 
 A model this compressed sometimes does not stop: it writes the same block of tokens again and again until the token
 limit (`5974 + 75 = ` 69 times in a row in the sampling runs above; one 8,192-token response in real use kept the next
-request waiting for eight minutes). The server holds one sequence, so everything queues behind such a response. The
-loop guard ends the circling:
+request waiting for eight minutes). The server holds one sequence, so everything queues behind such a response. In
+agent use it also circles across responses: each response is short and well formed, but it is the previous one again,
+word for word, reasoning and tool call alike, so the tool result cannot change and the agent never moves on. The loop
+guard (`host/src/server/loop_guard.hpp`) ends both:
 
-| Where the response circles | What the server does | After how many tokens of repetition |
+| What it sees | What the server does | When |
 |---|---|---:|
-| reasoning (inside `<think>`) | closes the block: the next token is forced to `</think>` and the model goes on to its answer | N / 4 (256) |
-| answer or tool call | ends the response with `finish_reason: "length"` | N (1,024) |
+| reasoning circles (inside `<think>`) | closes the block: the next token is forced to `</think>` and the model goes on to its answer | N / 4 (256) tokens of repetition |
+| reasoning copies a previous turn of the same agent task | writes a note into the reasoning ("Wait, this is the same step I already took, and it will give the same result again. Repeating it will not help, so I will stop here and tell the user what I found and where I am stuck.") and closes the block: the answer reports instead of running the step again | 48 tokens copied in a row |
+| answer or tool call circles | ends the response with `finish_reason: "length"` | N (1,024) tokens of repetition |
 
 "Repetition" is exact: the generated tokens of that part of the response end in one block of at most 512 tokens
-written back to back at least 4 times, and the repeats cover the token count above. N is `--loop-guard`
-(`-ExtraArgs '--loop-guard 2048'`, `0` = off) or the request's `loop_guard`; values below 64 are raised to 64. The
-logits are not touched, so a response that does not circle is exactly what it would be without the guard, and the
-n-gram speculation stays lossless. When the guard acts, the response's `timings.loop_guard` says where (`reasoning`,
-`answer`, `reasoning+answer`), the request log line says the same, and `/stats` counts both actions.
+written back to back at least 4 times, and the repeats cover the token count above. "A previous turn" is one of the
+last three assistant messages after the user's last message (an agent's earlier steps), as the prompt holds it; only
+the reasoning is compared with it, since an answer or tool call may legitimately repeat a turn (code written again,
+a tool call retried). N is `--loop-guard` (`-ExtraArgs '--loop-guard 2048'`, `0` = off) or the request's
+`loop_guard`; values below 64 are raised to 64; `0` also turns off the copy check. The logits are not touched, so a
+response that does not circle is exactly what it would be without the guard, and the n-gram speculation stays
+lossless (the note and the forced `</think>` are fed as their own drafts). The note is part of the reasoning the
+client receives. When the guard acts, the response's `timings.loop_guard` says what it did (`copy`, `reasoning`,
+`answer`, joined with `+`), the request log line says the same, and `/stats` counts it (`reasoning_closed`,
+`responses_ended`, `copies_stopped`). A request without earlier agent turns costs nothing extra; with them, the
+check is one pass over at most three turns per reasoning token.
 
-Measured on the host-only build at temperature 0 (2026-12-10). A prompt that sends the reasoning into a 123-token
+**Copies across turns, measured** (host-only, 2026-12-13). A real opencode session at the default sampling: asked
+for "the primes below 100", the model sieved, misread its result, and wrote the same 770 characters of reasoning and
+the same tool call three turns in a row until the user stopped it. The conversation up to its fourth turn, replayed
+with six seeds: without the guard the fifth turn repeats the fourth one's tool call 6 / 6 (2 byte-identical, about
+20 s each); with it the reasoning is closed after 48 copied tokens and the answer tells the user what went wrong and
+stops, 6 / 6, in 11 – 30 s, without a tool call.
+
+**Tried and dropped** (same day, same setup). Blocking the copied token instead, so that the model "tries something
+different": with no better idea it wrote the note itself over and over and then a counting list up to the token
+limit (4 / 6 responses, about 3 minutes each). Within one response, a note before the forced `</think>` and blocking
+the token that would continue a circling answer once (before ending it): on the 22 IFEval prompts whose responses
+looped at effort `high` (same seeds, host-only, against the unchanged server) 8 correct and 8 ending in a loop
+against 10 and 10; no measurable gain at this size, so the behaviour stays as measured before. Responses in which the
+guard did not act were byte-identical between the two servers (7 / 7).
+
+The final build was checked against the unchanged one on 7 of those prompts in which the old guard acted (4 reasoning
+blocks closed, 2 answers ended, 1 untouched): byte-identical responses, 7 / 7. Without earlier agent turns in the
+request, nothing changed.
+
+Earlier measurements (host-only, temperature 0, 2026-12-10): a prompt that sends the reasoning into a 123-token
 paragraph repeated word for word produces 1,200 of 1,200 tokens of reasoning and no answer without the guard; with
 the default the block is closed at the fourth repeat (after 1,015 tokens) and the model writes its answer. An answer
 that is one word over and over ends after 65 tokens at `"loop_guard": 64`; 300 tokens of the same repetition pass the
-default untouched, and an answer that does not circle is the same text with the guard on or off. Reasoning that goes
-round in different words each time is not exact repetition and is not caught.
-
-On the FPGA box, the two loops of the sampling runs replayed with their seeds and a 2,000-token limit end after 1,024
-and 1,063 tokens (the first: 41 s, against 77 s and 2,000 tokens with `"loop_guard": 0`), and the 40-task run with
-default sampling reproduces the previous build's answers text for text (40 / 40; the guard never acts).
+default untouched, and an answer that does not circle is the same text with the guard on or off. On the FPGA box, the
+two loops of the sampling runs replayed with their seeds and a 2,000-token limit end after 1,024 and 1,063 tokens
+(the first: 41 s, against 77 s and 2,000 tokens with `"loop_guard": 0`).
 
 N is long on purpose: text that repeats for a good reason (a table of zeros, "print this line 100 times") has to fit
 under it, and a response cut by the guard is incomplete. A client that needs more than 1,024 tokens of exact
-repetition sends `"loop_guard": 0`. Not caught: a loop that changes a little every round (a counter in each line), and
-an agent that sends the same tool call again in a later response.
+repetition sends `"loop_guard": 0`. Not caught: a loop that changes a little every round (a counter in each line), a
+reasoning block that circles in different words each time, and an answer or tool call that repeats a previous turn
+while its reasoning does not.
 
 ## Image input
 

@@ -33,8 +33,8 @@
 // sampling.hpp; temperature 0 = greedy) and keeps the WP-1.5 n-gram speculation: K drafts are
 // verified in one B = K + 1 batch with B = 1 numerics per row, a draft is kept when the token chosen from
 // its row equals it, so the output distribution is exactly that of token-by-token decoding. A response that
-// circles (one block of tokens written over and over) is cut short by the loop guard (loop_guard.hpp), which
-// never touches the logits.
+// circles (one block of tokens written over and over), or whose reasoning copies a previous agent turn, is stopped
+// by the loop guard (loop_guard.hpp), which never touches the logits.
 #include <windows.h>
 #include <io.h>
 #include <psapi.h>
@@ -180,8 +180,8 @@ void usage() {
                  "                      a token generated earlier in the response loses P once and F per occurrence from its logit\n"
                  "  --loop-guard N:     ends a response that circles: once its last N tokens are one block of tokens repeated back to back (at\n"
                  "                      least 4 times), an answer or tool call stops there with finish_reason length; a reasoning block is\n"
-                 "                      closed after N / 4 such tokens and the model goes on to its answer. 0 = off; a request's\n"
-                 "                      \"loop_guard\" field overrides it\n"
+                 "                      closed after N / 4 such tokens, or with a note after 48 tokens copied from a previous agent turn,\n"
+                 "                      and the model goes on to its answer. 0 = off; a request's \"loop_guard\" field overrides it\n"
                  "  --cache-max-gb:     disk budget of the prefix snapshot cache; least recently used entries are deleted\n"
                  "                      first (0 = no disk cache)\n"
                  "  --cache-min-tokens: shortest prefix that is worth a disk snapshot; also how far ahead of the restored prefix the\n"
@@ -355,8 +355,9 @@ struct GenReport {
     int steps_b1 = 0, steps_verify = 0;
     int64_t drafted = 0, accepted = 0;
     const char* finish = "stop";  // stop | length | cancelled
-    // loop guard (loop_guard.hpp): generated tokens at which it closed the reasoning / ended the response (0 = it did not)
+    // loop guard (loop_guard.hpp): generated tokens at which it closed a circling reasoning block / ended the response (0 = it did not)
     int loop_closed_at = 0, loop_stopped_at = 0;
+    int loop_copy_at = 0;         // ... at which it closed a reasoning block that copies a previous turn
     std::string profile;          // the three most expensive op buckets, ms per engine step
 };
 
@@ -875,6 +876,41 @@ void Session::prepare(const RenderedPrompt& rp, std::span<const RequestImage> im
     rep.ms = now_ms() - t0;
 }
 
+// What generate() does with a loop guard action (loop_guard.hpp): log it, count it, and queue the injected tokens.
+static void on_loop_action(LoopAction act, const LoopGuard& guard, GenReport& r, std::vector<int32_t>& forced, size_t& forced_at, bool& stop) {
+    switch (act) {
+    case LoopAction::Inject:
+        forced = guard.injection();
+        forced_at = 0;
+        if (guard.copied()) {
+            logf("loop guard: the reasoning copies %d tokens in a row of a previous turn: writing a note and closing the reasoning block after %d generated tokens",
+                 guard.covered(), r.n_emitted);
+            r.loop_copy_at = r.n_emitted;
+        } else {
+            logf("loop guard: the reasoning repeats a block of %d tokens (%d tokens of it so far): closing the reasoning block after %d generated tokens",
+                 guard.period(), guard.covered(), r.n_emitted);
+            r.loop_closed_at = r.n_emitted;
+        }
+        break;
+    case LoopAction::Stop:
+        logf("loop guard: the answer repeats a block of %d tokens (%d tokens of it so far): ending the response after %d generated tokens", guard.period(),
+             guard.covered(), r.n_emitted);
+        r.finish = "length";
+        r.loop_stopped_at = r.n_emitted;
+        stop = true;
+        break;
+    case LoopAction::None:
+        break;
+    }
+}
+
+// Puts the injected tokens still to come into batch[1..] as drafts (all of them are kept); returns how many.
+static int forced_drafts(const std::vector<int32_t>& forced, size_t forced_at, std::vector<int32_t>& batch, int k_max) {
+    const int k = std::clamp(static_cast<int>(forced.size() - forced_at), 0, std::max(k_max, 0));
+    std::copy_n(forced.begin() + static_cast<std::ptrdiff_t>(forced_at), k, batch.begin() + 1);
+    return k;
+}
+
 GenReport Session::generate(const SamplerParams& sp, uint64_t seed, int max_tokens, LoopGuard& guard, const std::function<bool(int32_t)>& on_token) {
     GenReport r;
     if (logits_pos_ != eng_->n_past() || logits_.size() != NV) throw std::logic_error("generate: the engine is not at a prepared prompt");
@@ -908,7 +944,9 @@ GenReport Session::generate(const SamplerParams& sp, uint64_t seed, int max_toke
         return best_k;
     };
 
-    bool stop = false, close_reasoning = false;
+    bool stop = false;
+    std::vector<int32_t> forced;  // tokens the loop guard writes next (a note, </think>), taken in order before sampling resumes
+    size_t forced_at = 0;
     const auto emit = [&](int32_t t) {
         if (tok_->is_eog(t)) {
             r.finish = "stop";
@@ -928,23 +966,12 @@ GenReport Session::generate(const SamplerParams& sp, uint64_t seed, int max_toke
         }
         const LoopAction act = guard.push(t);
         if (act == LoopAction::None || stop) return;
-        const bool closing = act == LoopAction::CloseReasoning;
-        logf("loop guard: the %s repeats a block of %d tokens (%d tokens of it so far): %s after %d generated tokens", closing ? "reasoning" : "answer",
-             guard.period(), guard.covered(), closing ? "closing the reasoning block" : "ending the response", r.n_emitted);
-        if (closing) {
-            close_reasoning = true;
-            r.loop_closed_at = r.n_emitted;
-        } else {
-            r.finish = "length";
-            r.loop_stopped_at = r.n_emitted;
-            stop = true;
-        }
+        on_loop_action(act, guard, r, forced, forced_at, stop);
     };
-    // The next token: the sampler's choice from the row, or </think> when the guard closes a circling reasoning block.
+    // The next token: an injected one while the guard writes (a note, </think>), else the sampler's choice from the row.
     // Every token is reported to the sampler before the next pick (penalty counts, sampling.hpp).
     const auto pick = [&](std::span<const float> row) {
-        const int32_t t = close_reasoning ? guard.close_token() : sampler.pick(row);
-        close_reasoning = false;
+        const int32_t t = forced_at < forced.size() ? forced[forced_at++] : sampler.pick(row);
         sampler.accept(t);
         return t;
     };
@@ -961,7 +988,9 @@ GenReport Session::generate(const SamplerParams& sp, uint64_t seed, int max_toke
             break;
         }
         int k = 0, match_n = 0;
-        if (spec_k > 0) {
+        const bool writing = forced_at < forced.size();  // injected tokens are their own perfect drafts
+        if (writing) k = forced_drafts(forced, forced_at, batch, std::min({spec_k, max_tokens - r.n_emitted - 1, o_.n_ctx - pos - 1}));
+        else if (spec_k > 0) {
             const int k_max = std::min({spec_k, max_tokens - r.n_emitted - 1, o_.n_ctx - pos - 1});
             if (k_max > 0) {
                 k = drafter_->draft(batch.data() + 1, k_max);
@@ -989,13 +1018,14 @@ GenReport Session::generate(const SamplerParams& sp, uint64_t seed, int max_toke
             ++m;
         }
         eng_->accept(m + 1, &prof);  // batch[0..m] stay in the state; cur (the last pick) is fed by the next step
+        r.steps_verify += 1;
+        if (writing) continue;  // not the drafter's: kept out of its acceptance statistics and counters
         const size_t base = static_cast<size_t>(std::min(match_n, kMaxN - 1) * kMaxK);
         for (int i = 0; i < m; ++i) {
             acc[base + static_cast<size_t>(i)][0] += 1.0;
             acc[base + static_cast<size_t>(i)][1] += 1.0;
         }
         if (m < k && !stop) acc[base + static_cast<size_t>(m)][1] += 1.0;
-        r.steps_verify += 1;
         r.drafted += k;
         r.accepted += m;
     }
@@ -1017,13 +1047,49 @@ GenReport Session::generate(const SamplerParams& sp, uint64_t seed, int max_toke
 // OpenAI-compatible API
 // ---------------------------------------------------------------------------------------------
 
+// Gives the loop guard the previous assistant turns of the current task: the assistant messages after the user's
+// last message (an agent's earlier steps), at most the last kCopyTurns, as the prompt holds them (reasoning, answer,
+// tool calls), -1 between turns, and the note that stops a reasoning block copying one of them. Nothing for a
+// request without such turns or with the guard off.
+static void arm_loop_guard(LoopGuard& guard, const Tokenizer& tok, const RenderedPrompt& prompt, const js::Value& body) {
+    if (!guard.enabled()) return;
+    constexpr size_t kCopyTurns = 3;
+    size_t turns = 0;  // assistant messages after the last user message
+    if (const js::Value* messages = body.get("messages"); messages && messages->is_arr())
+        for (const js::Value& m : messages->arr) {
+            const std::string role = m.str_or("role", "");
+            turns = role == "user" ? 0 : turns + (role == "assistant");
+        }
+    turns = std::min(turns, kCopyTurns);
+    if (turns == 0) return;
+    const int32_t im_start = tok.token_id("<|im_start|>"), im_end = tok.token_id("<|im_end|>");
+    const std::vector<int32_t> header = tok.encode("assistant\n");
+    std::vector<std::pair<size_t, size_t>> spans;  // [begin, end) of every complete assistant message
+    const std::vector<int32_t>& t = prompt.tokens;
+    for (size_t i = 0; i + header.size() < t.size(); ++i) {
+        if (t[i] != im_start || !std::equal(header.begin(), header.end(), t.begin() + static_cast<std::ptrdiff_t>(i) + 1)) continue;
+        const size_t b = i + 1 + header.size();
+        const auto e = std::find(t.begin() + static_cast<std::ptrdiff_t>(b), t.end(), im_end);
+        if (e != t.end()) spans.emplace_back(b, static_cast<size_t>(e - t.begin()));
+    }
+    std::vector<int32_t> previous;
+    for (size_t s = spans.size() - std::min(turns, spans.size()); s < spans.size(); ++s) {
+        if (!previous.empty()) previous.push_back(-1);
+        previous.insert(previous.end(), t.begin() + static_cast<std::ptrdiff_t>(spans[s].first), t.begin() + static_cast<std::ptrdiff_t>(spans[s].second));
+    }
+    if (previous.empty()) return;
+    guard.set_previous_turns(std::move(previous), tok.encode("\n\nWait, this is the same step I already took, and it will give the same result again. "
+                                                             "Repeating it will not help, so I will stop here and tell the user what I found and where "
+                                                             "I am stuck.\n"));
+}
+
 struct ServerStats {
     std::mutex mu;
     uint64_t requests = 0, errors = 0, cancelled = 0;
     uint64_t prompt_tokens = 0, cached_tokens = 0, completion_tokens = 0;
     uint64_t reuse_live = 0, reuse_ram = 0, reuse_disk = 0, reuse_none = 0;
     uint64_t finish_stop = 0, finish_length = 0, finish_tool_calls = 0;  // how delivered responses ended
-    uint64_t loop_closed = 0, loop_stopped = 0;                          // loop guard actions
+    uint64_t loop_closed = 0, loop_stopped = 0, loop_copied = 0;         // loop guard actions
     double last_prefill_tok_s = 0, last_decode_tok_s = 0, last_temp_c = 0;
     int32_t n_past = 0;
     size_t ram_checkpoints = 0;
@@ -1032,6 +1098,19 @@ struct ServerStats {
     std::atomic<bool> busy{false};
     double started_ms = 0;
 };
+
+// Where the loop guard acted in a response: "copy" (closed a reasoning block that copies a previous turn),
+// "reasoning" (closed a circling one), "answer" (ended a circling answer), joined with "+"; empty when it did not act.
+static std::string loop_guard_note(const GenReport& g) {
+    std::string s;
+    const auto add = [&s](bool on, const char* w) {
+        if (on) s += (s.empty() ? "" : "+") + std::string(w);
+    };
+    add(g.loop_copy_at != 0, "copy");
+    add(g.loop_closed_at != 0, "reasoning");
+    add(g.loop_stopped_at != 0, "answer");
+    return s;
+}
 
 std::string error_json(std::string_view message, std::string_view type, std::string_view code) {
     js::Value e = js::Value::object();
@@ -1160,6 +1239,7 @@ void Api::stats_json(HttpResponse& res) {
     g.set("tokens", js::Value::number(s_.opt().loop_guard > 0 ? std::max(s_.opt().loop_guard, kLoopMinTokens) : 0));
     g.set("reasoning_closed", js::Value::number(static_cast<double>(stats_.loop_closed)));
     g.set("responses_ended", js::Value::number(static_cast<double>(stats_.loop_stopped)));
+    g.set("copies_stopped", js::Value::number(static_cast<double>(stats_.loop_copied)));
     js::Value& l = o.set("last", js::Value::object());
     l.set("prefill_tok_s", js::Value::number(std::round(stats_.last_prefill_tok_s * 100) / 100));
     l.set("decode_tok_s", js::Value::number(std::round(stats_.last_decode_tok_s * 100) / 100));
@@ -1341,6 +1421,7 @@ void Api::chat(const HttpRequest& req, HttpResponse& res) {
     GenReport gen;
     OutputParser parser(s_.tok(), prompt.thinking, tools);
     LoopGuard guard(loop_tokens, prompt.thinking, s_.tok().token_id("</think>"), s_.tok().token_id("<tool_call>"));
+    arm_loop_guard(guard, s_.tok(), prompt, body);
     StopFilter stop_filter(stops);
     std::string all_reasoning, all_content;
     std::vector<ToolCall> all_calls;
@@ -1452,8 +1533,8 @@ void Api::chat(const HttpRequest& req, HttpResponse& res) {
     timings.set("predicted_ms", js::Value::number(std::round(gen.ms)));
     timings.set("predicted_per_second", js::Value::number(std::round(decode_tok_s * 100) / 100));
     // which part of the response the loop guard cut short, if any
-    const char* loop_note = gen.loop_closed_at && gen.loop_stopped_at ? "reasoning+answer" : gen.loop_closed_at ? "reasoning" : gen.loop_stopped_at ? "answer" : "";
-    if (loop_note[0]) timings.set("loop_guard", js::Value::string(loop_note));
+    const std::string loop_note = loop_guard_note(gen);
+    if (!loop_note.empty()) timings.set("loop_guard", js::Value::string(loop_note));
     if (!prompt.images.empty()) {
         int32_t cells = 0;
         for (const PromptImage& im : prompt.images) cells += im.n_cells();
@@ -1536,7 +1617,7 @@ void Api::chat(const HttpRequest& req, HttpResponse& res) {
          req.remote.c_str(), model_name.c_str(), effort_name(effort), tools ? " +tools" : "", P, image_note, pre.reused, pre.source, pre.computed,
          pre.ms / 1000.0, prefill_tok_s, pre.saved ? ", snapshot saved" : "", gen.n_emitted, gen.ms / 1000.0, decode_tok_s, gen.steps_b1,
          gen.steps_verify, static_cast<long long>(gen.accepted), static_cast<long long>(gen.drafted), gen.profile.c_str(), finish,
-         loop_note[0] ? ", loop guard: " : "", loop_note, client_lost ? " (client disconnected)" : "", (t_start - t_arrive) / 1000.0, fpga_note);
+         loop_note.empty() ? "" : ", loop guard: ", loop_note.c_str(), client_lost ? " (client disconnected)" : "", (t_start - t_arrive) / 1000.0, fpga_note);
 
     std::lock_guard<std::mutex> lk(stats_.mu);
     stats_.requests += 1;
@@ -1547,6 +1628,7 @@ void Api::chat(const HttpRequest& req, HttpResponse& res) {
     if (!client_lost) (std::strcmp(finish, "length") == 0 ? stats_.finish_length : std::strcmp(finish, "stop") == 0 ? stats_.finish_stop : stats_.finish_tool_calls) += 1;
     stats_.loop_closed += gen.loop_closed_at != 0;
     stats_.loop_stopped += gen.loop_stopped_at != 0;
+    stats_.loop_copied += gen.loop_copy_at != 0;
     const std::string_view src = pre.source;
     (src == "live" ? stats_.reuse_live : src == "ram" ? stats_.reuse_ram : src == "disk" ? stats_.reuse_disk : stats_.reuse_none) += 1;
     if (pre.computed > 0) stats_.last_prefill_tok_s = prefill_tok_s;
