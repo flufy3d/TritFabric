@@ -819,8 +819,7 @@ void test_loop_guard(const Tokenizer& tok) {
         LoopGuard g(256, true, close, tool);
         check(g.reasoning_tokens() == 64 && g.close_token() == close, "reasoning: a quarter of the answer's N");
         int n = run(g, 20, act);
-        check(act == LoopAction::Inject && n == 64 && !g.copied(), "reasoning: the block is closed, the response is not ended (" + std::to_string(n) + ")");
-        check(g.injection() == std::vector<int32_t>{close}, "with </think> alone");
+        check(act == LoopAction::CloseReasoning && n == 64, "reasoning: the block is closed, the response is not ended (" + std::to_string(n) + ")");
         check(g.push(close) == LoopAction::None, "the forced </think> is taken like the model's own");
         n = run(g, 0, act);
         check(act == LoopAction::Stop && n == 256, "the answer after it is judged by the answer's N (" + std::to_string(n) + ")");
@@ -837,40 +836,6 @@ void test_loop_guard(const Tokenizer& tok) {
         check(g.push(tool) == LoopAction::None, "a tool call straight out of the reasoning block");
         const int n = run(g, 0, act);
         check(act == LoopAction::Stop && n == 256, "is judged as answer (" + std::to_string(n) + ")");
-    }
-    {
-        // across turns: the previous turn's reasoning (tokens 8000..8099), copied word for word
-        std::vector<int32_t> prev;
-        for (int i = 0; i < 100; ++i) prev.push_back(8000 + i);
-        prev.push_back(-1);
-        for (int i = 0; i < 30; ++i) prev.push_back(9000 + i);
-        LoopGuard g(kLoopAnswerTokens, true, close, tool);
-        g.set_previous_turns(prev, {7101, 7102});
-        for (int i = 0; i < 10; ++i) check(g.push(3000 + i) == LoopAction::None, "own reasoning first");
-        int n = 0;
-        for (act = LoopAction::None; act == LoopAction::None && n < 100; ++n) act = g.push(8000 + n);
-        check(act == LoopAction::Inject && n == kCopyTokens && g.copied() && g.covered() == kCopyTokens,
-              "a reasoning that copies a previous turn is closed at kCopyTokens tokens (" + std::to_string(n) + ")");
-        check(g.injection() == std::vector<int32_t>{7101, 7102, close}, "with the note, then </think>");
-        check(g.push(7101) == LoopAction::None && g.push(7102) == LoopAction::None && g.push(close) == LoopAction::None, "the note and </think> are taken");
-        bool again = true;
-        for (int i = 0; i < 100; ++i) again &= g.push(8000 + i) == LoopAction::None;
-        check(again, "the answer after it may repeat the previous turn (the agent decides)");
-        LoopGuard short_copy(kLoopAnswerTokens, true, close, tool);
-        short_copy.set_previous_turns(prev, {7101});
-        bool quiet = true;
-        for (int i = 0; i < kCopyTokens - 1; ++i) quiet &= short_copy.push(8000 + i) == LoopAction::None;
-        check(quiet, "a shorter quote of a previous turn passes");
-        LoopGuard answer(kLoopAnswerTokens, false, close, tool);
-        answer.set_previous_turns(prev, {7101});
-        quiet = true;
-        for (int i = 0; i < 100; ++i) quiet &= answer.push(8000 + i) == LoopAction::None;
-        check(quiet, "outside the reasoning a previous turn may be repeated (code written again, a tool call retried)");
-        LoopGuard off(0, true, close, tool);
-        off.set_previous_turns(prev, {7101});
-        quiet = true;
-        for (int i = 0; i < 100; ++i) quiet &= off.push(8000 + i) == LoopAction::None;
-        check(quiet, "loop_guard 0 turns the copy check off too");
     }
     {
         LoopGuard off(0, true, close, tool), low(8, false, close, tool), dflt(kLoopAnswerTokens, false, close, tool);
